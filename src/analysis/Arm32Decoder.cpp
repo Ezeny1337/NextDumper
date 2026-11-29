@@ -826,6 +826,22 @@ namespace nextdumper::analysis
 
             static bool Decode16Misc(uint16_t half, uintptr_t address, Instruction &out)
             {
+                if ((half & 0xFF00u) == 0xBF00u)
+                {
+                    const uint32_t condition = (half >> 4) & 0xFu;
+                    const uint32_t mask = half & 0xFu;
+                    if (mask != 0)
+                    {
+                        if (condition == 0xFu || (condition == 0xEu && (mask & (mask - 1u)) != 0))
+                            Unknown(out);
+                        else
+                        {
+                            out.Kind = InstructionKind::IfThen;
+                            out.Value = half & 0xFFu;
+                        }
+                    }
+                    return true;
+                }
                 // PUSH：0b1011 0 10 0 M reglist
                 if ((half & 0xFE00u) == 0xB400u)
                 {

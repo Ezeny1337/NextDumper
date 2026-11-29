@@ -1,5 +1,6 @@
 #include "nextdumper/analysis/AnalysisSession.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -294,19 +295,24 @@ namespace nextdumper::analysis
                     size_t other = 0;
                     size_t clobbered = 0;
                     constexpr size_t kSampleLimit = 16;
+                    const uint32_t stride = decoder->Stride();
                     while (decoded < kSampleLimit && at < firstRange.End)
                     {
-                        const uint8_t *bytes = window.At(at, 4);
-                        if (!bytes || !decoder->Decode(bytes, 4, at, instruction))
+                        const size_t available = static_cast<size_t>(std::min<uint64_t>(decoder->MaxInstructionBytes(),
+                                                                                        firstRange.End - at));
+                        if (available < stride)
+                            break;
+                        const uint8_t *bytes = window.At(at, available);
+                        if (!bytes || !decoder->Decode(bytes, available, at, instruction))
+                            break;
+                        const uint32_t length = instruction.Length;
+                        if (length < stride || length > available || length % stride != 0)
                             break;
                         ++decoded;
                         if (instruction.Kind == InstructionKind::Other)
                             ++other;
                         if (instruction.bClobbersAll)
                             ++clobbered;
-                        const uint8_t length = instruction.Length ? instruction.Length : 4;
-                        if (static_cast<uint64_t>(length) > firstRange.End - at)
-                            break;
                         at += length;
                     }
                     result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_DECODER_SAMPLE",

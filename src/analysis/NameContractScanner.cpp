@@ -217,6 +217,11 @@ namespace nextdumper::analysis
 
                     while (address < range.End)
                     {
+                        if (result.Instructions >= options_.MaxInstructions)
+                        {
+                            result.BudgetExhausted = true;
+                            break;
+                        }
                         while (startIndex < starts.size() && starts[startIndex] < address)
                             ++startIndex;
                         if (startIndex < starts.size() && starts[startIndex] == address)
@@ -227,7 +232,13 @@ namespace nextdumper::analysis
                             ++startIndex;
                         }
 
-                        const uint8_t *bytes = window.At(address, maxBytes);
+                        const size_t available = static_cast<size_t>(std::min<uint64_t>(maxBytes, range.End - address));
+                        if (available < stride)
+                        {
+                            ++result.ExtentTruncatedSegments;
+                            break;
+                        }
+                        const uint8_t *bytes = window.At(address, available);
                         if (!bytes)
                         {
                             ++result.ReadTruncatedSegments;
@@ -235,23 +246,22 @@ namespace nextdumper::analysis
                         }
 
                         Instruction instruction;
-                        if (!decoder_->Decode(bytes, maxBytes, address, instruction))
+                        if (!decoder_->Decode(bytes, available, address, instruction))
                         {
                             ++result.DecodeTruncatedSegments;
                             break;
                         }
 
-                        ++result.Instructions;
-                        Process(instruction, address);
-                        if (result.Instructions >= options_.MaxInstructions)
-                            result.BudgetExhausted = true;
-
-                        const uint32_t length = instruction.Length ? instruction.Length : stride;
-                        if (length > range.End - address || length < stride)
+                        const uint32_t length = instruction.Length;
+                        if (length < stride || length > available || length % stride != 0)
                         {
                             ++result.ExtentTruncatedSegments;
                             break;
                         }
+                        ++result.Instructions;
+                        Process(instruction, address);
+                        if (result.Instructions >= options_.MaxInstructions)
+                            result.BudgetExhausted = true;
                         address += length;
                         if (result.BudgetExhausted)
                             break;
@@ -272,14 +282,11 @@ namespace nextdumper::analysis
         private:
             void ResetRoles()
             {
-                for (auto &role : roles_)
-                    role = Role{};
-                pendingLowRegister_ = -1;
-                if (roles_.size() > 8)
-                {
-                    for (size_t index = 0; index < 8; ++index)
-                        roles_[index] = InputRole();
-                }
+                ClearRoles();
+                itState_ = 0;
+                const size_t arguments = std::min(decoder_->ArgumentRegisterCount(), roles_.size());
+                for (size_t index = 0; index < arguments; ++index)
+                    roles_[index] = InputRole();
             }
 
             Role CopyRole(int reg) const
@@ -293,8 +300,8 @@ namespace nextdumper::analysis
             {
                 if (reg >= 0 && static_cast<size_t>(reg) < roles_.size())
                 {
-                    // 低半字在补齐前被其它写入覆盖时不再构成地址
-                    if (reg == pendingLowRegister_ && role.Kind == RoleKind::Input)
+                    // 任何寄存器写入都会使尚未补齐的低半字失效
+                    if (reg == pendingLowRegister_)
                         pendingLowRegister_ = -1;
                     roles_[static_cast<size_t>(reg)] = role;
                 }
@@ -302,7 +309,8 @@ namespace nextdumper::analysis
 
             void ProcessMoveImmediate(const Instruction &instruction, uintptr_t site)
             {
-                if (instruction.ValueMask == 0xFFFFu && instruction.Dest >= 0)
+                if (pointerWidth_ == 4 && instruction.OperandWidth == 4 &&
+                    instruction.ValueMask == 0xFFFFu && instruction.Dest >= 0)
                 {
                     if (!instruction.bComposes)
                     {
@@ -358,11 +366,9 @@ namespace nextdumper::analysis
                 for (size_t index = 0; index < registers; ++index)
                 {
                     if (decoder_->IsCallerSaved(static_cast<int>(index)))
-                        roles_[index] = Role{};
+                        Assign(static_cast<int>(index), Role{});
                 }
-                const int link = decoder_->LinkRegister();
-                if (link >= 0 && static_cast<size_t>(link) < registers)
-                    roles_[static_cast<size_t>(link)] = Role{};
+                Assign(decoder_->LinkRegister(), Role{});
             }
 
             void Record(const Role &role, uintptr_t site)
@@ -550,14 +556,84 @@ namespace nextdumper::analysis
                 ++recognition_.ContractLimitHits;
             }
 
+            void InvalidateWrites(const Instruction &instruction)
+            {
+                switch (instruction.Kind)
+                {
+                case InstructionKind::Call:
+                    ClearCallerSaved();
+                    return;
+                case InstructionKind::Branch:
+                case InstructionKind::Return:
+                    ClearRoles();
+                    return;
+                case InstructionKind::Store:
+                case InstructionKind::StorePair:
+                case InstructionKind::ConditionalBranch:
+                case InstructionKind::TestBit:
+                case InstructionKind::Prologue:
+                case InstructionKind::IfThen:
+                    break;
+                default:
+                {
+                    const int pc = decoder_->ProgramCounter();
+                    if (pc >= 0 && (instruction.Dest == pc || instruction.Dest2 == pc))
+                    {
+                        ClearRoles();
+                        return;
+                    }
+                    Assign(instruction.Dest, Role{});
+                    Assign(instruction.Dest2, Role{});
+                    break;
+                }
+                }
+                if (instruction.bWritesBackBase)
+                    Assign(instruction.Base, Role{});
+            }
+
             void Process(const Instruction &instruction, uintptr_t site)
             {
+                if (instruction.Kind == InstructionKind::IfThen)
+                {
+                    if (itState_ != 0)
+                    {
+                        ClearRoles();
+                        return;
+                    }
+                    itState_ = static_cast<uint8_t>(instruction.Value);
+                    return;
+                }
+                bool conditional = instruction.bConditional;
+                if (itState_ != 0)
+                {
+                    conditional = conditional || (itState_ >> 4) != 0xEu;
+                    // ITAdvance：末三位为零时结束，否则只左移状态的低五位
+                    itState_ = (itState_ & 0x7u) == 0
+                                   ? 0
+                                   : static_cast<uint8_t>((itState_ & 0xE0u) | ((itState_ << 1) & 0x1Fu));
+                }
                 if (instruction.bClobbersAll)
                 {
                     ClearRoles();
                     return;
                 }
+                const bool load = instruction.Kind == InstructionKind::Load || instruction.Kind == InstructionKind::LoadPair;
+                const bool overlappingWriteback = instruction.bWritesBackBase && load && instruction.Base >= 0 &&
+                                                  (instruction.Base == instruction.Dest || instruction.Base == instruction.Dest2);
+                if (conditional || overlappingWriteback)
+                {
+                    // 条件写入不能产生确定值；写回与加载目标重叠时也不消费本次加载证据
+                    InvalidateWrites(instruction);
+                    return;
+                }
+                ProcessDataFlow(instruction, site);
+                // 本次访问使用旧基址与有效偏移；写回后不能继续沿用旧基址角色
+                if (instruction.bWritesBackBase)
+                    Assign(instruction.Base, Role{});
+            }
 
+            void ProcessDataFlow(const Instruction &instruction, uintptr_t site)
+            {
                 switch (instruction.Kind)
                 {
                 case InstructionKind::SetBase:
@@ -910,6 +986,7 @@ namespace nextdumper::analysis
                 case InstructionKind::Store:
                 case InstructionKind::ConditionalBranch:
                 case InstructionKind::Prologue:
+                case InstructionKind::IfThen:
                     return;
                 case InstructionKind::Call:
                     ClearCallerSaved();
@@ -932,6 +1009,7 @@ namespace nextdumper::analysis
             // 由模块指针宽度按范围设置，默认值只是 ARM64 的常见形态
             uint8_t pointerWidth_ = 8;
             uint8_t pointerShift_ = 3;
+            uint8_t itState_ = 0;
             // MOVW 记录的待补齐低半字，MOVT 到达时合并为地址
             int pendingLowRegister_ = -1;
             uint32_t pendingLowHalf_ = 0;

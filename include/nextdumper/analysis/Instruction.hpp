@@ -19,8 +19,7 @@ namespace nextdumper::analysis
         MoveImmediate,
         MoveRegister,
         LogicalShiftRight,
-        // 算术右移与逻辑右移共用 Shift 字段；符号扩展用 BitWidth 表示目标位宽
-        ArithmeticShiftRight,
+        ArithmeticShiftRight, // 算术右移与逻辑右移共用 Shift 字段；符号扩展用 BitWidth 表示目标位宽
         SignExtend,
         BitfieldInsert,
         BitfieldExtract,
@@ -31,6 +30,7 @@ namespace nextdumper::analysis
         ConditionalBranch,
         Return,
         Prologue,
+        IfThen, // Value 保存 Thumb IT 的 firstcond:mask 状态
     };
 
     enum class ShiftKind : uint8_t
