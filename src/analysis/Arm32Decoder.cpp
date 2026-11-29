@@ -697,34 +697,7 @@ namespace nextdumper::analysis
 
             static bool Decode16DataProcessing(uint16_t half, Instruction &out)
             {
-                // 格式 2：立即数运算
-                if ((half & 0x1800u) == 0x0000u)
-                {
-                    const uint32_t opcode = (half >> 11) & 0x3u;
-                    const int dest = static_cast<int>((half >> 8) & 0x7u);
-                    const int base = static_cast<int>((half >> 3) & 0x7u);
-                    const uint32_t immediate = half & 0xFFu;
-                    switch (opcode)
-                    {
-                    case 0x0u:
-                        out.Kind = InstructionKind::MoveImmediate;
-                        out.Dest = dest;
-                        out.Value = immediate;
-                        return true;
-                    case 0x2u:
-                        out.Kind = InstructionKind::AddImmediate;
-                        out.Dest = dest;
-                        out.Base = base;
-                        out.Value = immediate;
-                        return true;
-                    default: // CMP 与 SUB 不产生可用的目标值
-                        out.Kind = InstructionKind::Other;
-                        out.Dest = opcode == 0x1u ? -1 : dest;
-                        return true;
-                    }
-                }
-
-                // 格式 5 之外的数据处理寄存器格式：0x4000 区
+                // 010000 op[9:6]：数据处理寄存器
                 if ((half & 0xFC00u) == 0x4000u)
                 {
                     const uint32_t opcode = (half >> 6) & 0xFu;
@@ -750,37 +723,56 @@ namespace nextdumper::analysis
                     }
                 }
 
-                // 格式 3：特殊寄存器与分支交换（0x4400 区）
+                // 010001 op[9:8]：00 ADD、01 CMP、10 MOV、11 BX/BLX
                 const int dest = static_cast<int>((half & 0x7u) | ((half >> 4) & 0x8u));
                 const int source = static_cast<int>((half >> 3) & 0xFu);
                 const uint32_t operation = (half >> 8) & 0x3u;
-                if (operation == 0x1u)
+                switch (operation)
                 {
-                    // BX / BLX 寄存器
-                    out.Kind = (half & 0x0080u) != 0 ? InstructionKind::Call : InstructionKind::Branch;
-                    out.Base = source;
-                    out.bSwitchesMode = true;
-                    return true;
-                }
-                if (operation == 0x2u)
-                {
-                    out.Kind = InstructionKind::MoveRegister;
-                    out.Dest = dest;
-                    out.Base = source;
-                    return true;
-                }
-                if (operation == 0x0u)
-                {
+                case 0x0u: // ADD
+                    if (dest == kArm32ProgramCounter)
+                    {
+                        if (source == kArm32ProgramCounter)
+                            Unknown(out);
+                        else
+                            out.Kind = InstructionKind::Branch;
+                        break;
+                    }
                     out.Kind = InstructionKind::AddShiftedRegister;
                     out.Dest = dest;
                     out.Base = dest;
                     out.Source = source;
                     out.Shift = 0;
                     out.ShiftType = ShiftKind::Lsl;
-                    return true;
+                    break;
+                case 0x1u: // CMP 只写标志位；T2 不允许双低寄存器或 PC
+                    if ((dest < 8 && source < 8) || dest == kArm32ProgramCounter || source == kArm32ProgramCounter)
+                        Unknown(out);
+                    else
+                    {
+                        out.Kind = InstructionKind::Other;
+                        out.Dest = -1;
+                    }
+                    break;
+                case 0x2u: // MOV 写 PC 是保持 Thumb 状态的分支
+                    out.Kind = dest == kArm32ProgramCounter ? InstructionKind::Branch : InstructionKind::MoveRegister;
+                    out.Dest = dest == kArm32ProgramCounter ? -1 : dest;
+                    out.Base = source;
+                    break;
+                case 0x3u: // BX / BLX：bit7 为链接位，仅识别低三位为零的规范编码
+                {
+                    const bool link = (half & 0x0080u) != 0;
+                    if ((half & 0x7u) != 0 || (link && source == kArm32ProgramCounter))
+                    {
+                        Unknown(out);
+                        break;
+                    }
+                    out.Kind = link ? InstructionKind::Call : InstructionKind::Branch;
+                    out.Base = source;
+                    out.bSwitchesMode = true;
+                    break;
                 }
-                out.Kind = InstructionKind::Other;
-                out.Dest = dest;
+                }
                 return true;
             }
 
