@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -22,6 +23,14 @@ namespace nextdumper::analysis
             return "derived-exceeds-count";
         case ObjectHeaderOutcome::CountUnreadable:
             return "count-unreadable";
+        case ObjectHeaderOutcome::BoundaryChanged:
+            return "header-changed-during-validation";
+        case ObjectHeaderOutcome::CapacityContradicted:
+            return "capacity-boundary-contradicted";
+        case ObjectHeaderOutcome::FieldIdentityUnproven:
+            return "field-identity-unproven";
+        case ObjectHeaderOutcome::ReadIncomplete:
+            return "scan-or-header-read-incomplete";
         case ObjectHeaderOutcome::FullScanRejected:
             return "full-scan-rejected";
         case ObjectHeaderOutcome::BudgetStarved:
@@ -75,16 +84,27 @@ namespace nextdumper::analysis
             return leftOffset < rightOffset + rightSize && rightOffset < leftOffset + leftSize;
         }
 
-        bool IsLikelyObject(const MemoryView &memory, uintptr_t object)
+        bool IsLikelyObject(const MemoryView &memory, uintptr_t object, bool *readFailed = nullptr)
         {
             if (object == 0 || !memory.IsReadable(object, sizeof(uintptr_t)))
                 return false;
             uintptr_t vtable = 0;
             uintptr_t function = 0;
-            return ReadPointer(memory, object, vtable) && vtable != 0 &&
-                   memory.IsReadable(vtable, sizeof(uintptr_t)) &&
-                   ReadPointer(memory, vtable, function) && function != 0 &&
-                   memory.IsExecutable(function, sizeof(uintptr_t));
+            if (!ReadPointer(memory, object, vtable))
+            {
+                if (readFailed)
+                    *readFailed = true;
+                return false;
+            }
+            if (vtable == 0 || !memory.IsReadable(vtable, sizeof(uintptr_t)))
+                return false;
+            if (!ReadPointer(memory, vtable, function))
+            {
+                if (readFailed)
+                    *readFailed = true;
+                return false;
+            }
+            return function != 0 && memory.IsExecutable(function, sizeof(uintptr_t));
         }
 
         class NameResolver
@@ -253,6 +273,7 @@ namespace nextdumper::analysis
         struct ScanStats
         {
             uint64_t Tested = 0;
+            uint64_t ReadFailures = 0;
             uint64_t Valid = 0;
             uint64_t Empty = 0;
             uint64_t Invalid = 0;
@@ -291,6 +312,7 @@ namespace nextdumper::analysis
                 uintptr_t object = 0;
                 if (!item || !ReadPointer(memory, *item, object))
                 {
+                    ++stats.ReadFailures;
                     recordInvalid();
                     continue;
                 }
@@ -303,10 +325,17 @@ namespace nextdumper::analysis
                 }
                 stats.NonEmptyExtent = std::max(stats.NonEmptyExtent, index + 1);
                 int32_t reported = -1;
+                bool readFailed = false;
                 const auto indexAddress = AddOffset(object, layout.IndexOffset);
-                const bool valid = IsLikelyObject(memory, object) && indexAddress &&
-                                   ReadInt32(memory, *indexAddress, reported) && reported == index;
-                if (!valid)
+                bool valid = IsLikelyObject(memory, object, &readFailed) && indexAddress.has_value();
+                if (valid && !ReadInt32(memory, *indexAddress, reported))
+                {
+                    readFailed = true;
+                    valid = false;
+                }
+                if (readFailed)
+                    ++stats.ReadFailures;
+                if (!valid || reported != index)
                 {
                     recordInvalid();
                     continue;
@@ -546,6 +575,13 @@ namespace nextdumper::analysis
             int32_t NumChunks = 0;
             int32_t MaxElements = 0;
             int32_t ElementsPerChunk = -1;
+            // 匹配标准 FFixedUObjectArray 的相对字段模型；槽位扫描只能提供计数下界
+            [[nodiscard]] bool HasFixedFieldOrder() const
+            {
+                return MaxElementsAddress >= ObjectsAddress && CountAddress >= MaxElementsAddress &&
+                       MaxElementsAddress - ObjectsAddress == sizeof(uintptr_t) &&
+                       CountAddress - MaxElementsAddress == sizeof(int32_t);
+            }
         };
 
         bool SameHeader(const HeaderCandidate &left, const HeaderCandidate &right)
@@ -593,7 +629,8 @@ namespace nextdumper::analysis
                                                     uint64_t &remainingSteps,
                                                     size_t maxCandidates,
                                                     bool &stepBudgetExhausted,
-                                                    bool &candidateOverflow)
+                                                    bool &candidateOverflow,
+                                                    bool &readFailed)
         {
             std::vector<HeaderCandidate> headers;
             for (const uintptr_t reference : store.References)
@@ -608,7 +645,10 @@ namespace nextdumper::analysis
                         continue;
                     std::array<int32_t, kHeaderWindow / 4> values{};
                     if (!ReadExact(memory, base, values.data(), sizeof(values)))
+                    {
+                        readFailed = true;
                         continue;
+                    }
                     const int32_t pointerSize = static_cast<int32_t>(sizeof(uintptr_t));
                     if (store.Fixed)
                     {
@@ -678,7 +718,7 @@ namespace nextdumper::analysis
                             }
                             --remainingSteps;
                             const int32_t maxChunks = values[maxChunksOffset / 4];
-                            if (maxChunks <= numChunks || maxChunks > 64)
+                            if (maxChunks < numChunks || maxChunks > 64)
                                 continue;
                             for (int32_t maxElementsOffset = 0; maxElementsOffset < kHeaderWindow;
                                  maxElementsOffset += 4)
@@ -707,7 +747,7 @@ namespace nextdumper::analysis
                                     }
                                     --remainingSteps;
                                     const int32_t count = values[countOffset / 4];
-                                    if (count <= 0 || count >= maxElements ||
+                                    if (count <= 0 || count > maxElements ||
                                         static_cast<int64_t>(count) > static_cast<int64_t>(numChunks) * elementsPerChunk)
                                         continue;
                                     const std::array<int32_t, 4> offsets = {
@@ -754,17 +794,45 @@ namespace nextdumper::analysis
             return headers;
         }
 
-        uint64_t RequiredScanItems(const StoreObservation &store, int32_t capacity, int32_t elementsPerChunk)
-        {
-            return store.Fixed ? static_cast<uint64_t>(capacity)
-                               : store.Chunks.size() * static_cast<uint64_t>(elementsPerChunk);
-        }
-
         struct FullScanOutcome
         {
             ScanStats Stats;
+            int32_t PlannedCapacity = 0;
+            bool BudgetLimited = false;
+            bool ReadLimited = false;
             bool Passed = false;
+
+            [[nodiscard]] bool Complete() const
+            {
+                return !BudgetLimited && !ReadLimited && Stats.ReadFailures == 0 &&
+                       Stats.Tested == static_cast<uint64_t>(PlannedCapacity);
+            }
         };
+
+        // 可读范围只约束探测，不证明远端数组的分配容量
+        int32_t ReadableItemPrefix(const MemoryView &memory, uintptr_t storage, int32_t stride, int32_t wanted)
+        {
+            if (stride <= 0 || wanted <= 0)
+                return 0;
+            const auto readable = [&](int32_t count)
+            {
+                const uint64_t bytes = static_cast<uint64_t>(count) * static_cast<uint32_t>(stride);
+                return bytes <= UINTPTR_MAX - storage && memory.IsReadable(storage, static_cast<size_t>(bytes));
+            };
+            if (readable(wanted))
+                return wanted;
+            int32_t low = 0;
+            int32_t high = wanted;
+            while (low < high)
+            {
+                const int32_t mid = low + (high - low + 1) / 2;
+                if (readable(mid))
+                    low = mid;
+                else
+                    high = mid - 1;
+            }
+            return low;
+        }
 
         // 与 ScanFullStore 门禁同源的单因枚举，多因并存时并列输出，仅用于诊断
         std::string GateFailureReason(const ScanStats &stats)
@@ -776,6 +844,8 @@ namespace nextdumper::analysis
                     reason += "+";
                 reason += part;
             };
+            if (stats.ReadFailures != 0)
+                append("evidence-read-failed");
             if (stats.Valid < 8)
                 append("insufficient-valid");
             if (stats.InvalidBetweenValid > stats.Valid)
@@ -789,24 +859,67 @@ namespace nextdumper::analysis
                                       int32_t capacity, int32_t elementsPerChunk, size_t maxSamples,
                                       uint64_t &remainingBudget)
         {
-            remainingBudget -= RequiredScanItems(store, capacity, elementsPerChunk);
             FullScanOutcome outcome;
-            if (store.Fixed)
+            outcome.PlannedCapacity = capacity;
+            outcome.BudgetLimited = static_cast<uint64_t>(capacity) > remainingBudget;
+            int32_t remaining = static_cast<int32_t>(std::min<uint64_t>(capacity, remainingBudget));
+            for (size_t chunkIndex = 0; chunkIndex < store.Chunks.size() && remaining > 0; ++chunkIndex)
             {
-                ScanItems(memory, store.Root, store.Layout, 0, capacity, 0, maxSamples, outcome.Stats);
-            }
-            else
-            {
-                for (size_t chunkIndex = 0; chunkIndex < store.Chunks.size(); ++chunkIndex)
+                const int32_t wanted = store.Fixed ? remaining : std::min(elementsPerChunk, remaining);
+                const int32_t readable = ReadableItemPrefix(memory, store.Chunks[chunkIndex], store.Layout.Stride, wanted);
+                const int32_t baseIndex = store.Fixed ? 0 : static_cast<int32_t>(chunkIndex) * elementsPerChunk;
+                ScanItems(memory, store.Chunks[chunkIndex], store.Layout, baseIndex, readable,
+                          chunkIndex, maxSamples, outcome.Stats);
+                remainingBudget -= static_cast<uint64_t>(readable);
+                remaining -= readable;
+                if (readable != wanted)
                 {
-                    ScanItems(memory, store.Chunks[chunkIndex], store.Layout,
-                              static_cast<int32_t>(chunkIndex) * elementsPerChunk,
-                              elementsPerChunk, chunkIndex, maxSamples, outcome.Stats);
+                    outcome.ReadLimited = true;
+                    break;
                 }
             }
-            outcome.Passed = !(outcome.Stats.Valid < 8 || outcome.Stats.InvalidBetweenValid > outcome.Stats.Valid ||
-                               outcome.Stats.DerivedCount <= 0);
+            outcome.Passed = !outcome.ReadLimited && outcome.Stats.ReadFailures == 0 &&
+                             outcome.Stats.Valid >= 8 && outcome.Stats.InvalidBetweenValid <= outcome.Stats.Valid &&
+                             outcome.Stats.DerivedCount > 0;
             return outcome;
+        }
+
+        ObjectHeaderOutcome CheckHeaderSnapshot(const MemoryView &memory, const StoreObservation &store,
+                                                const HeaderCandidate &header, int32_t &countAtGate)
+        {
+            uintptr_t storage = 0;
+            int32_t capacity = 0;
+            if (!memory.ReadFreshBytes(header.CountAddress, &countAtGate, sizeof(countAtGate)).Ok())
+            {
+                countAtGate = -1;
+                return ObjectHeaderOutcome::CountUnreadable;
+            }
+            if (!memory.ReadFreshBytes(header.ObjectsAddress, &storage, sizeof(storage)).Ok() ||
+                !memory.ReadFreshBytes(header.MaxElementsAddress, &capacity, sizeof(capacity)).Ok())
+                return ObjectHeaderOutcome::ReadIncomplete;
+            if (storage != store.Root || countAtGate != header.Count || capacity != header.MaxElements ||
+                countAtGate <= 0 || countAtGate > capacity)
+                return ObjectHeaderOutcome::BoundaryChanged;
+            if (!store.Fixed)
+            {
+                int32_t chunks = 0;
+                int32_t maxChunks = 0;
+                if (!memory.ReadFreshBytes(header.NumChunksAddress, &chunks, sizeof(chunks)).Ok() ||
+                    !memory.ReadFreshBytes(header.MaxChunksAddress, &maxChunks, sizeof(maxChunks)).Ok())
+                    return ObjectHeaderOutcome::ReadIncomplete;
+                if (chunks != header.NumChunks || maxChunks != header.MaxChunks)
+                    return ObjectHeaderOutcome::BoundaryChanged;
+                for (size_t index = 0; index < store.Chunks.size(); ++index)
+                {
+                    const auto slot = AddOffset(storage, static_cast<int64_t>(index) * sizeof(uintptr_t));
+                    uintptr_t chunk = 0;
+                    if (!slot || !memory.ReadFreshBytes(*slot, &chunk, sizeof(chunk)).Ok())
+                        return ObjectHeaderOutcome::ReadIncomplete;
+                    if (chunk != store.Chunks[index])
+                        return ObjectHeaderOutcome::BoundaryChanged;
+                }
+            }
+            return ObjectHeaderOutcome::Validated;
         }
 
         struct OffsetStat
@@ -1088,6 +1201,10 @@ namespace nextdumper::analysis
             append(ObjectHeaderOutcome::FullScanRejected);
             append(ObjectHeaderOutcome::BudgetStarved);
             append(ObjectHeaderOutcome::CountUnreadable);
+            append(ObjectHeaderOutcome::BoundaryChanged);
+            append(ObjectHeaderOutcome::CapacityContradicted);
+            append(ObjectHeaderOutcome::FieldIdentityUnproven);
+            append(ObjectHeaderOutcome::ReadIncomplete);
             if (summary.empty())
                 summary = "unevaluated";
             return summary;
@@ -1299,9 +1416,11 @@ namespace nextdumper::analysis
 
                 bool headerStepExhausted = false;
                 bool headerOverflow = false;
+                bool headerReadFailed = false;
                 const auto headers = RecoverHeaders(memory, store, headerStepBudget,
                                                     options.MaxHeaderCandidates,
-                                                    headerStepExhausted, headerOverflow);
+                                                    headerStepExhausted, headerOverflow, headerReadFailed);
+                result.HeaderValidationIncomplete = result.HeaderValidationIncomplete || headerReadFailed;
                 result.HeaderCandidates += headers.size();
                 storeEvidence.HeaderCount = headers.size();
                 for (const HeaderCandidate &header : headers)
@@ -1354,112 +1473,100 @@ namespace nextdumper::analysis
                 {
                     HeaderCandidate Header;
                     ScanStats Full;
-                    // 与 DerivedCount 同一时刻的 Count，契约观察值以它为准
                     int32_t CountAtGate = -1;
                 };
                 std::vector<ValidatedHeader> validated;
+                std::vector<ValidatedHeader> observed;
                 std::vector<HeaderOutcomeRecord> headerOutcomes;
-                std::optional<FullScanOutcome> fullStats;
-                int32_t scannedCapacity = -1;
-                int32_t failedCapacity = -1;
-                ObjectHeaderOutcome failedCapacityOutcome = ObjectHeaderOutcome::FullScanRejected;
-                bool fullScanExhausted = false;
+                // 相同 store/item 形态共用物理扫描；chunk 映射不同的块长不能共用索引结论
+                std::map<int32_t, int32_t> plans;
                 for (const HeaderCandidate &header : headers)
                 {
-                    // fixed 容器的 MaxElements 是预分配上限，实际槽位由计数决定，按上限扫描会耗尽预算
-                    const int32_t capacity =
-                        store.Fixed ? header.Count
-                                    : static_cast<int32_t>(store.Chunks.size()) *
-                                          std::max(1, header.ElementsPerChunk);
-                    const uint64_t required = RequiredScanItems(store, capacity, header.ElementsPerChunk);
-                    const int32_t scanCapacity = static_cast<int32_t>(required);
-                    if (scanCapacity == failedCapacity)
-                    {
-                        if (failedCapacityOutcome == ObjectHeaderOutcome::BudgetStarved)
-                            ++result.FullScanBudgetHits;
-                        headerOutcomes.push_back({failedCapacityOutcome, fullScanBudget, scanCapacity});
-                        continue;
-                    }
-                    if (!fullStats || scannedCapacity != scanCapacity)
-                    {
-                        if (required > fullScanBudget)
-                        {
-                            ++result.FullScanBudgetHits;
-                            if (fullScanBudget == 0)
-                            {
-                                fullScanExhausted = true;
-                                break;
-                            }
-                            failedCapacity = scanCapacity;
-                            failedCapacityOutcome = ObjectHeaderOutcome::BudgetStarved;
-                            headerOutcomes.push_back(
-                                {ObjectHeaderOutcome::BudgetStarved, fullScanBudget, scanCapacity});
-                            continue;
-                        }
-                        const FullScanOutcome scan = ScanFullStore(memory, store, scanCapacity, header.ElementsPerChunk,
-                                                                   options.MaxSamples, fullScanBudget);
-                        fullStats = scan;
-                        scannedCapacity = scanCapacity;
-                        {
-                            ObjectFullScanEvidence scanEvidence;
-                            scanEvidence.Scanned = true;
-                            scanEvidence.Capacity = scanCapacity;
-                            scanEvidence.Tested = scan.Stats.Tested;
-                            scanEvidence.Valid = scan.Stats.Valid;
-                            scanEvidence.Empty = scan.Stats.Empty;
-                            scanEvidence.Invalid = scan.Stats.Invalid;
-                            scanEvidence.InvalidBetweenValid = scan.Stats.InvalidBetweenValid;
-                            scanEvidence.DerivedCount = scan.Stats.DerivedCount;
-                            scanEvidence.NonEmptyExtent = scan.Stats.NonEmptyExtent;
-                            scanEvidence.GatesPassed = scan.Passed;
-                            if (!scan.Passed)
-                                scanEvidence.GateFailure = GateFailureReason(scan.Stats);
-                            if (storeEvidence.FullScans.size() < kMaxFullScanEvidence)
-                                storeEvidence.FullScans.push_back(std::move(scanEvidence));
-                            ++storeEvidence.FullScanCount;
-                        }
-                        if (!scan.Passed)
-                        {
-                            failedCapacity = scanCapacity;
-                            failedCapacityOutcome = ObjectHeaderOutcome::FullScanRejected;
-                            headerOutcomes.push_back(
-                                {ObjectHeaderOutcome::FullScanRejected, fullScanBudget, scanCapacity});
-                            continue;
-                        }
-                    }
-                    // 在判定时刻重读同一地址，使 DerivedCount 与 Count 属于同一时刻
+                    const int32_t key = store.Fixed ? 0 : header.ElementsPerChunk;
+                    const int32_t planned = store.Fixed ? header.MaxElements
+                                                        : static_cast<int32_t>(store.Chunks.size()) * key;
+                    plans[key] = std::max(plans[key], planned);
+                }
+                std::map<int32_t, FullScanOutcome> scans;
+                for (const auto &[elementsPerChunk, planned] : plans)
+                {
+                    FullScanOutcome scan = ScanFullStore(memory, store, planned, elementsPerChunk,
+                                                         options.MaxSamples, fullScanBudget);
+                    if (scan.BudgetLimited)
+                        ++result.FullScanBudgetHits;
+                    if (scan.ReadLimited || scan.Stats.ReadFailures != 0)
+                        result.HeaderValidationIncomplete = true;
+                    ObjectFullScanEvidence evidence;
+                    evidence.Scanned = scan.Stats.Tested != 0;
+                    evidence.Capacity = static_cast<int64_t>(scan.Stats.Tested);
+                    evidence.PlannedCapacity = planned;
+                    evidence.Complete = scan.Complete();
+                    evidence.ReadFailures = scan.Stats.ReadFailures;
+                    evidence.Tested = scan.Stats.Tested;
+                    evidence.Valid = scan.Stats.Valid;
+                    evidence.Empty = scan.Stats.Empty;
+                    evidence.Invalid = scan.Stats.Invalid;
+                    evidence.InvalidBetweenValid = scan.Stats.InvalidBetweenValid;
+                    evidence.DerivedCount = scan.Stats.DerivedCount;
+                    evidence.NonEmptyExtent = scan.Stats.NonEmptyExtent;
+                    evidence.GatesPassed = scan.Passed;
+                    if (!scan.Passed)
+                        evidence.GateFailure = scan.ReadLimited ? "unreadable-store-extent" : GateFailureReason(scan.Stats);
+                    if (storeEvidence.FullScans.size() < kMaxFullScanEvidence)
+                        storeEvidence.FullScans.push_back(std::move(evidence));
+                    ++storeEvidence.FullScanCount;
+                    scans.emplace(elementsPerChunk, std::move(scan));
+                }
+                for (const HeaderCandidate &header : headers)
+                {
+                    const FullScanOutcome &scan = scans.at(store.Fixed ? 0 : header.ElementsPerChunk);
+                    const int64_t scanned = static_cast<int64_t>(scan.Stats.Tested);
                     int32_t countAtGate = -1;
-                    if (!ReadInt32(memory, header.CountAddress, countAtGate))
+                    ObjectHeaderOutcome outcome = CheckHeaderSnapshot(memory, store, header, countAtGate);
+                    if (outcome != ObjectHeaderOutcome::Validated)
                     {
-                        headerOutcomes.push_back(
-                            {ObjectHeaderOutcome::CountUnreadable, fullScanBudget, scanCapacity, -1});
-                        continue;
+                        result.HeaderValidationIncomplete = true;
                     }
-                    if (fullStats->Stats.DerivedCount > countAtGate)
+                    else if (scan.Stats.DerivedCount > header.MaxElements)
                     {
-                        headerOutcomes.push_back({ObjectHeaderOutcome::DerivedExceedsCount, fullScanBudget,
-                                                  scanCapacity, countAtGate});
-                        continue;
+                        outcome = ObjectHeaderOutcome::CapacityContradicted;
                     }
-                    validated.push_back({header, fullStats->Stats, countAtGate});
-                    headerOutcomes.push_back(
-                        {ObjectHeaderOutcome::Validated, fullScanBudget, scanCapacity, countAtGate});
+                    else if (scan.Stats.DerivedCount > countAtGate)
+                    {
+                        outcome = ObjectHeaderOutcome::DerivedExceedsCount;
+                    }
+                    else if (!scan.Complete())
+                    {
+                        outcome = scan.BudgetLimited ? ObjectHeaderOutcome::BudgetStarved : ObjectHeaderOutcome::ReadIncomplete;
+                        observed.push_back({header, scan.Stats, countAtGate});
+                    }
+                    else if (!scan.Passed)
+                    {
+                        outcome = ObjectHeaderOutcome::FullScanRejected;
+                    }
+                    else if (store.Fixed && !header.HasFixedFieldOrder())
+                    {
+                        outcome = ObjectHeaderOutcome::FieldIdentityUnproven;
+                        observed.push_back({header, scan.Stats, countAtGate});
+                    }
+                    else
+                    {
+                        validated.push_back({header, scan.Stats, countAtGate});
+                    }
+                    headerOutcomes.push_back({outcome, fullScanBudget, scanned, countAtGate});
                 }
                 captureHeaderEvidence(headerOutcomes);
                 result.HeaderValidations += validated.size();
-                if (fullScanExhausted)
-                {
-                    finishStoreEvidence("budget-exhausted");
-                    result.SeedBudgetExhausted = true;
-                    processingBudgetExhausted = true;
-                    break;
-                }
+                const bool onlyObserved = validated.empty();
+                if (onlyObserved)
+                    validated = std::move(observed);
                 if (validated.size() != 1)
                 {
                     if (headers.empty())
                         finishStoreEvidence("no-header");
                     else if (validated.size() > 1)
                     {
+                        result.ContractsAmbiguous = true;
                         bool equivalent = true;
                         for (size_t index = 1; index < validated.size(); ++index)
                             equivalent = equivalent && SameHeader(validated[index - 1].Header,
@@ -1480,7 +1587,7 @@ namespace nextdumper::analysis
 
                 ObjectArrayContract contract;
                 contract.Root = selected.Header.Root;
-                contract.State = names.Available() ? ContractState::Validated : ContractState::Observed;
+                contract.State = !onlyObserved && names.Available() ? ContractState::Validated : ContractState::Observed;
                 ObjectArrayFields &fields = contract.ObjectArray;
                 fields.ObjectsOffset = selected.Header.ObjectsOffset;
                 fields.MaxElementsOffset = selected.Header.MaxElementsOffset;
@@ -1509,7 +1616,7 @@ namespace nextdumper::analysis
                 result.UObjectLayouts.push_back(std::move(uobject));
                 if (result.Seeds.size() < options.MaxSeeds)
                     result.Seeds.push_back(std::move(seed));
-                finishStoreEvidence("contract");
+                finishStoreEvidence(onlyObserved ? "observed-header" : "contract");
             }
         }
 
@@ -1523,7 +1630,8 @@ namespace nextdumper::analysis
             if (!validated)
                 validated = &contract;
         }
-        if (result.BudgetExhausted || result.SeedBudgetExhausted)
+        if (result.BudgetExhausted || result.SeedBudgetExhausted || result.HeaderValidationIncomplete ||
+            result.FullScanBudgetHits != 0 || result.HeaderOverflowStores != 0)
         {
             for (ObjectArrayContract &contract : result.Contracts)
             {

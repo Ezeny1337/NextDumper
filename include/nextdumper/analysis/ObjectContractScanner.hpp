@@ -82,6 +82,10 @@ namespace nextdumper::analysis
         BudgetStarved,
         CountUnreadable,
         NotEvaluated,
+        BoundaryChanged,
+        CapacityContradicted,
+        FieldIdentityUnproven,
+        ReadIncomplete,
     };
 
     [[nodiscard]] const char *ObjectHeaderOutcomeName(ObjectHeaderOutcome outcome);
@@ -108,6 +112,9 @@ namespace nextdumper::analysis
     {
         bool Scanned = false;
         int64_t Capacity = -1;
+        int64_t PlannedCapacity = -1;
+        bool Complete = false;
+        uint64_t ReadFailures = 0;
         uint64_t Tested = 0;
         uint64_t Valid = 0;
         uint64_t Empty = 0;
@@ -172,12 +179,14 @@ namespace nextdumper::analysis
         bool BudgetExhausted = false;
         bool SeedBudgetExhausted = false;
         bool ContractsAmbiguous = false;
+        bool HeaderValidationIncomplete = false;
         std::string Error;
 
         [[nodiscard]] bool IsComplete() const
         {
             return Error.empty() && ScannedBytes != 0 && ScannedBytes == PlannedBytes && !BudgetExhausted &&
-                   !SeedBudgetExhausted && HeaderOverflowStores == 0 && FullScanBudgetHits == 0 && ContractsOmitted == 0;
+                   !SeedBudgetExhausted && !HeaderValidationIncomplete && HeaderOverflowStores == 0 &&
+                   FullScanBudgetHits == 0 && ContractsOmitted == 0;
         }
     };
 

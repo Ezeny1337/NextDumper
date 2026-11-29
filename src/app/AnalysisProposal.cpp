@@ -191,6 +191,7 @@ namespace nextdumper::app
                 proposal.layout.kind = ::nextdumper::binding::ObjectContainerKind::Fixed;
                 proposal.layout.objectsOffset = fields.ObjectsOffset;
                 proposal.layout.numElementsOffset = fields.NumElementsOffset;
+                proposal.layout.maxElementsOffset = fields.MaxElementsOffset;
                 proposal.layout.itemObjectOffset = fields.ItemObjectOffset;
                 proposal.layout.itemStride = fields.ItemStride;
                 proposal.layout.itemIndexOffset = fields.ItemIndexOffset;

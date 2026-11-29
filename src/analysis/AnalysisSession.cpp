@@ -660,6 +660,9 @@ namespace nextdumper::analysis
                     std::string scanMessage =
                         "store=" + common::Hex(storeEvidence.Root) +
                         " capacity=" + std::to_string(scanEvidence.Capacity) +
+                        " planned_capacity=" + std::to_string(scanEvidence.PlannedCapacity) +
+                        " scan_complete=" + std::to_string(scanEvidence.Complete) +
+                        " read_failures=" + std::to_string(scanEvidence.ReadFailures) +
                         " tested=" + std::to_string(scanEvidence.Tested) +
                         " valid=" + std::to_string(scanEvidence.Valid) +
                         " empty=" + std::to_string(scanEvidence.Empty) +
@@ -721,6 +724,7 @@ namespace nextdumper::analysis
                                   " header_validations=" + std::to_string(objectScan.HeaderValidations) +
                                   " header_overflow_stores=" + std::to_string(objectScan.HeaderOverflowStores) +
                                   " full_scan_budget_hits=" + std::to_string(objectScan.FullScanBudgetHits) +
+                                  " header_validation_incomplete=" + std::to_string(objectScan.HeaderValidationIncomplete) +
                                   " seed_candidates=" + std::to_string(objectScan.SeedCandidates) +
                                   " seeds=" + std::to_string(objectScan.Seeds.size()) +
                                   " contracts=" + std::to_string(objectScan.Contracts.size()) +

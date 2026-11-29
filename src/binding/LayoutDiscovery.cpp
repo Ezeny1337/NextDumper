@@ -225,10 +225,12 @@ namespace nextdumper::binding
         void AddUniqueObjectCandidate(std::vector<std::pair<ObjectContainerLayout, double>> &out,
                                       ObjectContainerLayout layout,
                                       double confidence,
-                                      int32_t maxCandidates)
+                                      int32_t maxCandidates,
+                                      bool &candidateOverflow)
         {
             for (const auto &[existing, score] : out)
             {
+                (void)score;
                 if (existing.kind == layout.kind && existing.objectsOffset == layout.objectsOffset &&
                     existing.numElementsOffset == layout.numElementsOffset &&
                     existing.maxElementsOffset == layout.maxElementsOffset &&
@@ -243,7 +245,10 @@ namespace nextdumper::binding
             std::sort(out.begin(), out.end(), [](const auto &left, const auto &right)
                       { return left.second > right.second; });
             if (static_cast<int32_t>(out.size()) > maxCandidates)
+            {
+                candidateOverflow = true;
                 out.resize(static_cast<size_t>(maxCandidates));
+            }
         }
     } // namespace
 
@@ -408,6 +413,329 @@ namespace nextdumper::binding
             return resolvedCache.emplace(key, highest).first->second;
         };
 
+        constexpr size_t kMaxFixedBoundaryProbes = 4096;
+        constexpr size_t kMaxFixedCandidates = 8192;
+        struct FixedCandidate
+        {
+            int32_t objectsOffset = -1;
+            int32_t countOffset = -1;
+            int32_t capacityOffset = -1;
+            int32_t count = 0;
+            int32_t capacity = 0;
+            double score = 0.0;
+            bool standardFields = false;
+        };
+        using FixedShapeKey = std::tuple<uintptr_t, int32_t, int32_t, int32_t, bool>;
+        struct FixedProbeGroup
+        {
+            std::vector<FixedCandidate> candidates;
+        };
+        std::map<FixedShapeKey, FixedProbeGroup> fixedGroups;
+        std::set<int32_t> fixedStorageOffsets;
+        std::set<int32_t> fixedCountOffsets;
+        std::set<int32_t> fixedCapacityOffsets;
+        size_t fixedCandidateCount = 0;
+        const uint64_t fixedGeneration = memory_.AddressSpaceGeneration();
+        std::array<uint8_t, headerBytes> fixedInitialHeader{};
+        const bool fixedHeaderReadable =
+            memory_.ReadFreshBytes(root, fixedInitialHeader.data(), fixedInitialHeader.size()).Ok();
+        const auto readHeaderInt = [&](int32_t offset, int32_t &value)
+        {
+            if (offset < 0 || offset > headerBytes - static_cast<int32_t>(sizeof(value)))
+                return false;
+            std::memcpy(&value, fixedInitialHeader.data() + offset, sizeof(value));
+            return true;
+        };
+        if (fixedHeaderReadable)
+        {
+            for (int32_t pointerOffset = 0;
+                 pointerOffset <= headerBytes - static_cast<int32_t>(sizeof(uintptr_t)) && !result.candidateOverflow;
+                 pointerOffset += 4)
+            {
+                uintptr_t rawStorage = 0;
+                std::memcpy(&rawStorage, fixedInitialHeader.data() + pointerOffset, sizeof(rawStorage));
+                const uintptr_t storage = decode.objectStorage(rawStorage, root + static_cast<uintptr_t>(pointerOffset));
+                if (!IsReadablePointer(memory_, storage))
+                    continue;
+
+                for (int packed = 0; packed <= (sizeof(uintptr_t) == 8 ? 1 : 0) && !result.candidateOverflow; ++packed)
+                {
+                    const Shape &shape = shapeFor(storage, false, packed != 0, 0);
+                    if (!shape.valid)
+                        continue;
+                    const FixedShapeKey key = std::make_tuple(storage, shape.stride, shape.objectOffset,
+                                                              shape.indexOffset, packed != 0);
+                    for (int32_t countOffset = 0;
+                         countOffset <= headerBytes - static_cast<int32_t>(sizeof(int32_t)) && !result.candidateOverflow;
+                         countOffset += 4)
+                    {
+                        if (Overlaps(countOffset, static_cast<int32_t>(sizeof(int32_t)), pointerOffset,
+                                     static_cast<int32_t>(sizeof(uintptr_t))))
+                            continue;
+                        int32_t rawCount = 0;
+                        if (!readHeaderInt(countOffset, rawCount))
+                            continue;
+                        const int32_t count = decode.objectCount(rawCount, root + static_cast<uintptr_t>(countOffset));
+                        if (count < 64 || count > 0x08000000)
+                            continue;
+
+                        for (int32_t capacityOffset = 0;
+                             capacityOffset <= headerBytes - static_cast<int32_t>(sizeof(int32_t)); capacityOffset += 4)
+                        {
+                            if (capacityOffset == countOffset ||
+                                Overlaps(capacityOffset, static_cast<int32_t>(sizeof(int32_t)), pointerOffset,
+                                         static_cast<int32_t>(sizeof(uintptr_t))))
+                                continue;
+                            int32_t rawCapacity = 0;
+                            if (!readHeaderInt(capacityOffset, rawCapacity))
+                                continue;
+                            const int32_t capacity = decode.objectCount(
+                                rawCapacity, root + static_cast<uintptr_t>(capacityOffset));
+                            if (capacity < count || capacity > 0x08000000)
+                                continue;
+
+                            const bool standardFields =
+                                capacityOffset == pointerOffset + static_cast<int32_t>(sizeof(uintptr_t)) &&
+                                countOffset == capacityOffset + static_cast<int32_t>(sizeof(int32_t));
+                            FixedProbeGroup &group = fixedGroups[key];
+                            const bool duplicate = std::any_of(
+                                group.candidates.begin(), group.candidates.end(),
+                                [&](const FixedCandidate &candidate)
+                                {
+                                    return candidate.objectsOffset == pointerOffset &&
+                                           candidate.countOffset == countOffset &&
+                                           candidate.capacityOffset == capacityOffset;
+                                });
+                            if (duplicate)
+                                continue;
+                            if (fixedCandidateCount >= kMaxFixedCandidates)
+                            {
+                                result.candidateOverflow = true;
+                                break;
+                            }
+
+                            group.candidates.push_back({pointerOffset, countOffset, capacityOffset,
+                                                        count, capacity, 0.30 + 0.70 * shape.confidence,
+                                                        standardFields});
+                            ++fixedCandidateCount;
+                            if (standardFields)
+                            {
+                                fixedStorageOffsets.insert(pointerOffset);
+                                fixedCountOffsets.insert(countOffset);
+                                fixedCapacityOffsets.insert(capacityOffset);
+                            }
+                        }
+                    }
+                }
+            }
+
+            size_t fixedEvidence = 0;
+            const auto addFixedEvidence = [&](std::string line)
+            {
+                if (fixedEvidence < kMaxDiscoveryEvidence)
+                {
+                    result.Evidence.push_back(std::move(line));
+                    ++fixedEvidence;
+                }
+            };
+            size_t totalFixedProbes = 0;
+            std::vector<std::pair<ObjectContainerLayout, double>> standardFixedLayouts;
+            for (const auto &[key, group] : fixedGroups)
+            {
+                if (group.candidates.empty())
+                    continue;
+                const uintptr_t storage = std::get<0>(key);
+                const int32_t itemStride = std::get<1>(key);
+                const int32_t objectOffset = std::get<2>(key);
+                const int32_t indexOffset = std::get<3>(key);
+                const bool packed = std::get<4>(key);
+                std::set<int32_t> probeIndices;
+                const int32_t maxCapacity = std::max_element(
+                                                group.candidates.begin(), group.candidates.end(),
+                                                [](const FixedCandidate &left, const FixedCandidate &right)
+                                                { return left.capacity < right.capacity; })
+                                                ->capacity;
+                bool planTruncated = false;
+                const auto addProbe = [&](int64_t index)
+                {
+                    if (index < 0 || index >= maxCapacity || planTruncated)
+                        return;
+                    const int32_t sample = static_cast<int32_t>(index);
+                    if (probeIndices.find(sample) != probeIndices.end())
+                        return;
+                    if (probeIndices.size() >= kMaxFixedBoundaryProbes)
+                    {
+                        planTruncated = true;
+                        return;
+                    }
+                    probeIndices.insert(sample);
+                };
+                addProbe(0);
+                for (int32_t index = 1; index < std::min<int32_t>(64, maxCapacity) && !planTruncated; ++index)
+                    addProbe(index);
+                for (const FixedCandidate &candidate : group.candidates)
+                {
+                    for (int32_t delta = -8; delta <= 64 && !planTruncated; ++delta)
+                        addProbe(static_cast<int64_t>(candidate.count) + delta);
+                    for (int64_t step = 64; static_cast<int64_t>(candidate.count) + step < candidate.capacity && !planTruncated;
+                         step *= 2)
+                        addProbe(static_cast<int64_t>(candidate.count) + step);
+                    for (int32_t delta = -8; delta <= 64 && !planTruncated; ++delta)
+                        addProbe(static_cast<int64_t>(candidate.capacity) + delta);
+                    for (int64_t step = 64; static_cast<int64_t>(candidate.capacity) + step < maxCapacity && !planTruncated;
+                         step *= 2)
+                        addProbe(static_cast<int64_t>(candidate.capacity) + step);
+                }
+
+                if (planTruncated || probeIndices.size() > kMaxFixedBoundaryProbes - totalFixedProbes)
+                {
+                    result.fixedProbeIncomplete = true;
+                    addFixedEvidence("fixed store=" + Hex(storage) + " status=field-identity-unproven reason=probe-budget");
+                    continue;
+                }
+                totalFixedProbes += probeIndices.size();
+
+                enum class ProbeState : uint8_t
+                {
+                    Empty,
+                    Resolved,
+                    Unreadable,
+                    IndexMismatch,
+                };
+                std::map<int32_t, ProbeState> probeStates;
+                std::set<int32_t> resolvedIndices;
+                for (const int32_t index : probeIndices)
+                {
+                    const auto item = Scaled(storage, index, itemStride);
+                    uintptr_t object = 0;
+                    if (!item || !ReadItemObject(*item, objectOffset, packed, decode, object))
+                    {
+                        probeStates.emplace(index, ProbeState::Unreadable);
+                        continue;
+                    }
+                    if (object == 0)
+                    {
+                        probeStates.emplace(index, ProbeState::Empty);
+                        continue;
+                    }
+                    const auto indexAddress = Add(object, static_cast<uintptr_t>(indexOffset));
+                    int32_t rawIndex = 0;
+                    if (!indexAddress || !ReadInt32(memory_, *indexAddress, rawIndex))
+                    {
+                        probeStates.emplace(index, ProbeState::Unreadable);
+                        continue;
+                    }
+                    if (decode.objectIndex(rawIndex, *indexAddress) != index)
+                    {
+                        probeStates.emplace(index, ProbeState::IndexMismatch);
+                        continue;
+                    }
+                    probeStates.emplace(index, ProbeState::Resolved);
+                    resolvedIndices.insert(index);
+                }
+
+                for (const FixedCandidate &candidate : group.candidates)
+                {
+                    const auto firstResolvedAtOrAbove = [&](int32_t bound)
+                    {
+                        const auto found = resolvedIndices.lower_bound(bound);
+                        return found == resolvedIndices.end() ? -1 : *found;
+                    };
+                    const int32_t countContradiction = firstResolvedAtOrAbove(candidate.count);
+                    const int32_t capacityContradiction = firstResolvedAtOrAbove(candidate.capacity);
+                    if (countContradiction >= 0 || capacityContradiction >= 0)
+                    {
+                        addFixedEvidence("fixed count_offset=" + std::to_string(candidate.countOffset) +
+                                         " count=" + std::to_string(candidate.count) +
+                                         " capacity_offset=" + std::to_string(candidate.capacityOffset) +
+                                         " capacity=" + std::to_string(candidate.capacity) +
+                                         " status=rejected reason=" +
+                                         (countContradiction >= 0 ? "count-boundary index=" + std::to_string(countContradiction)
+                                                                  : "capacity-boundary index=" + std::to_string(capacityContradiction)));
+                        continue;
+                    }
+
+                    if (!candidate.standardFields)
+                    {
+                        addFixedEvidence("fixed count_offset=" + std::to_string(candidate.countOffset) +
+                                         " count=" + std::to_string(candidate.count) +
+                                         " capacity_offset=" + std::to_string(candidate.capacityOffset) +
+                                         " capacity=" + std::to_string(candidate.capacity) +
+                                         " status=field-identity-unproven");
+                        continue;
+                    }
+
+                    const auto unreadable = std::find_if(
+                        probeStates.begin(), probeStates.lower_bound(candidate.capacity),
+                        [](const auto &entry)
+                        { return entry.second == ProbeState::Unreadable || entry.second == ProbeState::IndexMismatch; });
+                    if (unreadable != probeStates.lower_bound(candidate.capacity))
+                    {
+                        result.fixedProbeIncomplete = true;
+                        addFixedEvidence("fixed count=" + std::to_string(candidate.count) +
+                                         " capacity=" + std::to_string(candidate.capacity) +
+                                         " status=rejected reason=probe-incomplete index=" +
+                                         std::to_string(unreadable->first));
+                        continue;
+                    }
+                    ObjectContainerLayout layout;
+                    layout.kind = ObjectContainerKind::Fixed;
+                    layout.objectsOffset = candidate.objectsOffset;
+                    layout.numElementsOffset = candidate.countOffset;
+                    layout.maxElementsOffset = candidate.capacityOffset;
+                    layout.itemObjectOffset = objectOffset;
+                    layout.itemStride = itemStride;
+                    layout.itemIndexOffset = indexOffset;
+                    layout.packedPointers = packed;
+                    standardFixedLayouts.emplace_back(std::move(layout), candidate.score);
+                    addFixedEvidence("fixed count_offset=" + std::to_string(candidate.countOffset) +
+                                     " count=" + std::to_string(candidate.count) +
+                                     " capacity_offset=" + std::to_string(candidate.capacityOffset) +
+                                     " capacity=" + std::to_string(candidate.capacity) +
+                                     " probes=" + std::to_string(probeIndices.size()) +
+                                     " resolved=" + std::to_string(resolvedIndices.size()) +
+                                     " status=standard-relative-candidate");
+                }
+            }
+
+            if (!fixedGroups.empty())
+            {
+                std::array<uint8_t, headerBytes> fixedFinalHeader{};
+                const bool finalHeaderReadable =
+                    memory_.ReadFreshBytes(root, fixedFinalHeader.data(), fixedFinalHeader.size()).Ok();
+                bool stable = finalHeaderReadable && memory_.AddressSpaceGeneration() == fixedGeneration;
+                const auto sameField = [&](int32_t offset, size_t size)
+                {
+                    return std::memcmp(fixedInitialHeader.data() + offset,
+                                       fixedFinalHeader.data() + offset, size) == 0;
+                };
+                for (const int32_t offset : fixedStorageOffsets)
+                    stable = stable && sameField(offset, sizeof(uintptr_t));
+                for (const int32_t offset : fixedCountOffsets)
+                    stable = stable && sameField(offset, sizeof(int32_t));
+                for (const int32_t offset : fixedCapacityOffsets)
+                    stable = stable && sameField(offset, sizeof(int32_t));
+                if (!stable)
+                {
+                    result.fixedProbeIncomplete = true;
+                    addFixedEvidence("fixed status=rejected reason=snapshot-changed");
+                }
+                else
+                {
+                    for (auto &[layout, score] : standardFixedLayouts)
+                        AddUniqueObjectCandidate(result.Layouts, std::move(layout), score, maxCandidates,
+                                                 result.candidateOverflow);
+                }
+            }
+        }
+        else
+        {
+            result.fixedProbeIncomplete = true;
+            result.Evidence.push_back("fixed status=unavailable reason=header-snapshot-unreadable");
+        }
+        if (result.candidateOverflow)
+            result.Evidence.push_back("fixed status=truncated reason=candidate-overflow");
+
         for (int32_t pointerOffset = 0; pointerOffset <= headerBytes - static_cast<int32_t>(sizeof(uintptr_t)); pointerOffset += 4)
         {
             uintptr_t rawStorage = 0;
@@ -425,19 +753,6 @@ namespace nextdumper::binding
                 count = decode.objectCount(count, root + static_cast<uintptr_t>(countOffset));
                 if (count < 64 || count > 0x08000000)
                     continue;
-
-                const auto &fixedShape = shapeFor(storage, false, false, 0);
-                if (fixedShape.valid)
-                {
-                    ObjectContainerLayout layout;
-                    layout.kind = ObjectContainerKind::Fixed;
-                    layout.objectsOffset = pointerOffset;
-                    layout.numElementsOffset = countOffset;
-                    layout.itemObjectOffset = fixedShape.objectOffset;
-                    layout.itemStride = fixedShape.stride;
-                    layout.itemIndexOffset = fixedShape.indexOffset;
-                    AddUniqueObjectCandidate(result.Layouts, std::move(layout), 0.30 + 0.70 * fixedShape.confidence, maxCandidates);
-                }
 
                 for (int32_t maxElementsOffset = 0; maxElementsOffset <= headerBytes - static_cast<int32_t>(sizeof(int32_t)); maxElementsOffset += 4)
                 {
@@ -557,7 +872,8 @@ namespace nextdumper::binding
                                 // 接受与否仍由下游探针的 valid/confidence 门槛决定
                                 layout.chunkFieldsValidated = true;
                                 AddUniqueObjectCandidate(result.Layouts, std::move(layout),
-                                                         0.35 + 0.65 * chunkShape.confidence, maxCandidates);
+                                                         0.35 + 0.65 * chunkShape.confidence, maxCandidates,
+                                                         result.candidateOverflow);
                                 if (chunkEvidence < kMaxDiscoveryEvidence)
                                 {
                                     ++chunkEvidence;
@@ -847,7 +1163,8 @@ namespace nextdumper::binding
                         result.Evidence.push_back(prefix + " status=rejected reason=layout-invalid");
                         continue;
                     }
-                    AddUniqueObjectCandidate(result.Layouts, layout, 0.90 + 0.10 * best.confidence, maxCandidates);
+                    AddUniqueObjectCandidate(result.Layouts, layout, 0.90 + 0.10 * best.confidence, maxCandidates,
+                                             result.candidateOverflow);
                     result.Evidence.push_back(prefix + " item_stride=" + std::to_string(best.stride) +
                                               " item_index=" + std::to_string(best.indexOffset) +
                                               " valid=" + std::to_string(best.valid) +

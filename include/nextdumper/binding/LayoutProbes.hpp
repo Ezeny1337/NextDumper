@@ -20,6 +20,7 @@ namespace nextdumper::binding
         int32_t empty = 0;
         std::vector<std::string> evidence;
         std::vector<std::string> failures;
+        bool incomplete = false;
     };
 
     class ObjectLayoutProbe

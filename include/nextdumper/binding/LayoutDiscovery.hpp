@@ -24,12 +24,15 @@ namespace nextdumper::binding
     {
         std::vector<std::pair<ObjectContainerLayout, double>> Layouts;
         std::vector<std::string> Evidence;
+        bool candidateOverflow = false;
     };
 
     struct ObjectLayoutDiscoveryResult
     {
         std::vector<std::pair<ObjectContainerLayout, double>> Layouts;
         std::vector<std::string> Evidence;
+        bool candidateOverflow = false;
+        bool fixedProbeIncomplete = false;
     };
 
     class ObjectLayoutDiscovery

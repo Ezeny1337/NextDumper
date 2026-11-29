@@ -192,6 +192,39 @@ namespace nextdumper::binding
         double bestObjectScore = -1.0;
         double bestNameScore = -1.0;
         size_t semanticRejections = 0;
+        struct FixedIdentity
+        {
+            uintptr_t objects = 0;
+            uintptr_t count = 0;
+            uintptr_t capacity = 0;
+            int32_t itemObjectOffset = -1;
+            int32_t itemStride = -1;
+            int32_t itemIndexOffset = -1;
+            bool packedPointers = false;
+
+            bool operator==(const FixedIdentity &) const = default;
+        };
+        std::optional<FixedIdentity> validatedFixedIdentity;
+        bool fixedIdentityAmbiguous = false;
+        bool validatedChunkedIdentity = false;
+        bool objectSearchIncomplete = false;
+        const auto fixedIdentityFor = [](uintptr_t root, const ObjectContainerLayout &layout)
+            -> std::optional<FixedIdentity>
+        {
+            const auto address = [root](int32_t offset) -> std::optional<uintptr_t>
+            {
+                if (offset < 0 || static_cast<uintptr_t>(offset) > UINTPTR_MAX - root)
+                    return std::nullopt;
+                return root + static_cast<uintptr_t>(offset);
+            };
+            const auto objects = address(layout.objectsOffset);
+            const auto count = address(layout.numElementsOffset);
+            const auto capacity = address(layout.maxElementsOffset);
+            if (!objects || !count || !capacity)
+                return std::nullopt;
+            return FixedIdentity{*objects, *count, *capacity, layout.itemObjectOffset,
+                                 layout.itemStride, layout.itemIndexOffset, layout.packedPointers};
+        };
         const auto appliesTo = [](const std::optional<uintptr_t> &scope, uintptr_t root)
         { return !scope || *scope == root; };
 
@@ -277,6 +310,7 @@ namespace nextdumper::binding
                          " target=" + RootTargetName(objectRoot.target) +
                          " depth=" + std::to_string(objectRoot.depth));
             std::vector<std::pair<ObjectContainerLayout, double>> objectLayouts;
+            bool objectCandidatesIncomplete = false;
             if (hints.objects && appliesTo(hints.objectRoot, objectRoot.address))
             {
                 objectLayouts = {{*hints.objects, 1.0}};
@@ -287,6 +321,7 @@ namespace nextdumper::binding
                 {
                     const StandardObjectLayoutResult standard =
                         objectDiscovery.DiscoverStandard(objectRoot.address, objectRoot.target, decode);
+                    objectCandidatesIncomplete = standard.candidateOverflow;
                     for (const std::string &line : standard.Evidence)
                     {
                         if (progress)
@@ -294,12 +329,12 @@ namespace nextdumper::binding
                     }
                     objectLayouts = standard.Layouts;
                 }
-                if (objectLayouts.empty())
+                if (objectLayouts.empty() && !objectCandidatesIncomplete)
                 {
-                    // 标准表导出的布局全部被数据否定时，独立发现仍有机会
-                    // 它不假设引擎的字段声明顺序，只用 chunk 表实测值判定字段位置
+                    // 标准候选被数据否定后按结构族探测；固定族保留 P/Max/Num 的字段身份
                     const ObjectLayoutDiscoveryResult discovered =
                         objectDiscovery.Discover(objectRoot.address, decode);
+                    objectCandidatesIncomplete = discovered.candidateOverflow || discovered.fixedProbeIncomplete;
                     for (const std::string &line : discovered.Evidence)
                     {
                         if (progress)
@@ -307,6 +342,14 @@ namespace nextdumper::binding
                     }
                     objectLayouts = discovered.Layouts;
                 }
+            }
+            if (objectCandidatesIncomplete)
+            {
+                objectSearchIncomplete = true;
+                if (progress)
+                    progress("binding_object_root root=" + Hex(objectRoot.address) +
+                             " accepted=0 reason=object-candidate-search-incomplete");
+                continue;
             }
             size_t acceptedObjectLayouts = 0;
             for (const auto &[objectLayout, objectScore] : objectLayouts)
@@ -323,10 +366,10 @@ namespace nextdumper::binding
                     for (const auto &evidence : objectReport.evidence)
                         progress("binding_object_evidence root=" + Hex(objectRoot.address) + " " + evidence);
                 }
+                objectSearchIncomplete = objectSearchIncomplete || objectReport.incomplete;
                 if (!objectReport.accepted)
                     continue;
                 ++acceptedObjectLayouts;
-
                 for (const auto &group : discoveredNames)
                 {
                     const uintptr_t nameRoot = group.root;
@@ -356,8 +399,16 @@ namespace nextdumper::binding
                         binding.report.nameContainerValidated = true;
                         ue::SchemaResolutionReport semantics;
                         auto objectSchema = std::make_shared<ue::EngineSchema>();
+                        const uint64_t semanticReadFailures = memory_.Stats().failures;
                         binding.report.semanticValidationPassed =
                             ue::ValidateBindingObjects(memory_, binding, semantics, objectSchema.get());
+                        if (objectLayout.kind == ObjectContainerKind::Fixed &&
+                            memory_.Stats().failures != semanticReadFailures)
+                        {
+                            objectSearchIncomplete = true;
+                            binding.report.semanticValidationPassed = false;
+                            semantics.failures.push_back("fixed binding semantic evidence contains failed reads");
+                        }
                         if (!binding.report.semanticValidationPassed)
                         {
                             ++semanticRejections;
@@ -371,6 +422,25 @@ namespace nextdumper::binding
                                     progress("binding_semantics evidence=" + evidence);
                             }
                             continue;
+                        }
+                        if (objectLayout.kind == ObjectContainerKind::Fixed)
+                        {
+                            const auto identity = fixedIdentityFor(objectRoot.address, objectLayout);
+                            if (!identity)
+                            {
+                                fixedIdentityAmbiguous = true;
+                                continue;
+                            }
+                            if (!validatedFixedIdentity)
+                                validatedFixedIdentity = *identity;
+                            else if (*validatedFixedIdentity != *identity)
+                                fixedIdentityAmbiguous = true;
+                            fixedIdentityAmbiguous = fixedIdentityAmbiguous || validatedChunkedIdentity;
+                        }
+                        else
+                        {
+                            validatedChunkedIdentity = true;
+                            fixedIdentityAmbiguous = fixedIdentityAmbiguous || validatedFixedIdentity.has_value();
                         }
                         binding.objectSchema = std::move(objectSchema);
                         binding.report.evidence.insert(binding.report.evidence.end(), semantics.evidence.begin(), semantics.evidence.end());
@@ -431,6 +501,18 @@ namespace nextdumper::binding
         {
             if (progress)
                 progress("binding_validation accepted=0 reason=address-space-generation-changed");
+            return std::nullopt;
+        }
+        if (objectSearchIncomplete)
+        {
+            if (progress)
+                progress("binding_validation accepted=0 reason=object-candidate-search-incomplete");
+            return std::nullopt;
+        }
+        if (fixedIdentityAmbiguous)
+        {
+            if (progress)
+                progress("binding_validation accepted=0 reason=fixed-identity-ambiguous");
             return std::nullopt;
         }
         if (bestBinding && progress)

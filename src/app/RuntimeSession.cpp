@@ -125,6 +125,10 @@ namespace nextdumper::app
             {
                 return source_.ReadBytes(address, buffer, size);
             }
+            [[nodiscard]] memory::ReadResult ReadFreshBytes(uintptr_t address, void *buffer, size_t size) const override
+            {
+                return source_.ReadFreshBytes(address, buffer, size);
+            }
             [[nodiscard]] std::span<const memory::MemoryRegion> Regions() const override
             {
                 return source_.Regions();

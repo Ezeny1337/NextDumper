@@ -13,7 +13,13 @@ namespace nextdumper::binding
             return false;
         if (kind == ObjectContainerKind::Chunked)
             return elementsPerChunk > 0;
-        return true;
+        if (maxElementsOffset < 0)
+            return false;
+        const int64_t objectsEnd = int64_t{objectsOffset} + static_cast<int64_t>(sizeof(uintptr_t));
+        return (int64_t{numElementsOffset} + 4 <= objectsOffset || numElementsOffset >= objectsEnd) &&
+               (int64_t{maxElementsOffset} + 4 <= objectsOffset || maxElementsOffset >= objectsEnd) &&
+               (int64_t{numElementsOffset} + 4 <= maxElementsOffset ||
+                int64_t{maxElementsOffset} + 4 <= numElementsOffset);
     }
 
     bool NameArrayLayout::IsValid() const
