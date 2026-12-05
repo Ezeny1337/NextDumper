@@ -1482,8 +1482,9 @@ namespace nextdumper::analysis
             seed.FieldReadFailures = fields.Failures();
             seed.FieldSnapshotChanges = fields.Changes();
             seed.FieldBudgetExhausted = fields.BudgetExhausted();
-            seed.FieldEvidenceComplete = baseComplete && fieldsStable && contract.UObject.StructuralComplete() &&
-                                         !classSearchIncomplete && !outerSearchIncomplete;
+            seed.FieldSearchComplete = baseComplete && fieldsStable &&
+                                       !classSearchIncomplete && !outerSearchIncomplete;
+            seed.FieldEvidenceComplete = seed.FieldSearchComplete && contract.UObject.StructuralComplete();
             seed.CalibrationDetail += " class_search_incomplete=" + std::to_string(classSearchIncomplete) +
                                       " outer_search_incomplete=" + std::to_string(outerSearchIncomplete);
             for (const ClassCandidate &candidate : classCandidates)
@@ -1613,6 +1614,7 @@ namespace nextdumper::analysis
             return result;
         }
         const MemoryView &memory = image.Memory();
+        const uint64_t addressSpaceGeneration = memory.AddressSpaceGeneration();
         NameResolver names(memory, nameStore, nameDecoder);
         std::vector<DiscoveredRoot> roots;
         std::unordered_map<uintptr_t, size_t> rootIndices;
@@ -1954,6 +1956,7 @@ namespace nextdumper::analysis
                                      structuralFieldBudget);
                 result.StructuralFieldReads += seed.FieldReads;
                 result.StructuralBudgetExhausted = result.StructuralBudgetExhausted || seed.FieldBudgetExhausted;
+                result.StructuralValidationIncomplete = result.StructuralValidationIncomplete || !seed.FieldSearchComplete;
                 if (onlyObserved && uobject.State == ContractState::Validated)
                     uobject.State = ContractState::Observed;
 
@@ -1988,6 +1991,8 @@ namespace nextdumper::analysis
                 result.UObjectLayouts.push_back(std::move(uobject));
                 if (result.Seeds.size() < options.MaxSeeds)
                     result.Seeds.push_back(std::move(seed));
+                else
+                    ++result.SeedsOmitted;
                 finishStoreEvidence(onlyObserved ? "observed-header" : "contract");
             }
         }
@@ -2002,8 +2007,25 @@ namespace nextdumper::analysis
             if (!validated)
                 validated = &contract;
         }
-        if (result.BudgetExhausted || result.SeedBudgetExhausted || result.HeaderValidationIncomplete ||
-            result.FullScanBudgetHits != 0 || result.HeaderOverflowStores != 0)
+        const UObjectLayoutContract *validatedUObject = nullptr;
+        for (const UObjectLayoutContract &contract : result.UObjectLayouts)
+        {
+            result.UObjectLayoutsAmbiguous = result.UObjectLayoutsAmbiguous || contract.State == ContractState::Ambiguous;
+            if (contract.State != ContractState::Validated)
+                continue;
+            if (validatedUObject &&
+                (validatedUObject->ObjectRoot != contract.ObjectRoot || !(validatedUObject->UObject == contract.UObject) ||
+                 !(validatedUObject->FName.FName == contract.FName.FName)))
+                result.UObjectLayoutsAmbiguous = true;
+            if (!validatedUObject)
+                validatedUObject = &contract;
+        }
+        if (result.Contracts.size() > options.MaxCandidates)
+            result.ContractsOmitted = result.Contracts.size() - options.MaxCandidates;
+        result.AddressSpaceChanged = memory.AddressSpaceGeneration() != addressSpaceGeneration;
+        const bool objectArrayComplete = result.IsObjectArrayComplete();
+        const bool uobjectComplete = result.IsComplete();
+        if (!objectArrayComplete)
         {
             for (ObjectArrayContract &contract : result.Contracts)
             {
@@ -2011,10 +2033,18 @@ namespace nextdumper::analysis
                     contract.State = ContractState::Observed;
             }
         }
-        if (result.Contracts.size() > options.MaxCandidates)
+        if (!uobjectComplete)
         {
-            result.ContractsOmitted = result.Contracts.size() - options.MaxCandidates;
+            for (UObjectLayoutContract &contract : result.UObjectLayouts)
+            {
+                if (contract.State == ContractState::Validated)
+                    contract.State = ContractState::Observed;
+            }
+        }
+        if (result.ContractsOmitted != 0)
+        {
             result.Contracts.resize(options.MaxCandidates);
+            result.UObjectLayouts.resize(options.MaxCandidates);
         }
         return result;
     }

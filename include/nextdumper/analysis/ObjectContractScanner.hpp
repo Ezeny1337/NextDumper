@@ -71,6 +71,7 @@ namespace nextdumper::analysis
         uint32_t FieldReadFailures = 0;
         uint32_t FieldSnapshotChanges = 0;
         bool FieldBudgetExhausted = false;
+        bool FieldSearchComplete = false;
         bool FieldEvidenceComplete = false;
         std::string CalibrationDetail;
         bool ChunkTable = false;
@@ -195,19 +196,29 @@ namespace nextdumper::analysis
         uint64_t FullScanBudgetHits = 0;
         uint64_t StructuralFieldReads = 0;
         bool StructuralBudgetExhausted = false;
+        bool StructuralValidationIncomplete = false;
         size_t ContractsOmitted = 0;
+        size_t SeedsOmitted = 0;
         uint64_t StoresUnlogged = 0;
         bool BudgetExhausted = false;
         bool SeedBudgetExhausted = false;
         bool ContractsAmbiguous = false;
+        bool UObjectLayoutsAmbiguous = false;
         bool HeaderValidationIncomplete = false;
+        bool AddressSpaceChanged = false;
         std::string Error;
+
+        [[nodiscard]] bool IsObjectArrayComplete() const
+        {
+            return Error.empty() && ScannedBytes != 0 && ScannedBytes == PlannedBytes && ScanReadFailures == 0 &&
+                   !BudgetExhausted && !SeedBudgetExhausted && !HeaderValidationIncomplete &&
+                   HeaderOverflowStores == 0 && FullScanBudgetHits == 0 && ContractsOmitted == 0 &&
+                   !AddressSpaceChanged;
+        }
 
         [[nodiscard]] bool IsComplete() const
         {
-            return Error.empty() && ScannedBytes != 0 && ScannedBytes == PlannedBytes && !BudgetExhausted &&
-                   !SeedBudgetExhausted && !HeaderValidationIncomplete && HeaderOverflowStores == 0 &&
-                   FullScanBudgetHits == 0 && !StructuralBudgetExhausted && ContractsOmitted == 0;
+            return IsObjectArrayComplete() && !StructuralBudgetExhausted && !StructuralValidationIncomplete;
         }
     };
 

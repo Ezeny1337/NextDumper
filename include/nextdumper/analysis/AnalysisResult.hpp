@@ -51,6 +51,7 @@ namespace nextdumper::analysis
         size_t DecodedRanges = 0;
         size_t UnknownModeRanges = 0;
         bool ObjectScanComplete = false;
+        bool ObjectArrayScanComplete = false;
         bool Complete = false;
     };
 

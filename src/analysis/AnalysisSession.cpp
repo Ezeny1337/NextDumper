@@ -92,6 +92,22 @@ namespace nextdumper::analysis
                 return AnalysisStatus::Observed;
             return AnalysisStatus::Unsupported;
         }
+
+        template <typename T>
+        AnalysisStatus DataDomainStatus(const std::vector<T> &contracts, bool scanComplete, bool ambiguous)
+        {
+            if (ambiguous)
+                return AnalysisStatus::Ambiguous;
+            const AnalysisStatus state = DomainStatus(contracts);
+            if (!scanComplete)
+            {
+                if (state == AnalysisStatus::Unsupported)
+                    return AnalysisStatus::Partial;
+                if (state == AnalysisStatus::Validated)
+                    return AnalysisStatus::Observed;
+            }
+            return state;
+        }
     } // namespace
 
     const char *NameStoreFamilyName(NameStoreFamily family)
@@ -325,6 +341,7 @@ namespace nextdumper::analysis
         }
 
         bool objectContractsAmbiguous = false;
+        bool uobjectLayoutsAmbiguous = false;
         // 代码分析需要解码器与代码范围；函数索引只用于切分与角色重置
         if (decoder && !codeRanges.Ranges.empty())
         {
@@ -581,8 +598,11 @@ namespace nextdumper::analysis
             const ObjectContractScanResult objectScan =
                 ScanObjectContracts(image, dataNameView, dataNameDecoder, ObjectContractScanOptions{});
             objectContractsAmbiguous = objectScan.ContractsAmbiguous;
+            uobjectLayoutsAmbiguous = objectScan.UObjectLayoutsAmbiguous;
+            result.AddressSpaceChanged = objectScan.AddressSpaceChanged;
             result.Coverage.DataScanPlannedBytes = objectScan.PlannedBytes;
             result.Coverage.DataScanReadBytes = objectScan.ScannedBytes;
+            result.Coverage.ObjectArrayScanComplete = objectScan.IsObjectArrayComplete();
             result.Coverage.ObjectScanComplete = objectScan.IsComplete();
             for (const UObjectLayoutContract &contract : objectScan.UObjectLayouts)
             {
@@ -652,6 +672,7 @@ namespace nextdumper::analysis
                          " structural_probe_read_failures=" + std::to_string(seed.FieldReadFailures) +
                          " structural_snapshot_changes=" + std::to_string(seed.FieldSnapshotChanges) +
                          " structural_budget_exhausted=" + std::to_string(seed.FieldBudgetExhausted) +
+                         " structural_search_complete=" + std::to_string(seed.FieldSearchComplete) +
                          " structural_evidence_complete=" + std::to_string(seed.FieldEvidenceComplete) +
                          " calibration=" + seed.CalibrationDetail});
             }
@@ -763,17 +784,22 @@ namespace nextdumper::analysis
                                   " header_validation_incomplete=" + std::to_string(objectScan.HeaderValidationIncomplete) +
                                   " seed_candidates=" + std::to_string(objectScan.SeedCandidates) +
                                   " seeds=" + std::to_string(objectScan.Seeds.size()) +
+                                  " seeds_omitted=" + std::to_string(objectScan.SeedsOmitted) +
                                   " contracts=" + std::to_string(objectScan.Contracts.size()) +
                                   " contracts_omitted=" + std::to_string(objectScan.ContractsOmitted) +
                                   " contracts_ambiguous=" + std::to_string(objectScan.ContractsAmbiguous) +
                                   " uobject_layouts=" + std::to_string(objectScan.UObjectLayouts.size()) +
+                                  " uobject_layouts_ambiguous=" + std::to_string(objectScan.UObjectLayoutsAmbiguous) +
                                   " structural_reads=" + std::to_string(objectScan.StructuralFieldReads) +
                                   " structural_budget_exhausted=" + std::to_string(objectScan.StructuralBudgetExhausted) +
+                                  " structural_validation_incomplete=" + std::to_string(objectScan.StructuralValidationIncomplete) +
                                   " name_evidence=" + std::to_string(!dataNameView.Complete() ? 0 : 1) +
                                   " store_evidence=" + std::to_string(objectScan.StoreEvidence.size()) +
                                   " stores_unlogged=" + std::to_string(objectScan.StoresUnlogged) +
                                   " budget_exhausted=" + std::to_string(objectScan.BudgetExhausted) +
                                   " seed_budget_exhausted=" + std::to_string(objectScan.SeedBudgetExhausted) +
+                                  " address_space_changed=" + std::to_string(objectScan.AddressSpaceChanged) +
+                                  " array_complete=" + std::to_string(result.Coverage.ObjectArrayScanComplete) +
                                   " complete=" + std::to_string(result.Coverage.ObjectScanComplete);
             if (!objectScan.Error.empty())
                 message += " error=" + objectScan.Error;
@@ -786,8 +812,10 @@ namespace nextdumper::analysis
         }
 
         result.NameStatus = DomainStatus(result.NameStores);
-        result.ObjectStatus = objectContractsAmbiguous ? AnalysisStatus::Ambiguous : DomainStatus(result.ObjectArrays);
-        result.UObjectStatus = DomainStatus(result.UObjectLayouts);
+        result.ObjectStatus = DataDomainStatus(result.ObjectArrays, result.Coverage.ObjectArrayScanComplete,
+                                               objectContractsAmbiguous);
+        result.UObjectStatus = DataDomainStatus(result.UObjectLayouts, result.Coverage.ObjectScanComplete,
+                                                objectContractsAmbiguous || uobjectLayoutsAmbiguous);
         const bool anyValidated = result.NameStatus == AnalysisStatus::Validated ||
                                   result.ObjectStatus == AnalysisStatus::Validated ||
                                   result.UObjectStatus == AnalysisStatus::Validated;
@@ -800,12 +828,15 @@ namespace nextdumper::analysis
         const bool anyAmbiguous = result.NameStatus == AnalysisStatus::Ambiguous ||
                                   result.ObjectStatus == AnalysisStatus::Ambiguous ||
                                   result.UObjectStatus == AnalysisStatus::Ambiguous;
+        const bool anyPartial = result.NameStatus == AnalysisStatus::Partial ||
+                                result.ObjectStatus == AnalysisStatus::Partial ||
+                                result.UObjectStatus == AnalysisStatus::Partial;
         if (allValidated)
         {
             result.Status = AnalysisStatus::Complete;
             result.Reason = "all-domains-validated";
         }
-        else if (anyValidated || (anyObserved && anyAmbiguous))
+        else if (anyValidated || anyPartial || (anyObserved && anyAmbiguous))
         {
             result.Status = AnalysisStatus::Partial;
             result.Reason = "domain-evidence-incomplete";
@@ -826,7 +857,7 @@ namespace nextdumper::analysis
             result.Reason = "no-domain-contracts";
         }
 
-        if (memory_.AddressSpaceGeneration() != addressSpaceGeneration)
+        if (result.AddressSpaceChanged || memory_.AddressSpaceGeneration() != addressSpaceGeneration)
         {
             result.AddressSpaceChanged = true;
             result.Status = AnalysisStatus::Partial;
