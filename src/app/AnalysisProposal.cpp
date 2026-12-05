@@ -1,5 +1,6 @@
 #include "nextdumper/app/AnalysisProposal.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <utility>
 
@@ -225,12 +226,20 @@ namespace nextdumper::app
     std::optional<UObjectBindingProposal> MakeUObjectBindingProposal(const AnalysisResult &result,
                                                                      uintptr_t objectRoot)
     {
-        if (objectRoot == 0 || result.AddressSpaceChanged || result.ObjectStatus == AnalysisStatus::Ambiguous ||
+        if (objectRoot == 0 || result.AddressSpaceChanged || result.ObjectStatus != AnalysisStatus::Validated ||
             result.UObjectStatus == AnalysisStatus::Ambiguous)
+            return std::nullopt;
+        const bool objectValidated = std::any_of(result.ObjectArrays.begin(), result.ObjectArrays.end(),
+                                                 [objectRoot](const auto &contract)
+                                                 { return contract.Root == objectRoot &&
+                                                          contract.State == ContractState::Validated &&
+                                                          contract.ObjectArray.Complete(); });
+        if (!objectValidated)
             return std::nullopt;
         for (const auto &contract : result.UObjectLayouts)
         {
-            if (contract.ObjectRoot != objectRoot || !contract.UObject.Complete())
+            if (contract.ObjectRoot != objectRoot || contract.State != ContractState::Validated ||
+                !contract.UObject.Complete())
                 continue;
             UObjectBindingProposal proposal;
             proposal.objectRoot = objectRoot;

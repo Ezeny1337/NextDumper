@@ -966,12 +966,125 @@ namespace nextdumper::analysis
             return selection;
         }
 
+        class ObjectFieldProbe
+        {
+        public:
+            using Snapshot = std::map<std::pair<uintptr_t, size_t>, uint64_t>;
+
+            ObjectFieldProbe(const MemoryView &memory, size_t maxReads)
+                : memory_(memory), maxReads_(maxReads), generation_(memory.AddressSpaceGeneration()) {}
+
+            bool Read(std::optional<uintptr_t> address, void *value, size_t size)
+            {
+                if (!address || !value || size == 0 || size > sizeof(uint64_t) || !memory_.IsReadable(*address, size))
+                {
+                    ++failures_;
+                    return false;
+                }
+                const auto key = std::make_pair(*address, size);
+                const auto found = values_.find(key);
+                if (found != values_.end())
+                {
+                    std::memcpy(value, &found->second, size);
+                    return true;
+                }
+                const auto cached = cache_.find(key);
+                if (cached != cache_.end())
+                {
+                    values_.emplace(key, cached->second);
+                    std::memcpy(value, &cached->second, size);
+                    return true;
+                }
+                // 每个保留的读值都需要一次 fresh 复读，采集阶段至多使用一半预算
+                if (reads_ >= maxReads_ / 2)
+                {
+                    collectionLimitReached_ = true;
+                    return false;
+                }
+                uint64_t raw = 0;
+                ++reads_;
+                if (!memory_.ReadBytes(*address, &raw, size).Ok())
+                {
+                    ++failures_;
+                    return false;
+                }
+                values_.emplace(key, raw);
+                cache_.emplace(key, raw);
+                std::memcpy(value, &raw, size);
+                return true;
+            }
+
+            void BeginCandidate()
+            {
+                values_.clear();
+                candidateFailureStart_ = failures_;
+            }
+
+            [[nodiscard]] Snapshot CurrentSnapshot() const { return values_; }
+
+            void MergeSnapshot(Snapshot &destination, const Snapshot &source)
+            {
+                for (const auto &[key, value] : source)
+                {
+                    const auto [at, inserted] = destination.emplace(key, value);
+                    if (!inserted && at->second != value)
+                        ++changes_;
+                }
+            }
+
+            bool Validate(const Snapshot &snapshot)
+            {
+                const uint32_t failuresBefore = failures_;
+                for (const auto &[key, expected] : snapshot)
+                {
+                    if (reads_ >= maxReads_)
+                    {
+                        budgetExhausted_ = true;
+                        break;
+                    }
+                    uint64_t actual = 0;
+                    ++reads_;
+                    if (!memory_.ReadFreshBytes(key.first, &actual, key.second).Ok())
+                        ++failures_;
+                    else if (actual != expected)
+                        ++changes_;
+                }
+                if (memory_.AddressSpaceGeneration() != generation_)
+                    ++changes_;
+                return !snapshot.empty() && !budgetExhausted_ && !collectionLimitReached_ &&
+                       failures_ == failuresBefore && changes_ == 0;
+            }
+
+            [[nodiscard]] size_t Reads() const { return reads_; }
+            [[nodiscard]] uint32_t CandidateFailures() const { return failures_ - candidateFailureStart_; }
+            [[nodiscard]] uint32_t Failures() const { return failures_; }
+            [[nodiscard]] uint32_t Changes() const { return changes_; }
+            [[nodiscard]] bool BudgetExhausted() const { return budgetExhausted_ || collectionLimitReached_; }
+
+        private:
+            const MemoryView &memory_;
+            size_t maxReads_;
+            uint64_t generation_;
+            size_t reads_ = 0;
+            std::map<std::pair<uintptr_t, size_t>, uint64_t> values_;
+            std::map<std::pair<uintptr_t, size_t>, uint64_t> cache_;
+            uint32_t failures_ = 0;
+            uint32_t candidateFailureStart_ = 0;
+            uint32_t changes_ = 0;
+            bool budgetExhausted_ = false;
+            bool collectionLimitReached_ = false;
+        };
+
         UObjectLayoutContract CalibrateUObject(const MemoryView &memory, NameResolver &names,
                                                const StoreObservation &store, const HeaderCandidate &header,
-                                               const ScanStats &full, ObjectSeedEvidence &seed)
+                                               const ScanStats &full, ObjectSeedEvidence &seed,
+                                               const ObjectContractScanOptions &options,
+                                               size_t &remainingFieldReads)
         {
+            using Snapshot = ObjectFieldProbe::Snapshot;
             UObjectLayoutContract contract;
             contract.ObjectRoot = header.Root;
+            ObjectFieldProbe fields(memory, remainingFieldReads);
             contract.State = ContractState::Observed;
             contract.UObject.InternalIndex = store.Layout.IndexOffset;
             seed.IndexOffset = store.Layout.IndexOffset;
@@ -1018,122 +1131,375 @@ namespace nextdumper::analysis
                 }
             }
 
-            std::vector<OffsetStat> classStats;
-            if (contract.UObject.Name >= 0)
+            const auto readPointerField = [&](std::optional<uintptr_t> address, uintptr_t &value)
+            { return fields.Read(address, &value, sizeof(value)); };
+            const auto readIndexField = [&](std::optional<uintptr_t> address, int32_t &value)
+            { return fields.Read(address, &value, sizeof(value)); };
+            const auto storedObject = [&](uintptr_t object) -> bool
             {
-                for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t)); offset <= 0x70;
-                     offset += static_cast<int32_t>(sizeof(uintptr_t)))
+                if (object == 0 || (object & (sizeof(uintptr_t) - 1)) != 0 ||
+                    !memory.IsReadable(object, sizeof(uintptr_t)) || memory.IsExecutable(object, sizeof(uintptr_t)))
+                    return false;
+                const auto indexAddress = AddOffset(object, store.Layout.IndexOffset);
+                int32_t storedIndex = -1;
+                if (!readIndexField(indexAddress, storedIndex) || storedIndex < 0 || storedIndex >= header.Count)
+                    return false;
+                const size_t chunkIndex = store.Fixed
+                                              ? 0
+                                              : static_cast<size_t>(storedIndex / header.ElementsPerChunk);
+                const int32_t within = store.Fixed ? storedIndex : storedIndex % header.ElementsPerChunk;
+                if (chunkIndex >= store.Chunks.size())
+                    return false;
+                const auto item = AddOffset(store.Chunks[chunkIndex], static_cast<int64_t>(within) * store.Layout.Stride);
+                uintptr_t rawObject = 0;
+                uintptr_t vtable = 0;
+                uintptr_t function = 0;
+                return readPointerField(item, rawObject) && rawObject == object &&
+                       readPointerField(AddOffset(object, 0), vtable) && vtable != 0 &&
+                       readPointerField(vtable, function) && function != 0 &&
+                       memory.IsExecutable(function, sizeof(uintptr_t));
+            };
+
+            const auto classMetaFor = [&](uintptr_t classObject, int32_t offset,
+                                          uint32_t &cycles, uint32_t &fixedPoints,
+                                          bool &depthLimitHit) -> std::optional<uintptr_t>
+            {
+                std::unordered_set<uintptr_t> visited;
+                uintptr_t current = classObject;
+                for (size_t depth = 0; depth < options.MaxClassDepth; ++depth)
                 {
-                    if (Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)),
-                                 store.Layout.IndexOffset, 4) ||
-                        Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)), contract.UObject.Name, 8))
-                        continue;
-                    OffsetStat stat;
-                    stat.Offset = offset;
-                    for (const ObjectSample &sample : full.Samples)
+                    if (!visited.insert(current).second)
                     {
-                        const auto address = AddOffset(sample.Address, offset);
-                        uintptr_t classObject = 0;
-                        std::string className;
-                        if (address && ReadPointer(memory, *address, classObject) &&
-                            IsLikelyObject(memory, classObject) &&
-                            ReadNameAt(memory, names, classObject, contract.UObject.Name, className))
-                            ++stat.Hits;
+                        ++cycles;
+                        return std::nullopt;
                     }
-                    stat.Primary = stat.Hits;
-                    if (stat.Hits > 0)
-                        classStats.push_back(stat);
-                }
-                const OffsetSelection selected = SelectOffset(std::move(classStats), 3);
-                if (selected.Found)
-                {
-                    seed.ClassOffset = selected.Value.Offset;
-                    seed.ClassHits = selected.Value.Hits;
-                    if (!selected.Ambiguous)
-                        contract.UObject.Class = selected.Value.Offset;
-                    else
-                        contract.State = ContractState::Ambiguous;
-                }
-                if (contract.UObject.Class >= 0)
-                {
-                    std::vector<std::string> uniqueClasses;
-                    for (const ObjectSample &sample : full.Samples)
+                    uintptr_t next = 0;
+                    if (!readPointerField(AddOffset(current, offset), next) || next == 0 || !storedObject(next))
+                        return std::nullopt;
+                    if (next == current)
                     {
-                        const auto address = AddOffset(sample.Address, contract.UObject.Class);
-                        uintptr_t classObject = 0;
-                        std::string className;
-                        if (address && ReadPointer(memory, *address, classObject) &&
-                            IsLikelyObject(memory, classObject) &&
-                            ReadNameAt(memory, names, classObject, contract.UObject.Name, className) &&
-                            std::find(uniqueClasses.begin(), uniqueClasses.end(), className) == uniqueClasses.end())
-                            uniqueClasses.push_back(std::move(className));
+                        ++fixedPoints;
+                        return current;
                     }
-                    seed.ClassUnique = static_cast<uint32_t>(uniqueClasses.size());
+                    current = next;
+                }
+                ++seed.FieldDepthLimitHits;
+                depthLimitHit = true;
+                return std::nullopt;
+            };
+
+            fields.BeginCandidate();
+            uintptr_t storage = 0;
+            int32_t count = 0;
+            int32_t capacity = 0;
+            bool baseComplete = readPointerField(header.ObjectsAddress, storage) && storage == store.Root &&
+                                readIndexField(header.CountAddress, count) && count == header.Count &&
+                                readIndexField(header.MaxElementsAddress, capacity) && capacity == header.MaxElements;
+            if (!store.Fixed)
+            {
+                int32_t chunks = 0;
+                int32_t maxChunks = 0;
+                baseComplete = readIndexField(header.NumChunksAddress, chunks) && chunks == header.NumChunks &&
+                               readIndexField(header.MaxChunksAddress, maxChunks) && maxChunks == header.MaxChunks &&
+                               baseComplete;
+                for (size_t index = 0; index < store.Chunks.size(); ++index)
+                {
+                    uintptr_t chunk = 0;
+                    const auto slot = AddOffset(store.Root, static_cast<int64_t>(index) * sizeof(uintptr_t));
+                    baseComplete = readPointerField(slot, chunk) && chunk == store.Chunks[index] && baseComplete;
                 }
             }
+            seed.IndexHits = 0;
+            for (const ObjectSample &sample : full.Samples)
+            {
+                int32_t index = -1;
+                if (storedObject(sample.Address) &&
+                    readIndexField(AddOffset(sample.Address, store.Layout.IndexOffset), index) && index == sample.Index)
+                    ++seed.IndexHits;
+                else
+                    baseComplete = false;
+            }
+            baseComplete = baseComplete && fields.CandidateFailures() == 0;
+            Snapshot structuralSnapshot = fields.CurrentSnapshot();
 
-            std::vector<OffsetStat> outerStats;
-            for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t)); offset <= 0x80;
+            struct ClassCandidate
+            {
+                OffsetStat Stats;
+                uintptr_t MetaClass = 0;
+                uint32_t Cycles = 0;
+                uint32_t FixedPoints = 0;
+                uint32_t UnresolvedSamples = 0;
+                uint32_t ReadFailures = 0;
+                bool DepthLimit = false;
+                Snapshot Evidence;
+                std::vector<uintptr_t> Targets;
+                std::vector<std::string> Names;
+            };
+            std::vector<ClassCandidate> classCandidates;
+            uint32_t classCycleRejections = 0;
+            bool classSearchIncomplete = false;
+            uintptr_t selectedMetaClass = 0;
+            const size_t minimumClassHits = std::max<size_t>(8, full.Samples.size());
+            for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t)); offset <= 0x70;
                  offset += static_cast<int32_t>(sizeof(uintptr_t)))
             {
-                if (Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)),
-                             store.Layout.IndexOffset, 4) ||
-                    (contract.UObject.Class >= 0 &&
-                     Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)),
-                              contract.UObject.Class, static_cast<int32_t>(sizeof(uintptr_t)))) ||
+                if (Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)), store.Layout.IndexOffset, 4) ||
                     (contract.UObject.Name >= 0 &&
                      Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)), contract.UObject.Name, 8)))
                     continue;
-                OffsetStat stat;
-                stat.Offset = offset;
-                std::vector<uintptr_t> uniqueOuters;
-                uint32_t namedOuters = 0;
+                ClassCandidate candidate;
+                candidate.Stats.Offset = offset;
+                fields.BeginCandidate();
+                std::vector<uintptr_t> metaClasses;
                 for (const ObjectSample &sample : full.Samples)
                 {
-                    const auto address = AddOffset(sample.Address, offset);
-                    uintptr_t outer = 0;
-                    if (!address || !ReadPointer(memory, *address, outer))
-                        continue;
-                    if (outer == 0 || IsLikelyObject(memory, outer))
+                    const uint32_t failuresBefore = fields.Failures();
+                    const uint32_t depthsBefore = seed.FieldDepthLimitHits;
+                    uintptr_t classObject = 0;
+                    std::optional<uintptr_t> metaClass;
+                    if (readPointerField(AddOffset(sample.Address, offset), classObject) && storedObject(classObject))
+                        metaClass = classMetaFor(classObject, offset, candidate.Cycles,
+                                                 candidate.FixedPoints, candidate.DepthLimit);
+                    if (!metaClass)
                     {
-                        ++stat.Hits;
-                        if (outer != 0)
-                        {
-                            ++stat.Primary;
-                            if (std::find(uniqueOuters.begin(), uniqueOuters.end(), outer) == uniqueOuters.end())
-                                uniqueOuters.push_back(outer);
-                            std::string outerName;
-                            if (contract.UObject.Name >= 0 &&
-                                ReadNameAt(memory, names, outer, contract.UObject.Name, outerName))
-                                ++namedOuters;
-                        }
+                        if (fields.Failures() != failuresBefore || seed.FieldDepthLimitHits != depthsBefore)
+                            ++candidate.UnresolvedSamples;
+                        continue;
+                    }
+                    ++candidate.Stats.Hits;
+                    if (std::find(candidate.Targets.begin(), candidate.Targets.end(), classObject) == candidate.Targets.end())
+                        candidate.Targets.push_back(classObject);
+                    if (std::find(metaClasses.begin(), metaClasses.end(), *metaClass) == metaClasses.end())
+                        metaClasses.push_back(*metaClass);
+                    if (contract.UObject.Name >= 0)
+                    {
+                        std::string className;
+                        if (ReadNameAt(memory, names, classObject, contract.UObject.Name, className) &&
+                            std::find(candidate.Names.begin(), candidate.Names.end(), className) == candidate.Names.end())
+                            candidate.Names.push_back(std::move(className));
                     }
                 }
-                stat.Secondary = stat.Hits;
-                stat.Tertiary = static_cast<uint32_t>(uniqueOuters.size());
-                stat.Quaternary = namedOuters;
-                if (stat.Hits > 0)
-                    outerStats.push_back(stat);
+                candidate.ReadFailures = fields.CandidateFailures();
+                candidate.Evidence = fields.CurrentSnapshot();
+                candidate.Stats.Primary = candidate.Stats.Hits;
+                candidate.Stats.Secondary = static_cast<uint32_t>(candidate.Targets.size());
+                candidate.Stats.Tertiary = candidate.FixedPoints;
+                candidate.Stats.Quaternary = static_cast<uint32_t>(metaClasses.size());
+                classCycleRejections += candidate.Cycles;
+                classSearchIncomplete = classSearchIncomplete ||
+                                        (candidate.Cycles == 0 && metaClasses.size() <= 1 && candidate.UnresolvedSamples != 0 &&
+                                         candidate.Stats.Hits + candidate.UnresolvedSamples >= minimumClassHits);
+                if (candidate.Stats.Hits >= minimumClassHits && candidate.Targets.size() >= 2 &&
+                    candidate.FixedPoints == candidate.Stats.Hits && metaClasses.size() == 1 &&
+                    candidate.Cycles == 0 && candidate.ReadFailures == 0 && !candidate.DepthLimit)
+                {
+                    candidate.MetaClass = metaClasses.front();
+                    classCandidates.push_back(std::move(candidate));
+                }
+                if (fields.BudgetExhausted())
+                    break;
             }
-            const OffsetSelection outer = SelectOffset(std::move(outerStats), 3);
-            if (outer.Found)
+            seed.ClassCandidates = static_cast<uint32_t>(classCandidates.size());
+            seed.ClassCycleRejections = classCycleRejections;
+            if (classCandidates.size() == 1 && !fields.BudgetExhausted() && !classSearchIncomplete)
             {
-                seed.OuterOffset = outer.Value.Offset;
-                seed.OuterHits = outer.Value.Hits;
-                seed.OuterUnique = outer.Value.Tertiary;
-                seed.OuterNamed = outer.Value.Quaternary;
-                if (!outer.Ambiguous)
-                    contract.UObject.Outer = outer.Value.Offset;
-                else
-                    contract.State = ContractState::Ambiguous;
+                const ClassCandidate &selected = classCandidates.front();
+                contract.UObject.Class = selected.Stats.Offset;
+                selectedMetaClass = selected.MetaClass;
+                fields.MergeSnapshot(structuralSnapshot, selected.Evidence);
+                seed.ClassOffset = selected.Stats.Offset;
+                seed.ClassHits = selected.Stats.Hits;
+                seed.ClassTargets = static_cast<uint32_t>(selected.Targets.size());
+                seed.ClassFixedPoints = selected.FixedPoints;
+                seed.ClassMetaClasses = selected.Stats.Quaternary;
+                seed.ClassCycles = selected.Cycles;
+                seed.ClassUnique = static_cast<uint32_t>(selected.Names.size());
             }
+            else if (classCandidates.size() > 1)
+            {
+                contract.State = ContractState::Ambiguous;
+            }
+
+            const auto objectHasClassIdentity = [&](uintptr_t object, uint32_t &cycles,
+                                                    bool &depthLimit) -> bool
+            {
+                if (contract.UObject.Class < 0)
+                    return false;
+                uintptr_t classObject = 0;
+                if (!readPointerField(AddOffset(object, contract.UObject.Class), classObject) ||
+                    !storedObject(classObject))
+                    return false;
+                uint32_t fixedPoints = 0;
+                const auto metaClass = classMetaFor(classObject, contract.UObject.Class, cycles,
+                                                    fixedPoints, depthLimit);
+                return metaClass && cycles == 0 && *metaClass == selectedMetaClass;
+            };
+
+            const auto outerTerminates = [&](uintptr_t start, int32_t offset,
+                                             uint32_t &cycles, bool &depthLimit,
+                                             uint32_t &terminated) -> bool
+            {
+                std::unordered_set<uintptr_t> visited;
+                uintptr_t current = start;
+                for (size_t depth = 0; depth < options.MaxOuterDepth; ++depth)
+                {
+                    if (!visited.insert(current).second)
+                    {
+                        ++cycles;
+                        return false;
+                    }
+                    uint32_t classCycles = 0;
+                    if (!storedObject(current) || !objectHasClassIdentity(current, classCycles, depthLimit))
+                    {
+                        cycles += classCycles;
+                        return false;
+                    }
+                    cycles += classCycles;
+                    uintptr_t next = 0;
+                    if (!readPointerField(AddOffset(current, offset), next))
+                        return false;
+                    if (next == 0)
+                    {
+                        ++terminated;
+                        return true;
+                    }
+                    if (next == current)
+                    {
+                        ++cycles;
+                        return false;
+                    }
+                    if (!storedObject(next))
+                        return false;
+                    current = next;
+                }
+                ++seed.FieldDepthLimitHits;
+                depthLimit = true;
+                return false;
+            };
+
+            struct OuterCandidate
+            {
+                OffsetStat Stats;
+                uint32_t Cycles = 0;
+                uint32_t Terminated = 0;
+                uint32_t UnresolvedSamples = 0;
+                uint32_t ReadFailures = 0;
+                bool Contradicted = false;
+                bool DepthLimit = false;
+                Snapshot Evidence;
+            };
+            std::vector<OuterCandidate> outerCandidates;
+            uint32_t outerCycleRejections = 0;
+            bool outerSearchIncomplete = false;
+            for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t));
+                 contract.UObject.Class >= 0 && offset <= 0x80;
+                 offset += static_cast<int32_t>(sizeof(uintptr_t)))
+            {
+                if (Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)), store.Layout.IndexOffset, 4) ||
+                    (contract.UObject.Class >= 0 &&
+                     Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)), contract.UObject.Class,
+                              static_cast<int32_t>(sizeof(uintptr_t)))) ||
+                    (contract.UObject.Name >= 0 &&
+                     Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)), contract.UObject.Name, 8)))
+                    continue;
+                OuterCandidate candidate;
+                candidate.Stats.Offset = offset;
+                fields.BeginCandidate();
+                std::vector<uintptr_t> uniqueOuters;
+                for (const ObjectSample &sample : full.Samples)
+                {
+                    const uint32_t failuresBefore = fields.Failures();
+                    const uint32_t depthsBefore = seed.FieldDepthLimitHits;
+                    uint32_t classCycles = 0;
+                    uintptr_t outer = 0;
+                    const bool valid = objectHasClassIdentity(sample.Address, classCycles, candidate.DepthLimit) &&
+                                       readPointerField(AddOffset(sample.Address, offset), outer) &&
+                                       (outer == 0 ||
+                                        (storedObject(outer) &&
+                                         outerTerminates(outer, offset, candidate.Cycles, candidate.DepthLimit,
+                                                         candidate.Terminated)));
+                    candidate.Cycles += classCycles;
+                    if (!valid)
+                    {
+                        if (fields.Failures() != failuresBefore || seed.FieldDepthLimitHits != depthsBefore)
+                            ++candidate.UnresolvedSamples;
+                        else
+                            candidate.Contradicted = true;
+                        continue;
+                    }
+                    if (outer == 0)
+                        continue;
+                    ++candidate.Stats.Hits;
+                    if (std::find(uniqueOuters.begin(), uniqueOuters.end(), outer) == uniqueOuters.end())
+                        uniqueOuters.push_back(outer);
+                    if (contract.UObject.Name >= 0)
+                    {
+                        std::string outerName;
+                        if (ReadNameAt(memory, names, outer, contract.UObject.Name, outerName))
+                            ++candidate.Stats.Quaternary;
+                    }
+                }
+                candidate.ReadFailures = fields.CandidateFailures();
+                candidate.Evidence = fields.CurrentSnapshot();
+                candidate.Stats.Primary = candidate.Stats.Hits;
+                candidate.Stats.Secondary = static_cast<uint32_t>(uniqueOuters.size());
+                candidate.Stats.Tertiary = candidate.Terminated;
+                outerCycleRejections += candidate.Cycles;
+                outerSearchIncomplete = outerSearchIncomplete ||
+                                        (!candidate.Contradicted && candidate.Cycles == 0 && candidate.UnresolvedSamples != 0 &&
+                                         candidate.Stats.Hits + candidate.UnresolvedSamples >= 8 &&
+                                         uniqueOuters.size() + candidate.UnresolvedSamples >= 3);
+                if (candidate.Stats.Hits >= 8 && candidate.Terminated == candidate.Stats.Hits &&
+                    uniqueOuters.size() >= 3 && candidate.Cycles == 0 && candidate.ReadFailures == 0 &&
+                    !candidate.DepthLimit && !candidate.Contradicted)
+                    outerCandidates.push_back(std::move(candidate));
+                if (fields.BudgetExhausted())
+                    break;
+            }
+            seed.OuterCycleRejections = outerCycleRejections;
+            seed.OuterCandidates = static_cast<uint32_t>(outerCandidates.size());
+            const bool outerAmbiguous = outerCandidates.size() > 1;
+            if (outerCandidates.size() == 1 && !fields.BudgetExhausted() && !outerSearchIncomplete)
+            {
+                const OuterCandidate &selected = outerCandidates.front();
+                contract.UObject.Outer = selected.Stats.Offset;
+                fields.MergeSnapshot(structuralSnapshot, selected.Evidence);
+                seed.OuterOffset = selected.Stats.Offset;
+                seed.OuterHits = selected.Stats.Hits;
+                seed.OuterUnique = selected.Stats.Secondary;
+                seed.OuterNamed = selected.Stats.Quaternary;
+                seed.OuterTerminated = selected.Terminated;
+                seed.OuterCycles = selected.Cycles;
+            }
+            else if (outerAmbiguous)
+            {
+                contract.State = ContractState::Ambiguous;
+            }
+
+            const bool fieldsStable = fields.Validate(structuralSnapshot);
+            remainingFieldReads -= fields.Reads();
+            seed.FieldReads = fields.Reads();
+            seed.FieldReadFailures = fields.Failures();
+            seed.FieldSnapshotChanges = fields.Changes();
+            seed.FieldBudgetExhausted = fields.BudgetExhausted();
+            seed.FieldEvidenceComplete = baseComplete && fieldsStable && contract.UObject.StructuralComplete() &&
+                                         !classSearchIncomplete && !outerSearchIncomplete;
+            seed.CalibrationDetail += " class_search_incomplete=" + std::to_string(classSearchIncomplete) +
+                                      " outer_search_incomplete=" + std::to_string(outerSearchIncomplete);
+            for (const ClassCandidate &candidate : classCandidates)
+                seed.CalibrationDetail += " class_candidate=" + std::to_string(candidate.Stats.Offset);
+            for (const OuterCandidate &candidate : outerCandidates)
+                seed.CalibrationDetail += " outer_candidate=" + std::to_string(candidate.Stats.Offset);
 
             if (contract.State == ContractState::Observed && contract.UObject.Complete())
             {
-                const bool nameUsable = seed.NameHits >= 8 && seed.NameUnique >= 4;
-                const bool classUsable = seed.ClassHits >= 8 && seed.ClassUnique >= 2;
-                const bool outerUsable = seed.OuterHits >= 8 && seed.OuterUnique >= 3 && seed.OuterNamed >= 3;
-                if (nameUsable && classUsable && outerUsable)
+                const bool classUsable = seed.ClassHits >= 8 && seed.ClassTargets >= 2 &&
+                                         seed.ClassFixedPoints == seed.ClassHits && seed.ClassMetaClasses == 1;
+                const bool outerUsable = seed.OuterHits >= 8 && seed.OuterUnique >= 3 &&
+                                         seed.OuterTerminated >= 8;
+                const bool nameUsable = seed.NameHits >= 8 && seed.NameUnique >= 4 &&
+                                        seed.ClassUnique >= 2 && seed.OuterNamed >= 3;
+                if (classUsable && outerUsable && seed.FieldEvidenceComplete && names.Available() && nameUsable)
                     contract.State = ContractState::Validated;
             }
             return contract;
@@ -1327,6 +1693,7 @@ namespace nextdumper::analysis
 
         uint64_t headerStepBudget = options.MaxHeaderSteps;
         uint64_t fullScanBudget = options.MaxFullScanItems;
+        size_t structuralFieldBudget = options.MaxStructuralFieldReads;
         uint64_t storeOrder = 0;
         for (DiscoveredRoot &root : roots)
         {
@@ -1583,11 +1950,16 @@ namespace nextdumper::analysis
                 const ValidatedHeader &selected = validated.front();
                 ObjectSeedEvidence seed = MakeSeedEvidence(store, selected.Header, selected.Full);
                 UObjectLayoutContract uobject =
-                    CalibrateUObject(memory, names, store, selected.Header, selected.Full, seed);
+                    CalibrateUObject(memory, names, store, selected.Header, selected.Full, seed, options,
+                                     structuralFieldBudget);
+                result.StructuralFieldReads += seed.FieldReads;
+                result.StructuralBudgetExhausted = result.StructuralBudgetExhausted || seed.FieldBudgetExhausted;
+                if (onlyObserved && uobject.State == ContractState::Validated)
+                    uobject.State = ContractState::Observed;
 
                 ObjectArrayContract contract;
                 contract.Root = selected.Header.Root;
-                contract.State = !onlyObserved && names.Available() ? ContractState::Validated : ContractState::Observed;
+                contract.State = onlyObserved ? ContractState::Observed : ContractState::Validated;
                 ObjectArrayFields &fields = contract.ObjectArray;
                 fields.ObjectsOffset = selected.Header.ObjectsOffset;
                 fields.MaxElementsOffset = selected.Header.MaxElementsOffset;

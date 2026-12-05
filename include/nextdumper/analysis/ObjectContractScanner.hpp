@@ -28,6 +28,9 @@ namespace nextdumper::analysis
         // 有界证据上限：只记录前 N 个 store 与每个 store 前 N 个 header
         size_t MaxStoreEvidence = 8;
         size_t MaxHeaderEvidencePerStore = 8;
+        size_t MaxStructuralFieldReads = 1'000'000;
+        size_t MaxOuterDepth = 32;
+        size_t MaxClassDepth = 8;
     };
 
     struct ObjectSeedEvidence
@@ -49,10 +52,26 @@ namespace nextdumper::analysis
         int32_t ClassOffset = -1;
         uint32_t ClassHits = 0;
         uint32_t ClassUnique = 0;
+        uint32_t ClassTargets = 0;
+        uint32_t ClassMetaClasses = 0;
+        uint32_t ClassCandidates = 0;
         int32_t OuterOffset = -1;
         uint32_t OuterHits = 0;
         uint32_t OuterUnique = 0;
         uint32_t OuterNamed = 0;
+        uint32_t OuterTerminated = 0;
+        uint32_t OuterCycles = 0;
+        uint32_t OuterCycleRejections = 0;
+        uint32_t OuterCandidates = 0;
+        uint32_t ClassFixedPoints = 0;
+        uint32_t ClassCycles = 0;
+        uint32_t ClassCycleRejections = 0;
+        uint32_t FieldDepthLimitHits = 0;
+        uint64_t FieldReads = 0;
+        uint32_t FieldReadFailures = 0;
+        uint32_t FieldSnapshotChanges = 0;
+        bool FieldBudgetExhausted = false;
+        bool FieldEvidenceComplete = false;
         std::string CalibrationDetail;
         bool ChunkTable = false;
         int32_t ChunkCount = 0;
@@ -174,6 +193,8 @@ namespace nextdumper::analysis
         uint64_t HeaderValidations = 0;
         uint64_t HeaderOverflowStores = 0;
         uint64_t FullScanBudgetHits = 0;
+        uint64_t StructuralFieldReads = 0;
+        bool StructuralBudgetExhausted = false;
         size_t ContractsOmitted = 0;
         uint64_t StoresUnlogged = 0;
         bool BudgetExhausted = false;
@@ -186,7 +207,7 @@ namespace nextdumper::analysis
         {
             return Error.empty() && ScannedBytes != 0 && ScannedBytes == PlannedBytes && !BudgetExhausted &&
                    !SeedBudgetExhausted && !HeaderValidationIncomplete && HeaderOverflowStores == 0 &&
-                   FullScanBudgetHits == 0 && ContractsOmitted == 0;
+                   FullScanBudgetHits == 0 && !StructuralBudgetExhausted && ContractsOmitted == 0;
         }
     };
 

@@ -122,11 +122,16 @@ namespace nextdumper::analysis
         int32_t Class = -1;
         int32_t Outer = -1;
 
+        [[nodiscard]] bool StructuralComplete() const
+        {
+            return InternalIndex >= 0 && Class >= 0 && Outer >= 0 &&
+                   InternalIndex != Class && InternalIndex != Outer && Class != Outer;
+        }
+
         [[nodiscard]] bool Complete() const
         {
-            return Name >= 0 && InternalIndex >= 0 && Class >= 0 && Outer >= 0 &&
-                   Name != InternalIndex && Name != Class && Name != Outer &&
-                   InternalIndex != Class && InternalIndex != Outer && Class != Outer;
+            return StructuralComplete() && Name >= 0 &&
+                   Name != InternalIndex && Name != Class && Name != Outer;
         }
 
         [[nodiscard]] bool operator==(const UObjectLayoutFields &other) const = default;

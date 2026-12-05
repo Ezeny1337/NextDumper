@@ -554,7 +554,7 @@ namespace nextdumper::analysis
         {
             NameStoreView dataNameView;
             NameTextCodec dataNameDecoder{};
-            if (!result.NameStores.empty())
+            if (DomainStatus(result.NameStores) == AnalysisStatus::Validated)
             {
                 size_t selected = result.NameStores.size();
                 for (size_t index = 0; index < result.NameStores.size(); ++index)
@@ -585,7 +585,20 @@ namespace nextdumper::analysis
             result.Coverage.DataScanReadBytes = objectScan.ScannedBytes;
             result.Coverage.ObjectScanComplete = objectScan.IsComplete();
             for (const UObjectLayoutContract &contract : objectScan.UObjectLayouts)
+            {
                 result.UObjectLayouts.push_back(contract);
+                result.Diagnostics.push_back(
+                    {DiagnosticSeverity::Info, "ANALYSIS_UOBJECT_LAYOUT",
+                     "root=" + common::Hex(contract.ObjectRoot) +
+                         " name=" + std::to_string(contract.UObject.Name) +
+                         " index=" + std::to_string(contract.UObject.InternalIndex) +
+                         " class=" + std::to_string(contract.UObject.Class) +
+                         " outer=" + std::to_string(contract.UObject.Outer) +
+                         " structural_complete=" + std::to_string(contract.UObject.StructuralComplete()) +
+                         " complete=" + std::to_string(contract.UObject.Complete()) +
+                         " fname_status=" + ContractStateName(contract.FName.State) +
+                         " state=" + ContractStateName(contract.State)});
+            }
             for (const ObjectArrayContract &contract : objectScan.Contracts)
             {
                 result.ObjectArrays.push_back(contract);
@@ -617,7 +630,30 @@ namespace nextdumper::analysis
                          " stride=" + std::to_string(seed.ItemStride) +
                          " index=" + std::to_string(seed.ItemIndexOffset) +
                          " chunk_size=" + std::to_string(seed.ElementsPerChunk) +
-                         " header=" + std::to_string(seed.HeaderFound)});
+                         " header=" + std::to_string(seed.HeaderFound) +
+                         " uobject_offsets=" + std::to_string(seed.NameOffset) + "/" +
+                         std::to_string(seed.IndexOffset) + "/" + std::to_string(seed.ClassOffset) + "/" +
+                         std::to_string(seed.OuterOffset) + " index_hits=" + std::to_string(seed.IndexHits) +
+                         " class_hits=" + std::to_string(seed.ClassHits) +
+                         " class_targets=" + std::to_string(seed.ClassTargets) +
+                         " class_fixed_points=" + std::to_string(seed.ClassFixedPoints) +
+                         " class_meta_classes=" + std::to_string(seed.ClassMetaClasses) +
+                         " class_candidates=" + std::to_string(seed.ClassCandidates) +
+                         " class_cycles=" + std::to_string(seed.ClassCycles) +
+                         " class_cycle_rejections=" + std::to_string(seed.ClassCycleRejections) +
+                         " probe_depth_limits=" + std::to_string(seed.FieldDepthLimitHits) +
+                         " outer_hits=" + std::to_string(seed.OuterHits) +
+                         " outer_unique=" + std::to_string(seed.OuterUnique) +
+                         " outer_terminated=" + std::to_string(seed.OuterTerminated) +
+                         " outer_candidates=" + std::to_string(seed.OuterCandidates) +
+                         " outer_cycles=" + std::to_string(seed.OuterCycles) +
+                         " outer_cycle_rejections=" + std::to_string(seed.OuterCycleRejections) +
+                         " structural_reads=" + std::to_string(seed.FieldReads) +
+                         " structural_probe_read_failures=" + std::to_string(seed.FieldReadFailures) +
+                         " structural_snapshot_changes=" + std::to_string(seed.FieldSnapshotChanges) +
+                         " structural_budget_exhausted=" + std::to_string(seed.FieldBudgetExhausted) +
+                         " structural_evidence_complete=" + std::to_string(seed.FieldEvidenceComplete) +
+                         " calibration=" + seed.CalibrationDetail});
             }
             for (const ObjectStoreEvidence &storeEvidence : objectScan.StoreEvidence)
             {
@@ -731,6 +767,8 @@ namespace nextdumper::analysis
                                   " contracts_omitted=" + std::to_string(objectScan.ContractsOmitted) +
                                   " contracts_ambiguous=" + std::to_string(objectScan.ContractsAmbiguous) +
                                   " uobject_layouts=" + std::to_string(objectScan.UObjectLayouts.size()) +
+                                  " structural_reads=" + std::to_string(objectScan.StructuralFieldReads) +
+                                  " structural_budget_exhausted=" + std::to_string(objectScan.StructuralBudgetExhausted) +
                                   " name_evidence=" + std::to_string(!dataNameView.Complete() ? 0 : 1) +
                                   " store_evidence=" + std::to_string(objectScan.StoreEvidence.size()) +
                                   " stores_unlogged=" + std::to_string(objectScan.StoresUnlogged) +
