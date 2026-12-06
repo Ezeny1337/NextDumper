@@ -136,8 +136,14 @@ namespace nextdumper::analysis
 
         bool IsLikelyObject(const MemoryView &memory, uintptr_t object, bool *readFailed = nullptr)
         {
-            if (object == 0 || !memory.IsReadable(object, sizeof(uintptr_t)))
+            if (object == 0)
                 return false;
+            if (!memory.IsReadable(object, sizeof(uintptr_t)))
+            {
+                if (readFailed)
+                    *readFailed = true;
+                return false;
+            }
             uintptr_t vtable = 0;
             uintptr_t function = 0;
             if (!ReadPointer(memory, object, vtable))
@@ -146,8 +152,14 @@ namespace nextdumper::analysis
                     *readFailed = true;
                 return false;
             }
-            if (vtable == 0 || !memory.IsReadable(vtable, sizeof(uintptr_t)))
+            if (vtable == 0)
                 return false;
+            if (!memory.IsReadable(vtable, sizeof(uintptr_t)))
+            {
+                if (readFailed)
+                    *readFailed = true;
+                return false;
+            }
             if (!ReadPointer(memory, vtable, function))
             {
                 if (readFailed)
@@ -298,14 +310,6 @@ namespace nextdumper::analysis
             std::unordered_map<int32_t, std::string> cache_;
         };
 
-        bool ReadNameAt(const MemoryView &memory, NameResolver &names, uintptr_t object,
-                        int32_t offset, std::string &out)
-        {
-            const auto address = AddOffset(object, offset);
-            int32_t raw = 0;
-            return address && ReadInt32(memory, *address, raw) && names.Resolve(raw, out) && !out.empty();
-        }
-
         struct ItemLayout
         {
             int32_t Stride = 0;
@@ -337,6 +341,7 @@ namespace nextdumper::analysis
             std::array<int32_t, kMaxChunks> ChunkInvalid{};
             std::array<int32_t, kMaxChunks> ChunkLastValid{};
             std::vector<ObjectSample> Samples;
+            uint64_t SampleStride = 1;
 
             ScanStats()
             {
@@ -388,8 +393,29 @@ namespace nextdumper::analysis
             }
             stats.DerivedCount = std::max(stats.DerivedCount, index + 1);
             stats.Tail = {index, object};
-            if (stats.Samples.size() < maxSamples)
-                stats.Samples.push_back({index, object});
+            if (maxSamples == 0)
+                return;
+            if (maxSamples == 1)
+            {
+                stats.Samples.assign(1, stats.Tail);
+                return;
+            }
+            // 有效对象序号不受空容量影响；压缩偶数位置保持跨扫描范围的确定性覆盖。
+            const uint64_t ordinal = stats.Valid - 1;
+            if (ordinal % stats.SampleStride != 0)
+                return;
+            if (stats.Samples.size() == maxSamples)
+            {
+                size_t retained = 0;
+                for (size_t position = 0; position < stats.Samples.size(); position += 2)
+                    stats.Samples[retained++] = stats.Samples[position];
+                stats.Samples.resize(retained);
+                if (stats.SampleStride > UINT64_MAX / 2)
+                    return;
+                stats.SampleStride *= 2;
+            }
+            if (ordinal % stats.SampleStride == 0)
+                stats.Samples.push_back(stats.Tail);
         }
 
         void ScanItems(const MemoryView &memory, uintptr_t storage, const ItemLayout &layout,
@@ -647,6 +673,7 @@ namespace nextdumper::analysis
             uintptr_t Root = 0;
             uintptr_t ObjectsAddress = 0;
             int32_t ObjectsOffset = 0;
+            int32_t ValidBytes = 0;
             std::array<int32_t, kHeaderWindow / 4> Values{};
         };
 
@@ -663,8 +690,14 @@ namespace nextdumper::analysis
                     if (reference < static_cast<uintptr_t>(objectsOffset))
                         continue;
                     const uintptr_t base = reference - static_cast<uintptr_t>(objectsOffset);
-                    if ((base & 3u) != 0 || base > UINTPTR_MAX - kHeaderWindow ||
-                        !memory.IsReadable(base, kHeaderWindow))
+                    if ((base & 3u) != 0)
+                        continue;
+                    int32_t validBytes = kHeaderWindow;
+                    while (validBytes > 0 &&
+                           (static_cast<uintptr_t>(validBytes - 1) > UINTPTR_MAX - base ||
+                            !memory.IsReadable(base, static_cast<size_t>(validBytes))))
+                        validBytes -= static_cast<int32_t>(sizeof(int32_t));
+                    if (validBytes < objectsOffset + static_cast<int32_t>(sizeof(uintptr_t)))
                         continue;
                     if (used >= limit)
                     {
@@ -677,7 +710,8 @@ namespace nextdumper::analysis
                     window.Root = base;
                     window.ObjectsAddress = reference;
                     window.ObjectsOffset = objectsOffset;
-                    if (!ReadExact(memory, base, window.Values.data(), sizeof(window.Values)))
+                    window.ValidBytes = validBytes;
+                    if (!ReadExact(memory, base, window.Values.data(), static_cast<size_t>(validBytes)))
                     {
                         complete = false;
                         continue;
@@ -706,10 +740,11 @@ namespace nextdumper::analysis
                 const uintptr_t base = window.Root;
                 const int32_t objectsOffset = window.ObjectsOffset;
                 const auto &values = window.Values;
+                const int32_t fieldLimit = window.ValidBytes - static_cast<int32_t>(sizeof(int32_t));
                 const int32_t pointerSize = static_cast<int32_t>(sizeof(uintptr_t));
                 if (store.Fixed)
                 {
-                    for (int32_t maxElementsOffset = 0; maxElementsOffset < kHeaderWindow;
+                    for (int32_t maxElementsOffset = 0; maxElementsOffset <= fieldLimit;
                          maxElementsOffset += 4)
                     {
                         if (remainingSteps == 0)
@@ -722,7 +757,7 @@ namespace nextdumper::analysis
                         if (maxElements <= 0 || maxElements > kMaxElements ||
                             Overlaps(maxElementsOffset, 4, objectsOffset, pointerSize))
                             continue;
-                        for (int32_t countOffset = 0; countOffset < kHeaderWindow; countOffset += 4)
+                        for (int32_t countOffset = 0; countOffset <= fieldLimit; countOffset += 4)
                         {
                             if (remainingSteps == 0)
                             {
@@ -754,7 +789,7 @@ namespace nextdumper::analysis
                     }
                     continue;
                 }
-                for (int32_t numChunksOffset = 0; numChunksOffset < kHeaderWindow; numChunksOffset += 4)
+                for (int32_t numChunksOffset = 0; numChunksOffset <= fieldLimit; numChunksOffset += 4)
                 {
                     if (remainingSteps == 0)
                     {
@@ -765,7 +800,7 @@ namespace nextdumper::analysis
                     const int32_t numChunks = values[numChunksOffset / 4];
                     if (numChunks != static_cast<int32_t>(store.Chunks.size()))
                         continue;
-                    for (int32_t maxChunksOffset = 0; maxChunksOffset < kHeaderWindow; maxChunksOffset += 4)
+                    for (int32_t maxChunksOffset = 0; maxChunksOffset <= fieldLimit; maxChunksOffset += 4)
                     {
                         if (remainingSteps == 0)
                         {
@@ -776,7 +811,7 @@ namespace nextdumper::analysis
                         const int32_t maxChunks = values[maxChunksOffset / 4];
                         if (maxChunks < numChunks || maxChunks > 64)
                             continue;
-                        for (int32_t maxElementsOffset = 0; maxElementsOffset < kHeaderWindow;
+                        for (int32_t maxElementsOffset = 0; maxElementsOffset <= fieldLimit;
                              maxElementsOffset += 4)
                         {
                             if (remainingSteps == 0)
@@ -794,7 +829,7 @@ namespace nextdumper::analysis
                             // 块内实测的基准索引已排除块长之外的可能，两者必须一致
                             if (store.ElementsPerChunk > 0 && store.ElementsPerChunk != elementsPerChunk)
                                 continue;
-                            for (int32_t countOffset = 0; countOffset < kHeaderWindow; countOffset += 4)
+                            for (int32_t countOffset = 0; countOffset <= fieldLimit; countOffset += 4)
                             {
                                 if (remainingSteps == 0)
                                 {
@@ -1234,10 +1269,28 @@ namespace nextdumper::analysis
             seed.IndexOffset = store.Layout.IndexOffset;
             seed.IndexHits = static_cast<uint32_t>(full.Samples.size());
             seed.Calibrated = true;
+            seed.SampleCount = static_cast<uint32_t>(full.Samples.size());
+            seed.SampleValidTotal = full.Valid;
+            if (!full.Samples.empty())
+            {
+                seed.SampleMinIndex = full.Samples.front().Index;
+                seed.SampleMaxIndex = full.Samples.back().Index;
+            }
             seed.CalibrationDetail = "samples=" + std::to_string(full.Samples.size());
             if (full.Samples.empty())
                 return contract;
 
+            Snapshot structuralSnapshot;
+            const auto readPointerField = [&](std::optional<uintptr_t> address, uintptr_t &value)
+            { return fields.Read(address, &value, sizeof(value)); };
+            const auto readIndexField = [&](std::optional<uintptr_t> address, int32_t &value)
+            { return fields.Read(address, &value, sizeof(value)); };
+            const auto readName = [&](uintptr_t object, int32_t offset, std::string &out)
+            {
+                int32_t raw = -1;
+                return readIndexField(AddOffset(object, offset), raw) && names.Resolve(raw, out) && !out.empty();
+            };
+            fields.BeginCandidate();
             std::vector<OffsetStat> nameStats;
             if (names.Available())
             {
@@ -1251,7 +1304,7 @@ namespace nextdumper::analysis
                     for (const ObjectSample &sample : full.Samples)
                     {
                         std::string name;
-                        if (!ReadNameAt(memory, names, sample.Address, offset, name))
+                        if (!readName(sample.Address, offset, name))
                             continue;
                         ++stat.Hits;
                         if (std::find(unique.begin(), unique.end(), name) == unique.end())
@@ -1275,14 +1328,12 @@ namespace nextdumper::analysis
                 }
             }
 
-            const auto readPointerField = [&](std::optional<uintptr_t> address, uintptr_t &value)
-            { return fields.Read(address, &value, sizeof(value)); };
-            const auto readIndexField = [&](std::optional<uintptr_t> address, int32_t &value)
-            { return fields.Read(address, &value, sizeof(value)); };
+            const bool nameSearchIncomplete = fields.CandidateFailures() != 0 || fields.BudgetExhausted();
+            fields.MergeSnapshot(structuralSnapshot, fields.CurrentSnapshot());
             const auto storedObject = [&](uintptr_t object) -> bool
             {
                 if (object == 0 || (object & (sizeof(uintptr_t) - 1)) != 0 ||
-                    !memory.IsReadable(object, sizeof(uintptr_t)) || memory.IsExecutable(object, sizeof(uintptr_t)))
+                    memory.IsExecutable(object, sizeof(uintptr_t)))
                     return false;
                 const auto indexAddress = AddOffset(object, store.Layout.IndexOffset);
                 int32_t storedIndex = -1;
@@ -1364,7 +1415,7 @@ namespace nextdumper::analysis
                     baseComplete = false;
             }
             baseComplete = baseComplete && fields.CandidateFailures() == 0;
-            Snapshot structuralSnapshot = fields.CurrentSnapshot();
+            fields.MergeSnapshot(structuralSnapshot, fields.CurrentSnapshot());
 
             struct ClassCandidate
             {
@@ -1373,9 +1424,7 @@ namespace nextdumper::analysis
                 uint32_t Cycles = 0;
                 uint32_t FixedPoints = 0;
                 uint32_t UnresolvedSamples = 0;
-                uint32_t ReadFailures = 0;
                 bool DepthLimit = false;
-                Snapshot Evidence;
                 std::vector<uintptr_t> Targets;
                 std::vector<std::string> Names;
             };
@@ -1406,7 +1455,8 @@ namespace nextdumper::analysis
                                                  candidate.FixedPoints, candidate.DepthLimit);
                     if (!metaClass)
                     {
-                        if (fields.Failures() != failuresBefore || seed.FieldDepthLimitHits != depthsBefore)
+                        if (fields.Failures() != failuresBefore || seed.FieldDepthLimitHits != depthsBefore ||
+                            fields.BudgetExhausted())
                             ++candidate.UnresolvedSamples;
                         continue;
                     }
@@ -1418,13 +1468,12 @@ namespace nextdumper::analysis
                     if (contract.UObject.Name >= 0)
                     {
                         std::string className;
-                        if (ReadNameAt(memory, names, classObject, contract.UObject.Name, className) &&
+                        if (readName(classObject, contract.UObject.Name, className) &&
                             std::find(candidate.Names.begin(), candidate.Names.end(), className) == candidate.Names.end())
                             candidate.Names.push_back(std::move(className));
                     }
                 }
-                candidate.ReadFailures = fields.CandidateFailures();
-                candidate.Evidence = fields.CurrentSnapshot();
+                fields.MergeSnapshot(structuralSnapshot, fields.CurrentSnapshot());
                 candidate.Stats.Primary = candidate.Stats.Hits;
                 candidate.Stats.Secondary = static_cast<uint32_t>(candidate.Targets.size());
                 candidate.Stats.Tertiary = candidate.FixedPoints;
@@ -1435,7 +1484,7 @@ namespace nextdumper::analysis
                                          candidate.Stats.Hits + candidate.UnresolvedSamples >= minimumClassHits);
                 if (candidate.Stats.Hits >= minimumClassHits && candidate.Targets.size() >= 2 &&
                     candidate.FixedPoints == candidate.Stats.Hits && metaClasses.size() == 1 &&
-                    candidate.Cycles == 0 && candidate.ReadFailures == 0 && !candidate.DepthLimit)
+                    candidate.Cycles == 0 && candidate.UnresolvedSamples == 0 && !candidate.DepthLimit)
                 {
                     candidate.MetaClass = metaClasses.front();
                     classCandidates.push_back(std::move(candidate));
@@ -1450,7 +1499,6 @@ namespace nextdumper::analysis
                 const ClassCandidate &selected = classCandidates.front();
                 contract.UObject.Class = selected.Stats.Offset;
                 selectedMetaClass = selected.MetaClass;
-                fields.MergeSnapshot(structuralSnapshot, selected.Evidence);
                 seed.ClassOffset = selected.Stats.Offset;
                 seed.ClassHits = selected.Stats.Hits;
                 seed.ClassTargets = static_cast<uint32_t>(selected.Targets.size());
@@ -1481,7 +1529,7 @@ namespace nextdumper::analysis
 
             const auto outerTerminates = [&](uintptr_t start, int32_t offset,
                                              uint32_t &cycles, bool &depthLimit,
-                                             uint32_t &terminated) -> bool
+                                             uint32_t &terminated, uintptr_t &terminalClass) -> bool
             {
                 std::unordered_set<uintptr_t> visited;
                 uintptr_t current = start;
@@ -1504,6 +1552,8 @@ namespace nextdumper::analysis
                         return false;
                     if (next == 0)
                     {
+                        if (!readPointerField(AddOffset(current, contract.UObject.Class), terminalClass))
+                            return false;
                         ++terminated;
                         return true;
                     }
@@ -1521,33 +1571,115 @@ namespace nextdumper::analysis
                 return false;
             };
 
+            const auto directClassOf = [&](uintptr_t object, uintptr_t &classObject)
+            {
+                uint32_t cycles = 0;
+                bool depthLimit = false;
+                return storedObject(object) && objectHasClassIdentity(object, cycles, depthLimit) &&
+                       readPointerField(AddOffset(object, contract.UObject.Class), classObject);
+            };
+            std::vector<uintptr_t> typeWitnesses;
+            bool typeSearchIncomplete = false;
+            fields.BeginCandidate();
+            if (contract.UObject.Class >= 0)
+            {
+                for (const uintptr_t target : classCandidates.front().Targets)
+                {
+                    uintptr_t directClass = 0;
+                    if (!readPointerField(AddOffset(target, contract.UObject.Class), directClass))
+                        typeSearchIncomplete = true;
+                    else if (directClass == selectedMetaClass)
+                        typeWitnesses.push_back(target);
+                }
+                if (std::find(typeWitnesses.begin(), typeWitnesses.end(), selectedMetaClass) == typeWitnesses.end())
+                {
+                    uintptr_t directClass = 0;
+                    if (!readPointerField(AddOffset(selectedMetaClass, contract.UObject.Class), directClass))
+                        typeSearchIncomplete = true;
+                    else if (directClass == selectedMetaClass)
+                        typeWitnesses.push_back(selectedMetaClass);
+                }
+            }
+            fields.MergeSnapshot(structuralSnapshot, fields.CurrentSnapshot());
+
             struct OuterCandidate
             {
-                OffsetStat Stats;
-                uint32_t Cycles = 0;
-                uint32_t Terminated = 0;
-                uint32_t UnresolvedSamples = 0;
-                uint32_t ReadFailures = 0;
-                bool Contradicted = false;
+                ObjectOuterCandidateEvidence Evidence;
+                uint32_t Named = 0;
                 bool DepthLimit = false;
-                Snapshot Evidence;
+                std::vector<uintptr_t> TerminalClasses;
+                std::vector<uintptr_t> TypeTerminalClasses;
+            };
+            // 类型对象的外层链终止于 Package；终点类自身也须落入同族容器。
+            // 共同终点允许嵌套包，不把缺少 package-like 见证当成语义反证。
+            const auto confirmPackageLike = [&](OuterCandidate &candidate)
+            {
+                auto &evidence = candidate.Evidence;
+                uintptr_t ownerClass = 0;
+                bool consistent = true;
+                for (const uintptr_t type : typeWitnesses)
+                {
+                    uintptr_t owner = 0;
+                    uintptr_t terminalClass = 0;
+                    uint32_t cycles = 0;
+                    uint32_t terminated = 0;
+                    if (!readPointerField(AddOffset(type, evidence.Offset), owner) ||
+                        !outerTerminates(type, evidence.Offset, cycles, candidate.DepthLimit,
+                                         terminated, terminalClass))
+                    {
+                        ++evidence.Unresolved;
+                        consistent = false;
+                        continue;
+                    }
+                    candidate.TypeTerminalClasses.push_back(terminalClass);
+                    if (owner == 0 || terminalClass == selectedMetaClass)
+                    {
+                        consistent = false;
+                        continue;
+                    }
+                    ++evidence.TypeWitnesses;
+                    if (ownerClass == 0)
+                        ownerClass = terminalClass;
+                    else if (ownerClass != terminalClass)
+                        consistent = false;
+                }
+                if (!consistent || typeSearchIncomplete || evidence.TypeWitnesses < 2)
+                    return;
+                uintptr_t directClass = 0;
+                uintptr_t owner = 0;
+                uintptr_t containerClass = 0;
+                uintptr_t next = 0;
+                const uint32_t failuresBefore = fields.Failures();
+                const uint32_t depthsBefore = seed.FieldDepthLimitHits;
+                if (directClassOf(ownerClass, directClass) && directClass == selectedMetaClass &&
+                    readPointerField(AddOffset(ownerClass, evidence.Offset), owner) && owner != 0 &&
+                    directClassOf(owner, containerClass) && containerClass == ownerClass &&
+                    readPointerField(AddOffset(owner, evidence.Offset), next) && next == 0)
+                {
+                    evidence.OwnerClass = ownerClass;
+                    evidence.PackageLikeConfirmed = true;
+                }
+                else if (fields.Failures() != failuresBefore || seed.FieldDepthLimitHits != depthsBefore ||
+                         fields.BudgetExhausted())
+                {
+                    ++evidence.Unresolved;
+                }
             };
             std::vector<OuterCandidate> outerCandidates;
-            uint32_t outerCycleRejections = 0;
-            bool outerSearchIncomplete = false;
+            bool outerSearchIncomplete = typeSearchIncomplete;
             for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t));
                  contract.UObject.Class >= 0 && offset <= 0x80;
                  offset += static_cast<int32_t>(sizeof(uintptr_t)))
             {
                 if (Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)), store.Layout.IndexOffset, 4) ||
-                    (contract.UObject.Class >= 0 &&
-                     Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)), contract.UObject.Class,
-                              static_cast<int32_t>(sizeof(uintptr_t)))) ||
+                    Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)), contract.UObject.Class,
+                             static_cast<int32_t>(sizeof(uintptr_t))) ||
                     (contract.UObject.Name >= 0 &&
                      Overlaps(offset, static_cast<int32_t>(sizeof(uintptr_t)), contract.UObject.Name, 8)))
                     continue;
                 OuterCandidate candidate;
-                candidate.Stats.Offset = offset;
+                auto &evidence = candidate.Evidence;
+                evidence.Offset = offset;
                 fields.BeginCandidate();
                 std::vector<uintptr_t> uniqueOuters;
                 for (const ObjectSample &sample : full.Samples)
@@ -1556,66 +1688,101 @@ namespace nextdumper::analysis
                     const uint32_t depthsBefore = seed.FieldDepthLimitHits;
                     uint32_t classCycles = 0;
                     uintptr_t outer = 0;
+                    uintptr_t terminalClass = 0;
                     const bool valid = objectHasClassIdentity(sample.Address, classCycles, candidate.DepthLimit) &&
                                        readPointerField(AddOffset(sample.Address, offset), outer) &&
-                                       (outer == 0 ||
-                                        (storedObject(outer) &&
-                                         outerTerminates(outer, offset, candidate.Cycles, candidate.DepthLimit,
-                                                         candidate.Terminated)));
-                    candidate.Cycles += classCycles;
+                                       (outer == 0
+                                            ? readPointerField(AddOffset(sample.Address, contract.UObject.Class), terminalClass)
+                                            : outerTerminates(outer, offset, evidence.Cycles, candidate.DepthLimit,
+                                                              evidence.Terminated, terminalClass));
+                    evidence.Cycles += classCycles;
                     if (!valid)
                     {
-                        if (fields.Failures() != failuresBefore || seed.FieldDepthLimitHits != depthsBefore)
-                            ++candidate.UnresolvedSamples;
+                        if (fields.Failures() != failuresBefore || seed.FieldDepthLimitHits != depthsBefore ||
+                            fields.BudgetExhausted())
+                            ++evidence.Unresolved;
                         else
-                            candidate.Contradicted = true;
+                            ++evidence.Contradictions;
                         continue;
                     }
+                    candidate.TerminalClasses.push_back(terminalClass);
                     if (outer == 0)
+                    {
+                        ++evidence.Nulls;
                         continue;
-                    ++candidate.Stats.Hits;
+                    }
+                    ++evidence.Hits;
                     if (std::find(uniqueOuters.begin(), uniqueOuters.end(), outer) == uniqueOuters.end())
                         uniqueOuters.push_back(outer);
                     if (contract.UObject.Name >= 0)
                     {
                         std::string outerName;
-                        if (ReadNameAt(memory, names, outer, contract.UObject.Name, outerName))
-                            ++candidate.Stats.Quaternary;
+                        if (readName(outer, contract.UObject.Name, outerName))
+                            ++candidate.Named;
                     }
                 }
-                candidate.ReadFailures = fields.CandidateFailures();
-                candidate.Evidence = fields.CurrentSnapshot();
-                candidate.Stats.Primary = candidate.Stats.Hits;
-                candidate.Stats.Secondary = static_cast<uint32_t>(uniqueOuters.size());
-                candidate.Stats.Tertiary = candidate.Terminated;
-                outerCycleRejections += candidate.Cycles;
-                outerSearchIncomplete = outerSearchIncomplete ||
-                                        (!candidate.Contradicted && candidate.Cycles == 0 && candidate.UnresolvedSamples != 0 &&
-                                         candidate.Stats.Hits + candidate.UnresolvedSamples >= 8 &&
-                                         uniqueOuters.size() + candidate.UnresolvedSamples >= 3);
-                if (candidate.Stats.Hits >= 8 && candidate.Terminated == candidate.Stats.Hits &&
-                    uniqueOuters.size() >= 3 && candidate.Cycles == 0 && candidate.ReadFailures == 0 &&
-                    !candidate.DepthLimit && !candidate.Contradicted)
-                    outerCandidates.push_back(std::move(candidate));
+                evidence.Targets = static_cast<uint32_t>(uniqueOuters.size());
+                evidence.Shape = evidence.Hits >= 8 && evidence.Terminated == evidence.Hits &&
+                                 evidence.Cycles == 0 && evidence.Unresolved == 0 &&
+                                 evidence.Contradictions == 0 && !candidate.DepthLimit;
+                if (evidence.Shape)
+                    confirmPackageLike(candidate);
+                fields.MergeSnapshot(structuralSnapshot, fields.CurrentSnapshot());
+                seed.OuterCycleRejections += evidence.Cycles;
+                outerCandidates.push_back(std::move(candidate));
                 if (fields.BudgetExhausted())
                     break;
             }
-            seed.OuterCycleRejections = outerCycleRejections;
-            seed.OuterCandidates = static_cast<uint32_t>(outerCandidates.size());
-            const bool outerAmbiguous = outerCandidates.size() > 1;
-            if (outerCandidates.size() == 1 && !fields.BudgetExhausted() && !outerSearchIncomplete)
+            uintptr_t ownerClassConsensus = 0;
+            bool ownerClassAmbiguous = false;
+            for (const OuterCandidate &candidate : outerCandidates)
             {
-                const OuterCandidate &selected = outerCandidates.front();
-                contract.UObject.Outer = selected.Stats.Offset;
-                fields.MergeSnapshot(structuralSnapshot, selected.Evidence);
-                seed.OuterOffset = selected.Stats.Offset;
-                seed.OuterHits = selected.Stats.Hits;
-                seed.OuterUnique = selected.Stats.Secondary;
-                seed.OuterNamed = selected.Stats.Quaternary;
+                const auto &evidence = candidate.Evidence;
+                if (!evidence.PackageLikeConfirmed)
+                    continue;
+                if (ownerClassConsensus == 0)
+                    ownerClassConsensus = evidence.OwnerClass;
+                else if (ownerClassConsensus != evidence.OwnerClass)
+                    ownerClassAmbiguous = true;
+            }
+            const OuterCandidate *selectedOuter = nullptr;
+            for (OuterCandidate &candidate : outerCandidates)
+            {
+                auto &evidence = candidate.Evidence;
+                if (ownerClassConsensus != 0 && !ownerClassAmbiguous)
+                {
+                    // 只有 Package 可无外层；共同 owner 类让继承链、子节点及 CDO 的反例可被交叉验证。
+                    evidence.RelationContradicted =
+                        std::any_of(candidate.TerminalClasses.begin(), candidate.TerminalClasses.end(),
+                                    [&](uintptr_t value)
+                                    { return value != ownerClassConsensus; }) ||
+                        std::any_of(candidate.TypeTerminalClasses.begin(), candidate.TypeTerminalClasses.end(),
+                                    [&](uintptr_t value)
+                                    { return value != ownerClassConsensus; });
+                }
+                const bool potential = evidence.Contradictions == 0 && evidence.Cycles == 0 &&
+                                       evidence.Hits + evidence.Unresolved >= 8 && !evidence.RelationContradicted;
+                outerSearchIncomplete = outerSearchIncomplete || (potential && evidence.Unresolved != 0);
+                if (evidence.Shape && !evidence.RelationContradicted)
+                {
+                    ++seed.OuterCandidates;
+                    selectedOuter = &candidate;
+                }
+                seed.OuterEvidence.push_back(evidence);
+            }
+            if (seed.OuterCandidates == 1 && selectedOuter->Evidence.PackageLikeConfirmed &&
+                !ownerClassAmbiguous && !fields.BudgetExhausted() && !outerSearchIncomplete)
+            {
+                const auto &selected = selectedOuter->Evidence;
+                contract.UObject.Outer = selected.Offset;
+                seed.OuterOffset = selected.Offset;
+                seed.OuterHits = selected.Hits;
+                seed.OuterUnique = selected.Targets;
+                seed.OuterNamed = selectedOuter->Named;
                 seed.OuterTerminated = selected.Terminated;
                 seed.OuterCycles = selected.Cycles;
             }
-            else if (outerAmbiguous)
+            else if (seed.OuterCandidates > 1 || ownerClassAmbiguous)
             {
                 contract.State = ContractState::Ambiguous;
             }
@@ -1626,22 +1793,28 @@ namespace nextdumper::analysis
             seed.FieldReadFailures = fields.Failures();
             seed.FieldSnapshotChanges = fields.Changes();
             seed.FieldBudgetExhausted = fields.BudgetExhausted();
-            seed.FieldSearchComplete = baseComplete && fieldsStable &&
+            seed.FieldSearchComplete = baseComplete && fieldsStable && !nameSearchIncomplete &&
                                        !classSearchIncomplete && !outerSearchIncomplete;
             seed.FieldEvidenceComplete = seed.FieldSearchComplete && contract.UObject.StructuralComplete();
-            seed.CalibrationDetail += " class_search_incomplete=" + std::to_string(classSearchIncomplete) +
+            seed.CalibrationDetail += " name_search_incomplete=" + std::to_string(nameSearchIncomplete) +
+                                      " class_search_incomplete=" + std::to_string(classSearchIncomplete) +
                                       " outer_search_incomplete=" + std::to_string(outerSearchIncomplete);
             for (const ClassCandidate &candidate : classCandidates)
                 seed.CalibrationDetail += " class_candidate=" + std::to_string(candidate.Stats.Offset);
             for (const OuterCandidate &candidate : outerCandidates)
-                seed.CalibrationDetail += " outer_candidate=" + std::to_string(candidate.Stats.Offset);
+            {
+                if (candidate.Evidence.Shape)
+                    seed.CalibrationDetail += " outer_candidate=" + std::to_string(candidate.Evidence.Offset);
+            }
+            seed.CalibrationDetail += " owner_class_consensus=" + std::to_string(ownerClassConsensus) +
+                                      " owner_class_ambiguous=" + std::to_string(ownerClassAmbiguous);
 
             if (contract.State == ContractState::Observed && contract.UObject.Complete())
             {
                 const bool classUsable = seed.ClassHits >= 8 && seed.ClassTargets >= 2 &&
                                          seed.ClassFixedPoints == seed.ClassHits && seed.ClassMetaClasses == 1;
-                const bool outerUsable = seed.OuterHits >= 8 && seed.OuterUnique >= 3 &&
-                                         seed.OuterTerminated >= 8;
+                const bool outerUsable = seed.OuterHits >= 8 && seed.OuterTerminated == seed.OuterHits &&
+                                         selectedOuter && selectedOuter->Evidence.PackageLikeConfirmed;
                 const bool nameUsable = seed.NameHits >= 8 && seed.NameUnique >= 4 &&
                                         seed.ClassUnique >= 2 && seed.OuterNamed >= 3;
                 if (classUsable && outerUsable && seed.FieldEvidenceComplete && names.Available() && nameUsable)
@@ -1768,7 +1941,8 @@ namespace nextdumper::analysis
         LimitedMemoryView memory(image.Memory(), options.MaxReadOperations);
         const uint64_t addressSpaceGeneration = memory.AddressSpaceGeneration();
         const size_t maxSamples = std::min<size_t>(options.MaxSamples, 4096);
-        result.ResourceLimitReached = maxSamples != options.MaxSamples;
+        const size_t prefixItems = std::min<size_t>(options.PrefixItems, 4096);
+        result.ResourceLimitReached = maxSamples != options.MaxSamples || prefixItems != options.PrefixItems;
         NameResolver names(memory, nameStore, nameDecoder);
         std::vector<DiscoveredRoot> roots;
         std::unordered_map<uintptr_t, size_t> rootIndices;
@@ -1887,7 +2061,7 @@ namespace nextdumper::analysis
             if (root.ChunkLike)
             {
                 StoreProbeRejection rejection = StoreProbeRejection::None;
-                if (auto chunked = ProbeChunkStore(memory, root.Target, root.References, maxSamples, rejection))
+                if (auto chunked = ProbeChunkStore(memory, root.Target, root.References, prefixItems, rejection))
                 {
                     ++result.ChunkStores;
                     stores.push_back(std::move(*chunked));
@@ -1913,7 +2087,7 @@ namespace nextdumper::analysis
             if (root.FixedLike)
             {
                 StoreProbeRejection rejection = StoreProbeRejection::None;
-                if (auto fixed = ProbeFixedStore(memory, root.Target, root.References, maxSamples, rejection))
+                if (auto fixed = ProbeFixedStore(memory, root.Target, root.References, prefixItems, rejection))
                 {
                     ++result.FixedStores;
                     stores.push_back(std::move(*fixed));

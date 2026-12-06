@@ -651,6 +651,10 @@ namespace nextdumper::analysis
                          " index=" + std::to_string(seed.ItemIndexOffset) +
                          " chunk_size=" + std::to_string(seed.ElementsPerChunk) +
                          " header=" + std::to_string(seed.HeaderFound) +
+                         " sample_count=" + std::to_string(seed.SampleCount) +
+                         " sample_min_index=" + std::to_string(seed.SampleMinIndex) +
+                         " sample_max_index=" + std::to_string(seed.SampleMaxIndex) +
+                         " sample_valid_total=" + std::to_string(seed.SampleValidTotal) +
                          " uobject_offsets=" + std::to_string(seed.NameOffset) + "/" +
                          std::to_string(seed.IndexOffset) + "/" + std::to_string(seed.ClassOffset) + "/" +
                          std::to_string(seed.OuterOffset) + " index_hits=" + std::to_string(seed.IndexHits) +
@@ -675,6 +679,23 @@ namespace nextdumper::analysis
                          " structural_search_complete=" + std::to_string(seed.FieldSearchComplete) +
                          " structural_evidence_complete=" + std::to_string(seed.FieldEvidenceComplete) +
                          " calibration=" + seed.CalibrationDetail});
+                for (const ObjectOuterCandidateEvidence &candidate : seed.OuterEvidence)
+                {
+                    result.Diagnostics.push_back(
+                        {DiagnosticSeverity::Info, "ANALYSIS_OUTER_CANDIDATE",
+                         "root=" + common::Hex(seed.HeaderRoot) + " offset=" + std::to_string(candidate.Offset) +
+                             " null=" + std::to_string(candidate.Nulls) + " hits=" + std::to_string(candidate.Hits) +
+                             " targets=" + std::to_string(candidate.Targets) +
+                             " terminated=" + std::to_string(candidate.Terminated) +
+                             " cycles=" + std::to_string(candidate.Cycles) +
+                             " contradictions=" + std::to_string(candidate.Contradictions) +
+                             " unresolved=" + std::to_string(candidate.Unresolved) +
+                             " type_witnesses=" + std::to_string(candidate.TypeWitnesses) +
+                             " shape=" + std::to_string(candidate.Shape) +
+                             " package_like_confirmed=" + std::to_string(candidate.PackageLikeConfirmed) +
+                             " owner_class=" + common::Hex(candidate.OwnerClass) +
+                             " relation_contradicted=" + std::to_string(candidate.RelationContradicted)});
+                }
             }
             for (const ObjectStoreEvidence &storeEvidence : objectScan.StoreEvidence)
             {

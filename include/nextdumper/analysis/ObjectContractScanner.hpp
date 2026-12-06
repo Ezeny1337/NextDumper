@@ -37,6 +37,24 @@ namespace nextdumper::analysis
         size_t MaxStructuralFieldReads = 1'000'000;
         size_t MaxOuterDepth = 32;
         size_t MaxClassDepth = 8;
+        size_t PrefixItems = 32;
+    };
+
+    struct ObjectOuterCandidateEvidence
+    {
+        int32_t Offset = -1;
+        uint32_t Nulls = 0;
+        uint32_t Hits = 0;
+        uint32_t Targets = 0;
+        uint32_t Terminated = 0;
+        uint32_t Cycles = 0;
+        uint32_t Contradictions = 0;
+        uint32_t Unresolved = 0;
+        uint32_t TypeWitnesses = 0;
+        uintptr_t OwnerClass = 0;
+        bool Shape = false;
+        bool PackageLikeConfirmed = false;
+        bool RelationContradicted = false;
     };
 
     struct ObjectSeedEvidence
@@ -49,6 +67,11 @@ namespace nextdumper::analysis
         int32_t ItemIndexOffset = -1;
         uint32_t PrefixValid = 0;
         uint32_t PrefixTested = 0;
+        uint32_t SampleCount = 0;
+        int32_t SampleMinIndex = -1;
+        int32_t SampleMaxIndex = -1;
+        uint64_t SampleValidTotal = 0;
+        std::vector<ObjectOuterCandidateEvidence> OuterEvidence;
         bool Calibrated = false;
         int32_t NameOffset = -1;
         uint32_t NameHits = 0;
