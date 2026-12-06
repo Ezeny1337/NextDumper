@@ -706,16 +706,23 @@ namespace nextdumper::analysis
                          std::to_string(storeEvidence.PrefixTested) +
                          " chunks=" + std::to_string(storeEvidence.ChunkCount) +
                          " chunk_ptrs=" + chunkPointers +
-                         " budget_left=" + std::to_string(storeEvidence.FullScanBudgetAtStart) +
+                         " scan_bytes_at_start=" + std::to_string(storeEvidence.FullScanBytesAtStart) +
+                         " object_checks_at_start=" + std::to_string(storeEvidence.FullScanObjectChecksAtStart) +
                          " headers=" + std::to_string(storeEvidence.HeaderCount) +
                          " header_evidence=" + std::to_string(storeEvidence.Headers.size()) +
                          " max_count=" + std::to_string(storeEvidence.MaxHeaderCount) +
                          " full_scans=" + std::to_string(storeEvidence.FullScanCount) +
+                         " full_scan_reuses=" + std::to_string(storeEvidence.FullScanReuses) +
                          " result=" + storeEvidence.Result});
                 for (const ObjectFullScanEvidence &scanEvidence : storeEvidence.FullScans)
                 {
                     std::string scanMessage =
                         "store=" + common::Hex(storeEvidence.Root) +
+                        " mapping=" + std::to_string(scanEvidence.MappingId) +
+                        " elements_per_chunk=" + std::to_string(scanEvidence.ElementsPerChunk) +
+                        " reused=" + std::to_string(scanEvidence.Reused) +
+                        " requested_bytes=" + std::to_string(scanEvidence.RequestedBytes) +
+                        " object_checks=" + std::to_string(scanEvidence.ObjectChecks) +
                         " capacity=" + std::to_string(scanEvidence.Capacity) +
                         " planned_capacity=" + std::to_string(scanEvidence.PlannedCapacity) +
                         " scan_complete=" + std::to_string(scanEvidence.Complete) +
@@ -751,7 +758,8 @@ namespace nextdumper::analysis
                              " max_elements=" + std::to_string(headerEvidence.MaxElements) + "@" +
                              std::to_string(headerEvidence.MaxElementsOffset) +
                              " capacity=" + std::to_string(headerEvidence.Capacity) +
-                             " budget_left=" + std::to_string(headerEvidence.FullScanBudgetLeft) +
+                             " scan_bytes_left=" + std::to_string(headerEvidence.FullScanBytesLeft) +
+                             " object_checks_left=" + std::to_string(headerEvidence.FullScanObjectChecksLeft) +
                              " result=" + ObjectHeaderOutcomeName(headerEvidence.Outcome)});
                 }
             }
@@ -781,6 +789,16 @@ namespace nextdumper::analysis
                                   " header_validations=" + std::to_string(objectScan.HeaderValidations) +
                                   " header_overflow_stores=" + std::to_string(objectScan.HeaderOverflowStores) +
                                   " full_scan_budget_hits=" + std::to_string(objectScan.FullScanBudgetHits) +
+                                  " full_scans=" + std::to_string(objectScan.FullScanCount) +
+                                  " full_scan_requested_bytes=" + std::to_string(objectScan.FullScanRequestedBytes) +
+                                  " full_scan_object_checks=" + std::to_string(objectScan.FullScanObjectChecks) +
+                                  " storage_mappings=" + std::to_string(objectScan.StorageMappings) +
+                                  " header_windows=" + std::to_string(objectScan.HeaderWindows) +
+                                  " root_references=" + std::to_string(objectScan.RootReferences) +
+                                  " read_operations=" + std::to_string(objectScan.ReadOperations) +
+                                  " read_budget_exhausted=" + std::to_string(objectScan.ReadBudgetExhausted) +
+                                  " array_read_budget_exhausted=" + std::to_string(objectScan.ObjectArrayReadBudgetExhausted) +
+                                  " resource_limit_reached=" + std::to_string(objectScan.ResourceLimitReached) +
                                   " header_validation_incomplete=" + std::to_string(objectScan.HeaderValidationIncomplete) +
                                   " seed_candidates=" + std::to_string(objectScan.SeedCandidates) +
                                   " seeds=" + std::to_string(objectScan.Seeds.size()) +

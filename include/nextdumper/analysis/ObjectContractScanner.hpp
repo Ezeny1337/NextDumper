@@ -23,8 +23,14 @@ namespace nextdumper::analysis
         // 仅限制通过存储形态预筛选的唯一根，避免地址顺序截断真实对象存储
         size_t MaxSeedRoots = 1048576;
         size_t MaxHeaderCandidates = 64;
+        size_t MaxStores = 128;
+        size_t MaxStorageMappings = 64;
+        size_t MaxHeaderWindows = 16384;
+        size_t MaxRootReferences = 1048576;
+        uint64_t MaxReadOperations = 16000000;
         uint64_t MaxHeaderSteps = 8000000;
-        uint64_t MaxFullScanItems = 16ull * 65536;
+        uint64_t MaxFullScanBytes = 128ull * 1024 * 1024;
+        uint64_t MaxFullScanObjectChecks = 16ull * 65536;
         // 有界证据上限：只记录前 N 个 store 与每个 store 前 N 个 header
         size_t MaxStoreEvidence = 8;
         size_t MaxHeaderEvidencePerStore = 8;
@@ -124,12 +130,18 @@ namespace nextdumper::analysis
         int32_t MaxElementsOffset = -1;
         int32_t MaxElements = 0;
         int64_t Capacity = 0;
-        uint64_t FullScanBudgetLeft = 0;
+        uint64_t FullScanBytesLeft = 0;
+        uint64_t FullScanObjectChecksLeft = 0;
         ObjectHeaderOutcome Outcome = ObjectHeaderOutcome::NotEvaluated;
     };
 
     struct ObjectFullScanEvidence
     {
+        size_t MappingId = 0;
+        int32_t ElementsPerChunk = 0;
+        bool Reused = false;
+        uint64_t RequestedBytes = 0;
+        uint64_t ObjectChecks = 0;
         bool Scanned = false;
         int64_t Capacity = -1;
         int64_t PlannedCapacity = -1;
@@ -159,8 +171,10 @@ namespace nextdumper::analysis
         std::vector<uintptr_t> ChunkPointers;
         uint64_t ReferenceCount = 0;
         std::vector<uintptr_t> ReferenceSamples;
-        uint64_t FullScanBudgetAtStart = 0;
+        uint64_t FullScanBytesAtStart = 0;
+        uint64_t FullScanObjectChecksAtStart = 0;
         uint64_t FullScanCount = 0;
+        uint64_t FullScanReuses = 0;
         size_t HeaderCount = 0;
         int32_t MaxHeaderCount = 0;
         std::vector<ObjectHeaderEvidence> Headers;
@@ -194,6 +208,16 @@ namespace nextdumper::analysis
         uint64_t HeaderValidations = 0;
         uint64_t HeaderOverflowStores = 0;
         uint64_t FullScanBudgetHits = 0;
+        uint64_t FullScanCount = 0;
+        uint64_t FullScanRequestedBytes = 0;
+        uint64_t FullScanObjectChecks = 0;
+        uint64_t StorageMappings = 0;
+        uint64_t HeaderWindows = 0;
+        uint64_t RootReferences = 0;
+        uint64_t ReadOperations = 0;
+        bool ReadBudgetExhausted = false;
+        bool ObjectArrayReadBudgetExhausted = false;
+        bool ResourceLimitReached = false;
         uint64_t StructuralFieldReads = 0;
         bool StructuralBudgetExhausted = false;
         bool StructuralValidationIncomplete = false;
@@ -213,12 +237,13 @@ namespace nextdumper::analysis
             return Error.empty() && ScannedBytes != 0 && ScannedBytes == PlannedBytes && ScanReadFailures == 0 &&
                    !BudgetExhausted && !SeedBudgetExhausted && !HeaderValidationIncomplete &&
                    HeaderOverflowStores == 0 && FullScanBudgetHits == 0 && ContractsOmitted == 0 &&
-                   !AddressSpaceChanged;
+                   !AddressSpaceChanged && !ObjectArrayReadBudgetExhausted && !ResourceLimitReached;
         }
 
         [[nodiscard]] bool IsComplete() const
         {
-            return IsObjectArrayComplete() && !StructuralBudgetExhausted && !StructuralValidationIncomplete;
+            return IsObjectArrayComplete() && !ReadBudgetExhausted &&
+                   !StructuralBudgetExhausted && !StructuralValidationIncomplete;
         }
     };
 
