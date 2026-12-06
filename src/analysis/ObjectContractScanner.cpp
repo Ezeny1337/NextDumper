@@ -5,7 +5,9 @@
 #include <cstring>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -666,7 +668,27 @@ namespace nextdumper::analysis
                        MaxElementsAddress - ObjectsAddress == sizeof(uintptr_t) &&
                        CountAddress - MaxElementsAddress == sizeof(int32_t);
             }
+
+            [[nodiscard]] bool HasChunkedFieldOrder() const
+            {
+                // 标准 chunked 容器在对象存储后依次放置预分配指针与容量、计数元数据
+                const uintptr_t pointerSize = sizeof(uintptr_t);
+                return MaxElementsAddress >= ObjectsAddress && CountAddress >= MaxElementsAddress &&
+                       MaxChunksAddress >= CountAddress && NumChunksAddress >= MaxChunksAddress &&
+                       MaxElementsAddress - ObjectsAddress == pointerSize * 2 &&
+                       CountAddress - MaxElementsAddress == sizeof(int32_t) &&
+                       MaxChunksAddress - CountAddress == sizeof(int32_t) &&
+                       NumChunksAddress - MaxChunksAddress == sizeof(int32_t);
+            }
         };
+
+        using HeaderIdentityKey = std::tuple<uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t>;
+
+        HeaderIdentityKey HeaderKey(const HeaderCandidate &header)
+        {
+            return {header.ObjectsAddress, header.CountAddress, header.MaxElementsAddress,
+                    header.MaxChunksAddress, header.NumChunksAddress};
+        }
 
         struct HeaderWindowSnapshot
         {
@@ -732,8 +754,21 @@ namespace nextdumper::analysis
 
         template <typename Visitor>
         bool EnumerateHeaders(const StoreObservation &store, const std::vector<HeaderWindowSnapshot> &windows,
-                              uint64_t &remainingSteps, bool &stepBudgetExhausted, Visitor &&visit)
+                              uint64_t &remainingSteps, bool &stepBudgetExhausted, size_t maxCandidates,
+                              bool &candidateLimitReached, Visitor &&visit)
         {
+            std::set<HeaderIdentityKey> seenHeaders;
+            const auto visitUnique = [&](const HeaderCandidate &candidate)
+            {
+                if (!seenHeaders.insert(HeaderKey(candidate)).second)
+                    return true;
+                if (seenHeaders.size() > maxCandidates)
+                {
+                    candidateLimitReached = true;
+                    return false;
+                }
+                return visit(candidate);
+            };
             for (const HeaderWindowSnapshot &window : windows)
             {
                 const uintptr_t reference = window.ObjectsAddress;
@@ -781,9 +816,11 @@ namespace nextdumper::analysis
                             candidate.MaxElementsOffset = maxElementsOffset;
                             candidate.Count = count;
                             candidate.MaxElements = maxElements;
+                            if (!candidate.HasFixedFieldOrder())
+                                continue;
                             if (base == std::min({candidate.ObjectsAddress, candidate.CountAddress,
                                                   candidate.MaxElementsAddress}) &&
-                                !visit(candidate))
+                                !visitUnique(candidate))
                                 return false;
                         }
                     }
@@ -871,10 +908,12 @@ namespace nextdumper::analysis
                                 candidate.NumChunks = numChunks;
                                 candidate.MaxElements = maxElements;
                                 candidate.ElementsPerChunk = elementsPerChunk;
+                                if (!candidate.HasChunkedFieldOrder())
+                                    continue;
                                 if (base == std::min({candidate.ObjectsAddress, candidate.CountAddress,
                                                       candidate.MaxElementsAddress, candidate.MaxChunksAddress,
                                                       candidate.NumChunksAddress}) &&
-                                    !visit(candidate))
+                                    !visitUnique(candidate))
                                     return false;
                             }
                         }
@@ -1022,7 +1061,7 @@ namespace nextdumper::analysis
             }
             if (memory.AddressSpaceGeneration() != outcome.Generation)
                 outcome.ReadLimited = true;
-            outcome.Passed = !outcome.ReadLimited && outcome.Stats.ReadFailures == 0 &&
+            outcome.Passed = outcome.Complete() && outcome.Stats.ReadFailures == 0 &&
                              outcome.Stats.Valid >= 8 && outcome.Stats.InvalidBetweenValid <= outcome.Stats.Valid &&
                              outcome.Stats.DerivedCount > 0;
             return outcome;
@@ -2146,7 +2185,9 @@ namespace nextdumper::analysis
             item.Windows = CaptureHeaderWindows(memory, store, options.MaxHeaderWindows, result.HeaderWindows,
                                                 item.Complete, result.ResourceLimitReached);
             bool stepExhausted = false;
+            bool candidateLimitReached = false;
             const bool enumerated = EnumerateHeaders(store, item.Windows, headerStepBudget, stepExhausted,
+                                                     options.MaxHeaderCandidates, candidateLimitReached,
                                                      [&](const HeaderCandidate &header)
                                                      {
                                                          ++result.HeaderCandidates;
@@ -2181,6 +2222,7 @@ namespace nextdumper::analysis
                                                      });
             item.Complete = item.Complete && enumerated;
             result.SeedBudgetExhausted = result.SeedBudgetExhausted || stepExhausted;
+            result.ResourceLimitReached = result.ResourceLimitReached || candidateLimitReached;
             result.HeaderValidationIncomplete = result.HeaderValidationIncomplete || !item.Complete;
         }
         result.StorageMappings = mappings.size();
@@ -2268,7 +2310,9 @@ namespace nextdumper::analysis
                 evidence.NonEmptyExtent = scan.Stats.NonEmptyExtent;
                 evidence.GatesPassed = scan.Passed;
                 if (!scan.Passed)
-                    evidence.GateFailure = scan.ReadLimited ? "scan-or-witness-read-incomplete" : GateFailureReason(scan.Stats);
+                    evidence.GateFailure = scan.BudgetLimited ? "budget-starved"
+                                           : scan.ReadLimited ? "scan-or-witness-read-incomplete"
+                                                              : GateFailureReason(scan.Stats);
                 storeEvidence.FullScans.push_back(std::move(evidence));
             }
             struct EvaluatedHeader
@@ -2284,7 +2328,9 @@ namespace nextdumper::analysis
             size_t validatedCount = 0;
             bool overflow = false;
             bool stepExhausted = false;
+            bool candidateLimitReached = false;
             const bool enumerated = EnumerateHeaders(store, item.Windows, headerStepBudget, stepExhausted,
+                                                     options.MaxHeaderCandidates, candidateLimitReached,
                                                      [&](const HeaderCandidate &header)
                                                      {
                                                          const auto found = mappingIndices.find(MappingKey(store, header));
@@ -2309,11 +2355,6 @@ namespace nextdumper::analysis
                                                              }
                                                              else if (!scan->Passed)
                                                                  outcome = ObjectHeaderOutcome::FullScanRejected;
-                                                             else if (store.Fixed && !header.HasFixedFieldOrder())
-                                                             {
-                                                                 outcome = ObjectHeaderOutcome::FieldIdentityUnproven;
-                                                                 usable = true;
-                                                             }
                                                              else
                                                                  usable = true;
                                                          }
@@ -2346,10 +2387,16 @@ namespace nextdumper::analysis
                                                          const bool validated = outcome == ObjectHeaderOutcome::Validated;
                                                          if (!validated)
                                                              result.HeaderValidationIncomplete = true;
+                                                         if (!usable)
+                                                             return true;
                                                          if (validated)
                                                          {
                                                              ++validatedCount;
-                                                             result.ContractsAmbiguous = result.ContractsAmbiguous || validatedCount > 1;
+                                                             if (validatedCount > 1)
+                                                             {
+                                                                 result.ContractsAmbiguous = true;
+                                                                 return false;
+                                                             }
                                                              ++result.HeaderValidations;
                                                          }
                                                          if (++survivors > options.MaxHeaderCandidates)
@@ -2357,11 +2404,14 @@ namespace nextdumper::analysis
                                                              overflow = true;
                                                              return false;
                                                          }
-                                                         if (usable && !selectedHeader)
+                                                         if (!selectedHeader || (validated && !selectedHeader->Validated))
                                                              selectedHeader = EvaluatedHeader{header, &scan->Stats, countAtGate, validated};
                                                          return true;
                                                      });
             result.SeedBudgetExhausted = result.SeedBudgetExhausted || stepExhausted;
+            result.ResourceLimitReached = result.ResourceLimitReached || candidateLimitReached;
+            if (candidateLimitReached)
+                overflow = true;
             if (!enumerated || !item.Complete)
                 result.HeaderValidationIncomplete = true;
             if (overflow)
@@ -2376,9 +2426,11 @@ namespace nextdumper::analysis
                 finishStoreEvidence("incompatible-multiple");
                 continue;
             }
-            if (!enumerated || !item.Complete || survivors != 1 || !selectedHeader)
+            const bool headerSelectionUnique = validatedCount != 0 ? validatedCount == 1 : survivors == 1;
+            if (!enumerated || !item.Complete || !headerSelectionUnique || !selectedHeader ||
+                (validatedCount != 0 && !selectedHeader->Validated))
             {
-                if (survivors > 1)
+                if (survivors > 1 || validatedCount > 1)
                     finishStoreEvidence("unresolved-multiple");
                 else if (!enumerated || !item.Complete)
                     finishStoreEvidence("header-search-incomplete");
