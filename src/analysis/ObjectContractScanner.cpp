@@ -1480,6 +1480,7 @@ namespace nextdumper::analysis
                 candidate.Stats.Quaternary = static_cast<uint32_t>(metaClasses.size());
                 classCycleRejections += candidate.Cycles;
                 classSearchIncomplete = classSearchIncomplete ||
+                                        (candidate.Stats.Hits >= 8 && candidate.DepthLimit) ||
                                         (candidate.Cycles == 0 && metaClasses.size() <= 1 && candidate.UnresolvedSamples != 0 &&
                                          candidate.Stats.Hits + candidate.UnresolvedSamples >= minimumClassHits);
                 if (candidate.Stats.Hits >= minimumClassHits && candidate.Targets.size() >= 2 &&
