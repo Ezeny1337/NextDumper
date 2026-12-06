@@ -1907,7 +1907,9 @@ namespace nextdumper::analysis
                     else if (!scan.Complete())
                     {
                         outcome = scan.BudgetLimited ? ObjectHeaderOutcome::BudgetStarved : ObjectHeaderOutcome::ReadIncomplete;
-                        observed.push_back({header, scan.Stats, countAtGate});
+                        result.HeaderValidationIncomplete = true;
+                        if (scan.Passed)
+                            observed.push_back({header, scan.Stats, countAtGate});
                     }
                     else if (!scan.Passed)
                     {
@@ -1916,6 +1918,7 @@ namespace nextdumper::analysis
                     else if (store.Fixed && !header.HasFixedFieldOrder())
                     {
                         outcome = ObjectHeaderOutcome::FieldIdentityUnproven;
+                        result.HeaderValidationIncomplete = true;
                         observed.push_back({header, scan.Stats, countAtGate});
                     }
                     else
@@ -1927,20 +1930,19 @@ namespace nextdumper::analysis
                 captureHeaderEvidence(headerOutcomes);
                 result.HeaderValidations += validated.size();
                 const bool onlyObserved = validated.empty();
-                if (onlyObserved)
-                    validated = std::move(observed);
-                if (validated.size() != 1)
+                const auto &eligible = onlyObserved ? observed : validated;
+                if (eligible.size() != 1)
                 {
                     if (headers.empty())
                         finishStoreEvidence("no-header");
                     else if (validated.size() > 1)
                     {
                         result.ContractsAmbiguous = true;
-                        bool equivalent = true;
-                        for (size_t index = 1; index < validated.size(); ++index)
-                            equivalent = equivalent && SameHeader(validated[index - 1].Header,
-                                                                  validated[index].Header);
-                        finishStoreEvidence(equivalent ? "equivalent-multiple" : "incompatible-multiple");
+                        finishStoreEvidence("incompatible-multiple");
+                    }
+                    else if (observed.size() > 1)
+                    {
+                        finishStoreEvidence("unresolved-multiple");
                     }
                     else
                     {
@@ -1949,7 +1951,7 @@ namespace nextdumper::analysis
                     continue;
                 }
 
-                const ValidatedHeader &selected = validated.front();
+                const ValidatedHeader &selected = eligible.front();
                 ObjectSeedEvidence seed = MakeSeedEvidence(store, selected.Header, selected.Full);
                 UObjectLayoutContract uobject =
                     CalibrateUObject(memory, names, store, selected.Header, selected.Full, seed, options,
@@ -2002,6 +2004,8 @@ namespace nextdumper::analysis
         const ObjectArrayContract *validated = nullptr;
         for (const ObjectArrayContract &contract : result.Contracts)
         {
+            if (contract.State != ContractState::Validated)
+                continue;
             if (validated && (validated->Root != contract.Root || !(validated->ObjectArray == contract.ObjectArray)))
                 result.ContractsAmbiguous = true;
             if (!validated)

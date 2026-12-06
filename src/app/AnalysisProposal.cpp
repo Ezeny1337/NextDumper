@@ -176,7 +176,7 @@ namespace nextdumper::app
 
     std::optional<ObjectBindingProposal> MakeObjectBindingProposal(const AnalysisResult &result)
     {
-        if (result.AddressSpaceChanged || result.ObjectStatus == AnalysisStatus::Ambiguous)
+        if (result.AddressSpaceChanged || result.ObjectStatus != AnalysisStatus::Validated)
             return std::nullopt;
         for (size_t index = 0; index < result.ObjectArrays.size(); ++index)
         {
