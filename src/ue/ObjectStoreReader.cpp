@@ -124,7 +124,7 @@ namespace nextdumper::ue
             result.reason = "object-count-decreased-invalid-or-storage-changed";
             return result;
         }
-        const auto readCapacity = [&](int32_t offset, std::optional<int32_t> &value, bool decodeCount)
+        const auto readCapacity = [&](int32_t offset, std::optional<int32_t> &value)
         {
             if (offset < 0)
                 return true;
@@ -132,11 +132,11 @@ namespace nextdumper::ue
             int32_t raw = 0;
             if (!address || !memory_.ReadFreshBytes(*address, &raw, sizeof(raw)).Ok())
                 return false;
-            value = decodeCount ? decode_.objectCount(raw, *address) : raw;
+            value = decode_.objectCount(raw, *address);
             return true;
         };
         std::optional<int32_t> capacity;
-        if (!readCapacity(layout_.maxElementsOffset, capacity, true) || (capacity && *capacity < result.count))
+        if (!readCapacity(layout_.maxElementsOffset, capacity) || (capacity && *capacity < result.count))
         {
             result.reason = "object-capacity-invalid-or-unreadable";
             return result;
@@ -146,8 +146,8 @@ namespace nextdumper::ue
             const int32_t requiredChunks = (result.count - 1) / layout_.elementsPerChunk + 1;
             std::optional<int32_t> numChunks;
             std::optional<int32_t> maxChunks;
-            if (!readCapacity(layout_.numChunksOffset, numChunks, false) ||
-                !readCapacity(layout_.maxChunksOffset, maxChunks, false) ||
+            if (!readCapacity(layout_.numChunksOffset, numChunks) ||
+                !readCapacity(layout_.maxChunksOffset, maxChunks) ||
                 (numChunks && *numChunks < requiredChunks) || (maxChunks && *maxChunks < requiredChunks) ||
                 (numChunks && maxChunks && *numChunks > *maxChunks) ||
                 (capacity && numChunks && static_cast<int64_t>(*numChunks) * layout_.elementsPerChunk > *capacity) ||

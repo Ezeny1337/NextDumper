@@ -5,6 +5,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <optional>
 
 #include "nextdumper/common/Hex.hpp"
@@ -57,51 +58,6 @@ namespace nextdumper::binding
         return memory_.IsExecutable(firstFunction, sizeof(uintptr_t));
     }
 
-    bool ObjectLayoutProbe::ReadItemAddress(uintptr_t root,
-                                            const ObjectContainerLayout &layout,
-                                            const DecodePlan &decode,
-                                            int32_t index,
-                                            uintptr_t &item) const
-    {
-        const auto storageAddress = Add(root, static_cast<uintptr_t>(layout.objectsOffset));
-        if (!storageAddress)
-            return false;
-
-        uintptr_t rawStorage = 0;
-        if (!ReadPointer(memory_, *storageAddress, rawStorage))
-            return false;
-        const uintptr_t storage = decode.objectStorage(rawStorage, *storageAddress);
-
-        if (layout.kind == ObjectContainerKind::Fixed)
-        {
-            const auto itemAddress = Scaled(storage, index, layout.itemStride);
-            if (!itemAddress)
-                return false;
-            item = *itemAddress;
-            return true;
-        }
-
-        if (layout.elementsPerChunk <= 0)
-            return false;
-        const int32_t chunkIndex = index / layout.elementsPerChunk;
-        const int32_t withinChunk = index % layout.elementsPerChunk;
-        const auto chunkSlot = Scaled(storage, chunkIndex, static_cast<int32_t>(sizeof(uintptr_t)));
-        if (!chunkSlot)
-            return false;
-
-        uintptr_t rawChunk = 0;
-        if (!ReadPointer(memory_, *chunkSlot, rawChunk))
-            return false;
-        const uintptr_t chunk = decode.objectChunk(rawChunk, *chunkSlot);
-        if (chunk == 0 || !memory_.IsReadable(chunk, sizeof(uintptr_t)))
-            return false;
-        const auto itemAddress = Scaled(chunk, withinChunk, layout.itemStride);
-        if (!itemAddress)
-            return false;
-        item = *itemAddress;
-        return true;
-    }
-
     LayoutProbeReport ObjectLayoutProbe::Validate(uintptr_t root,
                                                   const ObjectContainerLayout &layout,
                                                   const DecodePlan &decode,
@@ -123,9 +79,9 @@ namespace nextdumper::binding
             // Objects、PreAllocatedObjects、MaxElements、NumElements、MaxChunks、NumChunks
             // 检查该关系可以避免仅因为数值碰巧等于抽样索引，就把 FUObjectArray 的 ObjFirstGCIndex 等 bookkeeping 字段接受为 NumElements
             // 该检查只约束按声明顺序给」的候选，字段位置由数据不变量判定的候选置 chunkFieldsValidated 后走数值校验
-            const int32_t expectedMaxElements = layout.objectsOffset + static_cast<int32_t>(sizeof(uintptr_t) * 2);
-            const int32_t expectedNumElements = expectedMaxElements + static_cast<int32_t>(sizeof(int32_t));
-            const int32_t expectedMaxChunks = expectedNumElements + static_cast<int32_t>(sizeof(int32_t));
+            const int64_t expectedMaxElements = static_cast<int64_t>(layout.objectsOffset) + sizeof(uintptr_t) * 2;
+            const int64_t expectedNumElements = expectedMaxElements + sizeof(int32_t);
+            const int64_t expectedMaxChunks = expectedNumElements + sizeof(int32_t);
             if (layout.maxElementsOffset != expectedMaxElements ||
                 layout.numElementsOffset != expectedNumElements ||
                 layout.maxChunksOffset != expectedMaxChunks)
@@ -146,7 +102,7 @@ namespace nextdumper::binding
         uintptr_t rawStorage = 0;
         if (!memory_.ReadFreshBytes(*storageAddress, &rawStorage, sizeof(rawStorage)).Ok())
         {
-            report.incomplete = fixed;
+            report.incomplete = true;
             report.failures.push_back("object storage is unreadable");
             return report;
         }
@@ -160,7 +116,7 @@ namespace nextdumper::binding
         int32_t rawCount = 0;
         if (!memory_.ReadFreshBytes(*countAddress, &rawCount, sizeof(rawCount)).Ok())
         {
-            report.incomplete = fixed;
+            report.incomplete = true;
             report.failures.push_back("object count is unreadable");
             return report;
         }
@@ -179,7 +135,7 @@ namespace nextdumper::binding
             int32_t rawCapacity = 0;
             if (!capacityAddress || !memory_.ReadFreshBytes(*capacityAddress, &rawCapacity, sizeof(rawCapacity)).Ok())
             {
-                report.incomplete = fixed;
+                report.incomplete = true;
                 report.failures.push_back("object capacity is unreadable");
                 return report;
             }
@@ -191,10 +147,43 @@ namespace nextdumper::binding
             }
         }
 
+        const auto readChunks = [&](int32_t offset, std::optional<int32_t> &value)
+        {
+            if (offset < 0)
+                return true;
+            const auto address = Add(root, static_cast<uintptr_t>(offset));
+            int32_t observed = 0;
+            if (!address || !memory_.ReadFreshBytes(*address, &observed, sizeof(observed)).Ok())
+                return false;
+            value = decode.objectCount(observed, *address);
+            return true;
+        };
+        std::optional<int32_t> numChunks;
+        std::optional<int32_t> maxChunks;
+        if (!fixed)
+        {
+            if (!readChunks(layout.numChunksOffset, numChunks) || !readChunks(layout.maxChunksOffset, maxChunks))
+            {
+                report.incomplete = true;
+                report.failures.push_back("object chunk counts are unreadable");
+                return report;
+            }
+            const int32_t requiredChunks = (count - 1) / layout.elementsPerChunk + 1;
+            if ((numChunks && *numChunks < requiredChunks) || (maxChunks && *maxChunks < requiredChunks) ||
+                (numChunks && maxChunks && *numChunks > *maxChunks) ||
+                (capacityAddress && numChunks && static_cast<int64_t>(*numChunks) * layout.elementsPerChunk > capacity) ||
+                (capacityAddress && maxChunks && static_cast<int64_t>(*maxChunks) * layout.elementsPerChunk != capacity))
+            {
+                report.failures.push_back("object chunk capacity relationships are inconsistent");
+                return report;
+            }
+        }
+
         constexpr std::array<int32_t, 16> samples = {0, 1, 2, 4, 8, 16, 32, 64,
                                                      128, 256, 512, 1024, 2048, 4096, 8192, 16384};
         const int32_t stride = std::max(1, count / std::max(1, maxSamples));
 
+        std::map<uintptr_t, uintptr_t> sampledChunks;
         auto validateIndex = [&](int32_t index)
         {
             if (index < 0 || index >= count)
@@ -209,16 +198,38 @@ namespace nextdumper::binding
                     return;
                 item = *address;
             }
-            else if (!ReadItemAddress(root, layout, decode, index, item))
+            else
             {
-                return;
+                const int32_t chunkIndex = index / layout.elementsPerChunk;
+                const int32_t within = index % layout.elementsPerChunk;
+                const auto slot = Scaled(storage, chunkIndex, static_cast<int32_t>(sizeof(uintptr_t)));
+                uintptr_t rawChunk = 0;
+                if (!slot || !memory_.ReadFreshBytes(*slot, &rawChunk, sizeof(rawChunk)).Ok())
+                {
+                    report.incomplete = true;
+                    return;
+                }
+                const uintptr_t chunk = decode.objectChunk(rawChunk, *slot);
+                const auto [at, inserted] = sampledChunks.emplace(*slot, chunk);
+                if ((!inserted && at->second != chunk) || chunk == 0 || !memory_.IsReadable(chunk, sizeof(uintptr_t)))
+                {
+                    report.incomplete = true;
+                    return;
+                }
+                const auto address = Scaled(chunk, within, layout.itemStride);
+                if (!address)
+                {
+                    report.incomplete = true;
+                    return;
+                }
+                item = *address;
             }
 
             uintptr_t rawObject = 0;
             const auto objectSlot = Add(item, static_cast<uintptr_t>(layout.itemObjectOffset));
             if (!objectSlot || !ReadPointer(memory_, *objectSlot, rawObject))
             {
-                report.incomplete = report.incomplete || fixed;
+                report.incomplete = true;
                 return;
             }
             const uintptr_t object = decode.objectPointer(UnpackObjectItemPointer(rawObject, layout.packedPointers), *objectSlot);
@@ -238,7 +249,7 @@ namespace nextdumper::binding
             int32_t reportedIndex = 0;
             if (!memory_.Read(*indexAddress, reportedIndex))
             {
-                report.incomplete = report.incomplete || fixed;
+                report.incomplete = true;
                 return;
             }
             reportedIndex = decode.objectIndex(reportedIndex, *indexAddress);
@@ -251,29 +262,27 @@ namespace nextdumper::binding
         for (int32_t index = 0; index < count && report.tested < maxSamples; index += stride)
             validateIndex(index);
 
-        if (layout.kind == ObjectContainerKind::Fixed)
         {
             int32_t finalRawCount = 0;
             if (!memory_.ReadFreshBytes(*countAddress, &finalRawCount, sizeof(finalRawCount)).Ok() ||
                 decode.objectCount(finalRawCount, *countAddress) != count)
             {
                 report.incomplete = true;
-                report.failures.push_back("object count changed during fixed-array probe");
+                report.failures.push_back("object count changed during object-array probe");
                 return report;
             }
         }
-        if (layout.kind == ObjectContainerKind::Fixed && capacityAddress)
+        if (capacityAddress)
         {
             int32_t finalRawCapacity = 0;
             if (!memory_.ReadFreshBytes(*capacityAddress, &finalRawCapacity, sizeof(finalRawCapacity)).Ok() ||
                 decode.objectCount(finalRawCapacity, *capacityAddress) != capacity)
             {
                 report.incomplete = true;
-                report.failures.push_back("object capacity changed during fixed-array probe");
+                report.failures.push_back("object capacity changed during object-array probe");
                 return report;
             }
         }
-        if (layout.kind == ObjectContainerKind::Fixed)
         {
             uintptr_t finalRawStorage = 0;
             if (memory_.AddressSpaceGeneration() != generation ||
@@ -281,15 +290,40 @@ namespace nextdumper::binding
                 decode.objectStorage(finalRawStorage, *storageAddress) != storage)
             {
                 report.incomplete = true;
-                report.failures.push_back("object storage changed during fixed-array probe");
+                report.failures.push_back("object storage changed during object-array probe");
                 return report;
             }
         }
 
-        if (fixed && (report.incomplete || memory_.Stats().failures != readFailuresBefore))
+        if (!fixed)
+        {
+            std::optional<int32_t> finalNumChunks;
+            std::optional<int32_t> finalMaxChunks;
+            if (!readChunks(layout.numChunksOffset, finalNumChunks) ||
+                !readChunks(layout.maxChunksOffset, finalMaxChunks) ||
+                finalNumChunks != numChunks || finalMaxChunks != maxChunks)
+            {
+                report.incomplete = true;
+                report.failures.push_back("object chunk counts changed during object-array probe");
+                return report;
+            }
+            for (const auto &[slot, expected] : sampledChunks)
+            {
+                uintptr_t rawChunk = 0;
+                if (!memory_.ReadFreshBytes(slot, &rawChunk, sizeof(rawChunk)).Ok() ||
+                    decode.objectChunk(rawChunk, slot) != expected)
+                {
+                    report.incomplete = true;
+                    report.failures.push_back("object chunk pointer changed during object-array probe");
+                    return report;
+                }
+            }
+        }
+        if (report.incomplete || memory_.Stats().failures != readFailuresBefore ||
+            memory_.AddressSpaceGeneration() != generation)
         {
             report.incomplete = true;
-            report.failures.push_back("fixed-array probe has incomplete read evidence");
+            report.failures.push_back("object-array probe has incomplete read evidence");
             return report;
         }
         const int32_t nonEmpty = report.tested - report.empty;

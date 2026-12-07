@@ -760,21 +760,24 @@ namespace nextdumper::binding
                     if (!ReadInt32(memory_, root + static_cast<uintptr_t>(maxElementsOffset), maxElements))
                         continue;
                     maxElements = decode.objectCount(maxElements, root + static_cast<uintptr_t>(maxElementsOffset));
-                    if (maxElements <= count || maxElements > 0x08000000 || maxElements % 0x1000 != 0)
+                    if (maxElements < count || maxElements > 0x08000000)
                         continue;
 
                     for (int32_t maxChunksOffset = 0; maxChunksOffset <= headerBytes - static_cast<int32_t>(sizeof(int32_t)); maxChunksOffset += 4)
                     {
                         int32_t maxChunks = 0;
-                        if (!ReadInt32(memory_, root + static_cast<uintptr_t>(maxChunksOffset), maxChunks))
+                        const uintptr_t maxChunksAddress = root + static_cast<uintptr_t>(maxChunksOffset);
+                        if (!ReadInt32(memory_, maxChunksAddress, maxChunks))
                             continue;
+                        maxChunks = decode.objectCount(maxChunks, maxChunksAddress);
                         if (maxChunks <= 0 || maxChunks > 0x1000 || maxElements % maxChunks != 0)
                             continue;
                         const int32_t elementsPerChunk = maxElements / maxChunks;
                         // NumChunks 取窗口内取值等于 chunk 表实测连续非空前缀数的字段
                         // 该关系只依赖 chunk 表本身，不假设它与 MaxChunks 相邻
                         const ChunkFacts &facts = chunkFactsFor(storage);
-                        if (facts.prefix <= 0 || facts.prefix > maxChunks)
+                        if (facts.prefix <= 0 || facts.prefix > maxChunks ||
+                            static_cast<int64_t>(facts.prefix) * elementsPerChunk < count)
                             continue;
                         for (const int32_t numChunksOffset : facts.matchingOffsets)
                         {
@@ -1016,7 +1019,7 @@ namespace nextdumper::binding
                 if (maxElements % maxChunks == 0)
                 {
                     const int32_t derived = maxElements / maxChunks;
-                    if (derived != kElementsPerChunk && derived >= 0x1000 && derived <= 0x200000)
+                    if (derived != kElementsPerChunk && derived > 0)
                         elementsPerChunkValues.push_back(derived);
                 }
 

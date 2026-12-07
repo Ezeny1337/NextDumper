@@ -35,11 +35,6 @@ namespace nextdumper::binding
 
     private:
         [[nodiscard]] bool IsLikelyObject(uintptr_t address) const;
-        [[nodiscard]] bool ReadItemAddress(uintptr_t root,
-                                           const ObjectContainerLayout &layout,
-                                           const DecodePlan &decode,
-                                           int32_t index,
-                                           uintptr_t &item) const;
 
         const IMemorySource &memory_;
     };
