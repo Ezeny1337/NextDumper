@@ -45,6 +45,8 @@ namespace nextdumper::analysis
         uint64_t CodeScanDecodedBytes = 0;
         uint64_t DataScanPlannedBytes = 0;
         uint64_t DataScanReadBytes = 0;
+        uint64_t NameScanPlannedBytes = 0;
+        uint64_t NameScanReadBytes = 0;
         uint64_t FunctionCount = 0;
         uint64_t ScannedInstructions = 0;
         bool CodeScanComplete = false;
@@ -52,6 +54,7 @@ namespace nextdumper::analysis
         size_t UnknownModeRanges = 0;
         bool ObjectScanComplete = false;
         bool ObjectArrayScanComplete = false;
+        bool NameScanComplete = false;
         bool Complete = false;
     };
 

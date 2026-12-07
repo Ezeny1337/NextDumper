@@ -835,9 +835,13 @@ namespace nextdumper::app
                      " code_decoded_bytes=" + std::to_string(coverage.CodeScanDecodedBytes) +
                      " data_planned_bytes=" + std::to_string(coverage.DataScanPlannedBytes) +
                      " data_read_bytes=" + std::to_string(coverage.DataScanReadBytes) +
+                     " name_planned_bytes=" + std::to_string(coverage.NameScanPlannedBytes) +
+                     " name_read_bytes=" + std::to_string(coverage.NameScanReadBytes) +
                      " functions=" + std::to_string(coverage.FunctionCount) +
                      " scanned_instructions=" + std::to_string(coverage.ScannedInstructions) +
                      " code_scan_complete=" + std::to_string(coverage.CodeScanComplete) +
+                     " name_scan_complete=" + std::to_string(coverage.NameScanComplete) +
+                     " object_array_scan_complete=" + std::to_string(coverage.ObjectArrayScanComplete) +
                      " object_scan_complete=" + std::to_string(coverage.ObjectScanComplete) +
                      " complete=" + std::to_string(coverage.Complete));
             for (const auto &diagnostic : result.Diagnostics)

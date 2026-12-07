@@ -1318,6 +1318,7 @@ namespace nextdumper::analysis
                                              state.Memory.AddressSpaceGeneration() != state.Generation;
             validation.SnapshotChanged = validation.SnapshotChanged || state.SnapshotChanged;
             validation.ReadBudgetExhausted = state.BudgetExhausted;
+            validation.RequiredReadFailed = state.SnapshotReadFailed;
             validation.ReadOperations = state.Operations;
             validation.ReadBytes = state.Bytes;
             validation.ReadFailures = state.Failures;
@@ -1420,7 +1421,8 @@ namespace nextdumper::analysis
             attempt.SnapshotChanged = attempt.SnapshotChanged || view.SnapshotChanged();
             state.SnapshotChanged = state.SnapshotChanged || attempt.SnapshotChanged;
             candidateIncomplete = candidateIncomplete ||
-                                  (attempt.LayoutConsistent && (view.RequiredReadFailed() || attempt.SnapshotChanged));
+                                  (attempt.LayoutConsistent &&
+                                   (view.RequiredReadFailed() || attempt.SnapshotChanged || state.SnapshotReadFailed));
             if (accepted && !view.RequiredReadFailed() && !attempt.SnapshotChanged)
             {
                 auto evidence = view.TakeReads();

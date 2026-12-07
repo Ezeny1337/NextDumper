@@ -69,6 +69,7 @@ namespace nextdumper::analysis
         bool AddressSpaceChanged = false;
         bool SnapshotChanged = false;
         bool ReadBudgetExhausted = false;
+        bool RequiredReadFailed = false;
         uint64_t ReadOperations = 0;
         uint64_t ReadBytes = 0;
         uint64_t ReadFailures = 0;
@@ -79,7 +80,8 @@ namespace nextdumper::analysis
         [[nodiscard]] bool IsValidated() const
         {
             return RootUsable && LayoutConsistent && DecoderValidated && EvidenceComplete &&
-                   !RootAmbiguous && !AddressSpaceChanged && !SnapshotChanged && !ReadBudgetExhausted;
+                   !RootAmbiguous && !AddressSpaceChanged && !SnapshotChanged && !ReadBudgetExhausted &&
+                   !RequiredReadFailed;
         }
 
         [[nodiscard]] bool IsBindable() const

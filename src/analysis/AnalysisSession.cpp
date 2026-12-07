@@ -13,6 +13,7 @@
 #include "nextdumper/analysis/ImageModel.hpp"
 #include "nextdumper/analysis/InstructionDecoder.hpp"
 #include "nextdumper/analysis/NameContractScanner.hpp"
+#include "nextdumper/analysis/NameStoreScanner.hpp"
 #include "nextdumper/analysis/ObjectContractScanner.hpp"
 #include "nextdumper/common/Hex.hpp"
 
@@ -342,6 +343,8 @@ namespace nextdumper::analysis
 
         bool objectContractsAmbiguous = false;
         bool uobjectLayoutsAmbiguous = false;
+        bool nameContractsAmbiguous = false;
+        std::vector<uintptr_t> nameRootHints = options_.NameRootHints;
         // 代码分析需要解码器与代码范围；函数索引只用于切分与角色重置
         if (decoder && !codeRanges.Ranges.empty())
         {
@@ -389,16 +392,24 @@ namespace nextdumper::analysis
                      " rejected_array_index_offset=" + std::to_string(recognition.RejectedArrayIndexOffset) +
                      " rejected_array_string_offset=" + std::to_string(recognition.RejectedArrayStringOffset) +
                      " incomplete_records=" + std::to_string(recognition.IncompleteRecords) +
-                     " contract_limit_hits=" + std::to_string(recognition.ContractLimitHits)});
+                     " contract_limit_hits=" + std::to_string(recognition.ContractLimitHits) +
+                     " rejected_index_origins=" + std::to_string(recognition.RejectedIndexOrigins) +
+                     " root_hint_attempts=" + std::to_string(recognition.RootHintAttempts) +
+                     " root_hints=" + std::to_string(scan.RootHints.size()) +
+                     " root_hint_limit_hits=" + std::to_string(recognition.RootHintLimitHits) +
+                     " accessor_summaries=" + std::to_string(recognition.AccessorSummaries) +
+                     " accessor_instructions=" + std::to_string(recognition.AccessorInstructions) +
+                     " accessor_limit_hits=" + std::to_string(recognition.AccessorLimitHits) +
+                     " root_hints_complete=" + std::to_string(scan.RootHintsComplete())});
             if (!scan.Error.empty())
             {
                 result.Diagnostics.push_back({DiagnosticSeverity::Warning, "ANALYSIS_CONTRACT_SCAN_FAILED",
                                               "reason=" + scan.Error});
             }
             result.Diagnostics.push_back(
-                {result.NameStores.empty() || !result.Coverage.CodeScanComplete ? DiagnosticSeverity::Warning
-                                                                                : DiagnosticSeverity::Info,
-                 result.NameStores.empty() ? "ANALYSIS_CONTRACT_SCAN_EMPTY" : "ANALYSIS_CONTRACT_SCAN",
+                {scan.Contracts.empty() || !result.Coverage.CodeScanComplete ? DiagnosticSeverity::Warning
+                                                                             : DiagnosticSeverity::Info,
+                 scan.Contracts.empty() ? "ANALYSIS_CONTRACT_SCAN_EMPTY" : "ANALYSIS_CONTRACT_SCAN",
                  "instructions=" + std::to_string(scan.Instructions) +
                      " function_starts=" + std::to_string(scan.FunctionStarts) +
                      " contracts=" + std::to_string(scan.Contracts.size()) +
@@ -411,22 +422,64 @@ namespace nextdumper::analysis
                      " budget_exhausted=" + std::to_string(scan.BudgetExhausted) +
                      " complete=" + std::to_string(result.Coverage.CodeScanComplete)});
             result.NameStores = scan.Contracts;
+            nameRootHints.insert(nameRootHints.end(), scan.RootHints.begin(), scan.RootHints.end());
+        }
 
-            NameValidationOptions validationOptions;
-            validationOptions.RootHints = options_.NameRootHints;
+        {
+            NameStoreScanResult names = ScanNameStores(image, result.NameStores, nameRootHints);
+            nameContractsAmbiguous = names.ContractsAmbiguous;
+            result.AddressSpaceChanged = names.AddressSpaceChanged;
+            result.Coverage.NameScanPlannedBytes = names.PlannedBytes;
+            result.Coverage.NameScanReadBytes = names.ScannedBytes;
+            result.Coverage.NameScanComplete = names.IsComplete();
+            result.NameStores = std::move(names.Contracts);
+            result.NameValidations = std::move(names.Validations);
+            result.Diagnostics.push_back(
+                {result.Coverage.NameScanComplete ? DiagnosticSeverity::Info : DiagnosticSeverity::Warning,
+                 "ANALYSIS_NAME_DATA_SCAN",
+                 "planned_bytes=" + std::to_string(names.PlannedBytes) +
+                     " scanned_bytes=" + std::to_string(names.ScannedBytes) +
+                     " scan_read_failures=" + std::to_string(names.ScanReadFailures) +
+                     " candidate_read_failures=" + std::to_string(names.CandidateReadFailures) +
+                     " probe_read_failures=" + std::to_string(names.ProbeReadFailures) +
+                     " root_window_read_failures=" + std::to_string(names.RootWindowReadFailures) +
+                     " reference_read_failures=" + std::to_string(names.ReferenceReadFailures) +
+                     " reference_paths=" + std::to_string(names.ReferencePaths) +
+                     " discarded_references=" + std::to_string(names.DiscardedReferences) +
+                     " rejected_candidates=" + std::to_string(names.RejectedCandidates) +
+                     " rejected_pool_aliases=" + std::to_string(names.RejectedPoolAliases) +
+                     " strong_pool_prefixes=" + std::to_string(names.StrongPoolPrefixes) +
+                     " strong_array_prefixes=" + std::to_string(names.StrongArrayPrefixes) +
+                     " pointer_roots=" + std::to_string(names.PointerRoots) +
+                     " tables=" + std::to_string(names.Tables) +
+                     " candidates=" + std::to_string(names.Candidates) +
+                     " validated_candidates=" + std::to_string(names.ValidatedCandidates) +
+                     " unresolved_arrays=" + std::to_string(names.UnresolvedArrays) +
+                     " unresolved_pools=" + std::to_string(names.UnresolvedPools) +
+                     " read_operations=" + std::to_string(names.ReadOperations) +
+                     " read_bytes=" + std::to_string(names.ReadBytes) +
+                     " budget_exhausted=" + std::to_string(names.BudgetExhausted) +
+                     " resource_limit_reached=" + std::to_string(names.ResourceLimitReached) +
+                     " validation_incomplete=" + std::to_string(names.ValidationIncomplete) +
+                     " contracts_ambiguous=" + std::to_string(names.ContractsAmbiguous) +
+                     " address_space_changed=" + std::to_string(names.AddressSpaceChanged) +
+                     " complete=" + std::to_string(result.Coverage.NameScanComplete) +
+                     (names.Error.empty() ? "" : " error=" + names.Error)});
+            for (const auto &root : names.Roots)
+            {
+                result.Diagnostics.push_back(
+                    {root.Outcome == "validated" ? DiagnosticSeverity::Info : DiagnosticSeverity::Warning,
+                     "ANALYSIS_NAME_ROOT",
+                     "family=" + std::string(NameStoreFamilyName(root.Family)) +
+                         " reference=" + common::Hex(root.Reference) + " table=" + common::Hex(root.Table) +
+                         " first_block=" + common::Hex(root.FirstBlock) + " outcome=" + root.Outcome});
+            }
             for (size_t index = 0; index < result.NameStores.size(); ++index)
             {
-                NameStoreContract &contract = result.NameStores[index];
-                const NameValidation validation = ValidateNameStore(memory_, contract, index, validationOptions);
+                const NameStoreContract &contract = result.NameStores[index];
+                const NameValidation &validation = result.NameValidations[index];
                 const bool validated = validation.IsValidated();
                 const bool isPool = contract.Family == NameStoreFamily::Pool;
-
-                contract.State = validated               ? ContractState::Validated
-                                 : validation.RootUsable ? ContractState::Unsupported
-                                                         : ContractState::Observed;
-                if (validated)
-                    contract.Root = validation.Root;
-                result.NameValidations.push_back(validation);
 
                 const std::string root = validation.Root != 0 ? common::Hex(validation.Root)
                                          : contract.Root == 0 ? "unresolved"
@@ -463,6 +516,10 @@ namespace nextdumper::analysis
                         contractMessage += " global_site=" + common::Hex(step.Site);
                     else if (step.Kind == EvidenceKind::UnresolvedRoot)
                         contractMessage += " unresolved_at=" + common::Hex(step.Site);
+                    else if (step.Kind == EvidenceKind::DataTable)
+                        contractMessage += " data_table=" + common::Hex(step.Site);
+                    else if (step.Kind == EvidenceKind::DataReference)
+                        contractMessage += " data_reference=" + common::Hex(step.Site);
                 }
                 result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_CONTRACT", std::move(contractMessage)});
 
@@ -535,7 +592,14 @@ namespace nextdumper::analysis
                                          " high_block_samples=" + std::to_string(validation.HighBlockValid) + "/" +
                                          std::to_string(validation.HighBlockSamples);
                 }
-                validationMessage += " attempts=" + std::to_string(validation.AttemptedRoots);
+                validationMessage += " attempts=" + std::to_string(validation.AttemptedRoots) +
+                                     " root_ambiguous=" + std::to_string(validation.RootAmbiguous) +
+                                     " evidence_complete=" + std::to_string(validation.EvidenceComplete) +
+                                     " snapshot_changed=" + std::to_string(validation.SnapshotChanged) +
+                                     " read_budget_exhausted=" + std::to_string(validation.ReadBudgetExhausted) +
+                                     " read_operations=" + std::to_string(validation.ReadOperations) +
+                                     " read_bytes=" + std::to_string(validation.ReadBytes) +
+                                     " read_failures=" + std::to_string(validation.ReadFailures);
                 if (validated)
                 {
                     validationMessage += " state=validated";
@@ -571,7 +635,8 @@ namespace nextdumper::analysis
         {
             NameStoreView dataNameView;
             NameTextCodec dataNameDecoder{};
-            if (DomainStatus(result.NameStores) == AnalysisStatus::Validated)
+            if (result.Coverage.NameScanComplete && !nameContractsAmbiguous && !result.AddressSpaceChanged &&
+                DomainStatus(result.NameStores) == AnalysisStatus::Validated)
             {
                 size_t selected = result.NameStores.size();
                 for (size_t index = 0; index < result.NameStores.size(); ++index)
@@ -584,12 +649,13 @@ namespace nextdumper::analysis
                 }
                 if (selected < result.NameStores.size())
                 {
-                    dataNameView = NameStoreView::From(result.NameStores[selected]);
                     const auto found = std::find_if(result.NameValidations.begin(), result.NameValidations.end(),
                                                     [&](const NameValidation &validation)
-                                                    { return validation.ContractIndex == selected && validation.Decoder.has_value(); });
+                                                    { return validation.ContractIndex == selected && validation.IsBindable() &&
+                                                             validation.Decoder.has_value(); });
                     if (found != result.NameValidations.end())
                     {
+                        dataNameView = NameStoreView::From(result.NameStores[selected]);
                         dataNameView.Root = found->Root;
                         dataNameDecoder = *found->Decoder;
                     }
@@ -599,7 +665,7 @@ namespace nextdumper::analysis
                 ScanObjectContracts(image, dataNameView, dataNameDecoder, ObjectContractScanOptions{});
             objectContractsAmbiguous = objectScan.ContractsAmbiguous;
             uobjectLayoutsAmbiguous = objectScan.UObjectLayoutsAmbiguous;
-            result.AddressSpaceChanged = objectScan.AddressSpaceChanged;
+            result.AddressSpaceChanged = result.AddressSpaceChanged || objectScan.AddressSpaceChanged;
             result.Coverage.DataScanPlannedBytes = objectScan.PlannedBytes;
             result.Coverage.DataScanReadBytes = objectScan.ScannedBytes;
             result.Coverage.ObjectArrayScanComplete = objectScan.IsObjectArrayComplete();
@@ -850,7 +916,8 @@ namespace nextdumper::analysis
                  std::move(message)});
         }
 
-        result.NameStatus = DomainStatus(result.NameStores);
+        result.NameStatus = DataDomainStatus(result.NameStores, result.Coverage.NameScanComplete,
+                                             nameContractsAmbiguous);
         result.ObjectStatus = DataDomainStatus(result.ObjectArrays, result.Coverage.ObjectArrayScanComplete,
                                                objectContractsAmbiguous);
         result.UObjectStatus = DataDomainStatus(result.UObjectLayouts, result.Coverage.ObjectScanComplete,
@@ -906,7 +973,8 @@ namespace nextdumper::analysis
         }
 
         result.Coverage.Complete = imageHeaderReadable && result.Coverage.ObjectScanComplete &&
-                                   result.Coverage.CodeScanComplete && !result.AddressSpaceChanged;
+                                   result.Coverage.NameScanComplete && result.Coverage.CodeScanComplete &&
+                                   !result.AddressSpaceChanged;
         return result;
     }
 } // namespace nextdumper::analysis

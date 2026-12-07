@@ -29,7 +29,8 @@ namespace nextdumper::app
         }
 
         std::optional<NameBindingProposal> ProposePool(const AnalysisResult &result,
-                                                       const ::nextdumper::analysis::NameValidation &validation)
+                                                       const ::nextdumper::analysis::NameValidation &validation,
+                                                       const DecodePlan &baseDecode)
         {
             const auto &contract = result.NameStores[validation.ContractIndex];
             const NamePoolFields &fields = contract.NamePool;
@@ -45,6 +46,7 @@ namespace nextdumper::app
 
             NameBindingProposal proposal;
             proposal.root = validation.Root;
+            proposal.decode = baseDecode;
             proposal.layout.kind = NameContainerKind::Pool;
             auto &pool = proposal.layout.pool;
             pool.blocksOffset = fields.BlocksOffset;
@@ -83,13 +85,15 @@ namespace nextdumper::app
         {
             const auto &contract = result.NameStores[validation.ContractIndex];
             const auto &fields = contract.NameArray;
+            if (fields.SlotStride != static_cast<int32_t>(sizeof(uintptr_t)))
+                return std::nullopt;
 
             NameBindingProposal proposal;
             proposal.root = validation.Root;
             proposal.layout.kind = NameContainerKind::Array;
             auto &array = proposal.layout.array;
             array.chunksOffset = fields.ChunksOffset;
-            // 数组族的 chunk 表长度由 ChunkShift 隐含，没有独立的容量字段
+            // 尚未恢复数组计数字段，读取器按实际条目槽与终止条件检查名称索引
             array.numElementsOffset = -1;
             array.elementsPerChunk = static_cast<int32_t>(uint32_t{1} << fields.ChunkShift);
             array.entryIndexOffset = fields.EntryIndexOffset;
@@ -135,7 +139,8 @@ namespace nextdumper::app
     {
         // 分析过程校验原始指针与条目头，不进行 profile 变换
         if (!baseDecode.IsValid() || !baseDecode.nameEntry.IsIdentity() ||
-            result.AddressSpaceChanged || result.NameStatus == AnalysisStatus::Ambiguous)
+            result.AddressSpaceChanged || result.NameStatus != AnalysisStatus::Validated ||
+            !result.Coverage.NameScanComplete)
             return std::nullopt;
         for (const auto &validation : result.NameValidations)
         {
@@ -143,12 +148,14 @@ namespace nextdumper::app
                 validation.ContractIndex >= result.NameStores.size())
                 continue;
             const auto &contract = result.NameStores[validation.ContractIndex];
-            if (!contract.Complete() || contract.Family != validation.Family)
+            if (contract.State != ContractState::Validated || !contract.Complete() ||
+                contract.Family != validation.Family || contract.Root != validation.Root)
                 continue;
 
             // 各族只要求自己实际读取的指针槽是恒等解码；数组族不读条目头，不受 nameHeader 影响
             if (contract.Family == NameStoreFamily::Array &&
-                (!baseDecode.nameChunks.IsIdentity() || baseDecode.nameText.RequiresLength()))
+                (!baseDecode.nameChunks.IsIdentity() || !baseDecode.nameEntryIndex.IsIdentity() ||
+                 baseDecode.nameText.RequiresLength()))
                 continue;
             if (contract.Family == NameStoreFamily::Pool &&
                 (!baseDecode.nameBlocks.IsIdentity() || !baseDecode.nameHeader.IsIdentity()))
@@ -156,7 +163,7 @@ namespace nextdumper::app
 
             const auto proposed = contract.Family == NameStoreFamily::Array
                                       ? ProposeArray(result, validation, baseDecode)
-                                      : ProposePool(result, validation);
+                                      : ProposePool(result, validation, baseDecode);
             if (!proposed)
                 continue;
 
@@ -165,7 +172,8 @@ namespace nextdumper::app
                 *validation.Decoder, {"analysis", binding::NameTextValidationEvidence{
                                                       validation.KnownMatched, validation.KnownWalked,
                                                       validation.NarrowSamples, validation.WideSamples}});
-            if (!proposal.decode.IsValid() || !proposal.IsValid())
+            if (!proposal.decode.IsValid() || !proposal.IsValid() ||
+                (proposal.layout.kind == NameContainerKind::Array && proposal.decode.nameText.RequiresLength()))
                 continue;
 
             proposal.contractIndex = validation.ContractIndex;
@@ -227,7 +235,7 @@ namespace nextdumper::app
                                                                      uintptr_t objectRoot)
     {
         if (objectRoot == 0 || result.AddressSpaceChanged || result.ObjectStatus != AnalysisStatus::Validated ||
-            result.UObjectStatus == AnalysisStatus::Ambiguous)
+            result.NameStatus != AnalysisStatus::Validated || result.UObjectStatus != AnalysisStatus::Validated)
             return std::nullopt;
         const bool objectValidated = std::any_of(result.ObjectArrays.begin(), result.ObjectArrays.end(),
                                                  [objectRoot](const auto &contract)

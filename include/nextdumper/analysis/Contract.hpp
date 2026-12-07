@@ -26,6 +26,8 @@ namespace nextdumper::analysis
         TextOffset,
         CallArgument,
         UnresolvedRoot,
+        DataReference,
+        DataTable,
     };
 
     struct EvidenceStep
