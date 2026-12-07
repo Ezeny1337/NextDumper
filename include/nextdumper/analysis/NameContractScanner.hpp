@@ -17,6 +17,9 @@ namespace nextdumper::analysis
     {
         uint64_t MaxInstructions = 200'000'000;
         size_t MaxContracts = 16;
+        size_t MaxRootHints = 256;
+        size_t MaxAccessorSummaries = 4096;
+        size_t MaxAccessorInstructions = 32;
     };
 
     struct NameContractRecognitionStats
@@ -54,11 +57,20 @@ namespace nextdumper::analysis
         uint64_t RejectedArrayEntryStride = 0;
         uint64_t RejectedArrayIndexOffset = 0;
         uint64_t RejectedArrayStringOffset = 0;
+        uint64_t RejectedIndexOrigins = 0;
+        uint64_t RootHintAttempts = 0;
+        uint64_t RootHintsRejected = 0;
+        uint64_t RootHintLimitHits = 0;
+        uint64_t AccessorSummaries = 0;
+        uint64_t AccessorInstructions = 0;
+        uint64_t AccessorLimitHits = 0;
     };
 
     struct NameContractScanResult
     {
         std::vector<NameStoreContract> Contracts;
+        // 已物化的数据指针只用于候选生成，不能替代名称数据验证。
+        std::vector<uintptr_t> RootHints;
         NameContractRecognitionStats Recognition;
         uint64_t Instructions = 0;
         uint64_t FunctionStarts = 0;
@@ -81,6 +93,11 @@ namespace nextdumper::analysis
             return Error.empty() && !BudgetExhausted && DecodedBytes != 0 && UnreadableSegments == 0 &&
                    SegmentsWithoutFunctionStart == 0 && ReadTruncatedSegments == 0 &&
                    DecodeTruncatedSegments == 0 && ExtentTruncatedSegments == 0 && Recognition.ContractLimitHits == 0;
+        }
+
+        [[nodiscard]] bool RootHintsComplete() const
+        {
+            return Recognition.RootHintLimitHits == 0 && Recognition.AccessorLimitHits == 0;
         }
     };
 
