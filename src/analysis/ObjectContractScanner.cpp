@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -45,7 +46,7 @@ namespace nextdumper::analysis
 
     namespace
     {
-        constexpr int32_t kMaxChunks = 8;
+        constexpr size_t kChunkEvidenceCount = 8;
         constexpr int32_t kMaxElements = 0x08000000;
         constexpr int32_t kHeaderWindow = 0x60;
         constexpr size_t kReadChunkBytes = 64 * 1024;
@@ -334,14 +335,15 @@ namespace nextdumper::analysis
             uint64_t Empty = 0;
             uint64_t Invalid = 0;
             uint64_t InvalidBetweenValid = 0;
+            uint64_t IndexContradictions = 0;
             uint64_t InvalidSinceValid = 0;
             int32_t DerivedCount = 0;
             int32_t NonEmptyExtent = 0;
             ObjectSample Tail;
-            std::array<int32_t, kMaxChunks> ChunkValid{};
-            std::array<int32_t, kMaxChunks> ChunkEmpty{};
-            std::array<int32_t, kMaxChunks> ChunkInvalid{};
-            std::array<int32_t, kMaxChunks> ChunkLastValid{};
+            std::array<int32_t, kChunkEvidenceCount> ChunkValid{};
+            std::array<int32_t, kChunkEvidenceCount> ChunkEmpty{};
+            std::array<int32_t, kChunkEvidenceCount> ChunkInvalid{};
+            std::array<int32_t, kChunkEvidenceCount> ChunkLastValid{};
             std::vector<ObjectSample> Samples;
             uint64_t SampleStride = 1;
 
@@ -383,6 +385,8 @@ namespace nextdumper::analysis
                 ++stats.ReadFailures;
             if (!valid || reported != index)
             {
+                if (valid && reported != index)
+                    ++stats.IndexContradictions;
                 RecordInvalid(stats, chunkIndex);
                 return;
             }
@@ -424,6 +428,11 @@ namespace nextdumper::analysis
                        int32_t baseIndex, int32_t count, size_t chunkIndex, size_t maxSamples,
                        ScanStats &stats)
         {
+            if (baseIndex < 0 || count < 0 || baseIndex > INT32_MAX - count)
+            {
+                ++stats.ReadFailures;
+                return;
+            }
             for (int32_t within = 0; within < count; ++within)
             {
                 const auto item = AddOffset(storage, static_cast<int64_t>(within) * layout.Stride);
@@ -455,29 +464,6 @@ namespace nextdumper::analysis
             if (!PrefixSufficient(stats))
                 return std::nullopt;
             return stats;
-        }
-
-        // 块长度由块内首个自洽项的 InternalIndex 与其槽位差推得，不依赖全局块长常量
-        std::optional<int32_t> MeasureChunkBase(const MemoryView &memory, uintptr_t chunk,
-                                                const ItemLayout &layout, size_t sampleCount)
-        {
-            for (size_t within = 0; within < sampleCount; ++within)
-            {
-                const auto item = AddOffset(chunk, static_cast<int64_t>(within) * layout.Stride);
-                uintptr_t object = 0;
-                if (!item || !ReadPointer(memory, *item, object) || object == 0 ||
-                    !IsLikelyObject(memory, object))
-                    continue;
-                const auto indexAddress = AddOffset(object, layout.IndexOffset);
-                int32_t reported = -1;
-                if (!indexAddress || !ReadInt32(memory, *indexAddress, reported))
-                    continue;
-                const int64_t base = static_cast<int64_t>(reported) - static_cast<int64_t>(within);
-                if (base < 0 || base > INT32_MAX)
-                    return std::nullopt;
-                return static_cast<int32_t>(base);
-            }
-            return std::nullopt;
         }
 
         std::vector<ItemLayout> RecoverLayouts(const MemoryView &memory, uintptr_t storage,
@@ -536,8 +522,8 @@ namespace nextdumper::analysis
             std::vector<uintptr_t> Chunks;
             std::vector<uintptr_t> References;
             ScanStats Prefix;
-            // 由块内实测推得的块长，0 表示尚未测出（仅单块或 fixed 容器）
-            int32_t ElementsPerChunk = 0;
+            bool ProbeLimitReached = false;
+            bool ProbeReadIncomplete = false;
         };
 
         enum class StoreProbeRejection
@@ -550,21 +536,26 @@ namespace nextdumper::analysis
 
         std::optional<StoreObservation> ProbeChunkStore(const MemoryView &memory, uintptr_t root,
                                                         const std::vector<uintptr_t> &references,
-                                                        size_t sampleCount,
+                                                        size_t sampleCount, size_t maxChunkPointers,
                                                         StoreProbeRejection &rejection)
         {
             StoreObservation store;
             store.Root = root;
             store.References = references;
-            // 块 0 的首项索引为 0，因此块 N 的基准索引必须是 N 与块长的整数倍
-            int32_t elementsPerChunk = 0;
-            for (int32_t chunkIndex = 0; chunkIndex < kMaxChunks; ++chunkIndex)
+            for (int32_t chunkIndex = 0; static_cast<size_t>(chunkIndex) < maxChunkPointers; ++chunkIndex)
             {
                 const auto slot = AddOffset(root, static_cast<int64_t>(chunkIndex) * sizeof(uintptr_t));
                 uintptr_t chunk = 0;
-                if (!slot || !ReadPointer(memory, *slot, chunk) || chunk == 0 ||
-                    (chunk & (sizeof(uintptr_t) - 1)) != 0 ||
-                    !memory.IsReadable(chunk, sizeof(uintptr_t)) || memory.IsExecutable(chunk, sizeof(uintptr_t)))
+                if (!slot || !ReadPointer(memory, *slot, chunk))
+                {
+                    store.ProbeReadIncomplete = true;
+                    if (store.Chunks.empty())
+                        rejection = StoreProbeRejection::NoStorage;
+                    break;
+                }
+                if (chunk == 0 || (chunk & (sizeof(uintptr_t) - 1)) != 0 ||
+                    !memory.IsReadable(chunk, sizeof(uintptr_t)) || memory.IsExecutable(chunk, sizeof(uintptr_t)) ||
+                    std::find(store.Chunks.begin(), store.Chunks.end(), chunk) != store.Chunks.end())
                 {
                     if (store.Chunks.empty())
                         rejection = StoreProbeRejection::NoStorage;
@@ -587,32 +578,11 @@ namespace nextdumper::analysis
                     }
                     store.Prefix = *prefix;
                 }
-                else
-                {
-                    // 块长由块内实测的基准索引反推，不依赖任何固定块长常量
-                    // 后续块必须以该基准按绝对 InternalIndex 通过同一前缀门禁
-                    const auto base = MeasureChunkBase(memory, chunk, store.Layout, sampleCount);
-                    if (!base || static_cast<int64_t>(*base) % chunkIndex != 0)
-                        break;
-                    const int32_t measured = *base / chunkIndex;
-                    if (elementsPerChunk == 0)
-                        elementsPerChunk = measured;
-                    else if (elementsPerChunk != measured)
-                        break;
-                    if (!ValidateLayout(memory, chunk, store.Layout, *base, sampleCount))
-                    {
-                        ScanStats sparse;
-                        ScanItems(memory, chunk, store.Layout, *base, static_cast<int32_t>(sampleCount),
-                                  0, sampleCount, sparse);
-                        if (sparse.Valid == 0 || sparse.Invalid != 0)
-                            break;
-                    }
-                }
                 store.Chunks.push_back(chunk);
             }
             if (store.Chunks.empty())
                 return std::nullopt;
-            store.ElementsPerChunk = !store.Fixed && elementsPerChunk > 0 ? elementsPerChunk : 0;
+            store.ProbeLimitReached = store.Chunks.size() == maxChunkPointers;
             return store;
         }
 
@@ -749,7 +719,7 @@ namespace nextdumper::analysis
             if (maxChunks <= 0 || maxElements % maxChunks != 0)
                 return -1;
             const int32_t elementsPerChunk = maxElements / maxChunks;
-            return elementsPerChunk >= 0x1000 && elementsPerChunk <= 0x200000 ? elementsPerChunk : -1;
+            return elementsPerChunk > 0 ? elementsPerChunk : -1;
         }
 
         template <typename Visitor>
@@ -835,7 +805,9 @@ namespace nextdumper::analysis
                     }
                     --remainingSteps;
                     const int32_t numChunks = values[numChunksOffset / 4];
-                    if (numChunks != static_cast<int32_t>(store.Chunks.size()))
+                    const int32_t observedChunks = static_cast<int32_t>(store.Chunks.size());
+                    if (numChunks <= 0 || (numChunks > observedChunks &&
+                                           !store.ProbeLimitReached && !store.ProbeReadIncomplete))
                         continue;
                     for (int32_t maxChunksOffset = 0; maxChunksOffset <= fieldLimit; maxChunksOffset += 4)
                     {
@@ -846,7 +818,7 @@ namespace nextdumper::analysis
                         }
                         --remainingSteps;
                         const int32_t maxChunks = values[maxChunksOffset / 4];
-                        if (maxChunks < numChunks || maxChunks > 64)
+                        if (maxChunks < numChunks)
                             continue;
                         for (int32_t maxElementsOffset = 0; maxElementsOffset <= fieldLimit;
                              maxElementsOffset += 4)
@@ -862,9 +834,6 @@ namespace nextdumper::analysis
                                 continue;
                             const int32_t elementsPerChunk = DeriveElementsPerChunk(maxElements, maxChunks);
                             if (elementsPerChunk < 0)
-                                continue;
-                            // 块内实测的基准索引已排除块长之外的可能，两者必须一致
-                            if (store.ElementsPerChunk > 0 && store.ElementsPerChunk != elementsPerChunk)
                                 continue;
                             for (int32_t countOffset = 0; countOffset <= fieldLimit; countOffset += 4)
                             {
@@ -910,6 +879,34 @@ namespace nextdumper::analysis
                                 candidate.ElementsPerChunk = elementsPerChunk;
                                 if (!candidate.HasChunkedFieldOrder())
                                     continue;
+                                if (numChunks > observedChunks)
+                                {
+                                    candidateLimitReached = true;
+                                    return false;
+                                }
+                                const uint64_t chunkBytes = static_cast<uint64_t>(elementsPerChunk) * store.Layout.Stride;
+                                std::map<uintptr_t, uintptr_t> spans;
+                                bool disjoint = true;
+                                for (int32_t index = 0; index < numChunks; ++index)
+                                {
+                                    const uintptr_t chunk = store.Chunks[static_cast<size_t>(index)];
+                                    const auto end = AddOffset(chunk, static_cast<int64_t>(chunkBytes));
+                                    if (!end)
+                                    {
+                                        disjoint = false;
+                                        break;
+                                    }
+                                    const auto next = spans.lower_bound(chunk);
+                                    if ((next != spans.end() && *end > next->first) ||
+                                        (next != spans.begin() && std::prev(next)->second > chunk))
+                                    {
+                                        disjoint = false;
+                                        break;
+                                    }
+                                    spans.emplace(chunk, *end);
+                                }
+                                if (!disjoint)
+                                    continue;
                                 if (base == std::min({candidate.ObjectsAddress, candidate.CountAddress,
                                                       candidate.MaxElementsAddress, candidate.MaxChunksAddress,
                                                       candidate.NumChunksAddress}) &&
@@ -943,7 +940,8 @@ namespace nextdumper::analysis
 
         StorageMappingKey MappingKey(const StoreObservation &store, const HeaderCandidate &header)
         {
-            return {store.Layout, store.Chunks, store.Chunks.size() > 1 ? header.ElementsPerChunk : 0};
+            const size_t count = store.Fixed ? 1 : static_cast<size_t>(header.NumChunks);
+            return {store.Layout, {store.Chunks.begin(), store.Chunks.begin() + static_cast<ptrdiff_t>(count)}, count > 1 ? header.ElementsPerChunk : 0};
         }
 
         struct FullScanOutcome
@@ -980,6 +978,8 @@ namespace nextdumper::analysis
                 append("insufficient-valid");
             if (stats.InvalidBetweenValid > stats.Valid)
                 append("invalid-ratio");
+            if (stats.IndexContradictions != 0)
+                append("element-index-contradicted");
             if (stats.DerivedCount <= 0)
                 append("no-derived");
             return reason;
@@ -1062,6 +1062,7 @@ namespace nextdumper::analysis
             if (memory.AddressSpaceGeneration() != outcome.Generation)
                 outcome.ReadLimited = true;
             outcome.Passed = outcome.Complete() && outcome.Stats.ReadFailures == 0 &&
+                             outcome.Stats.IndexContradictions == 0 &&
                              outcome.Stats.Valid >= 8 && outcome.Stats.InvalidBetweenValid <= outcome.Stats.Valid &&
                              outcome.Stats.DerivedCount > 0;
             return outcome;
@@ -1127,7 +1128,11 @@ namespace nextdumper::analysis
                     return ObjectHeaderOutcome::ReadIncomplete;
                 if (chunks != header.NumChunks || maxChunks != header.MaxChunks)
                     return ObjectHeaderOutcome::BoundaryChanged;
-                for (size_t index = 0; index < store.Chunks.size(); ++index)
+                if (chunks <= 0 || chunks > maxChunks || header.ElementsPerChunk <= 0 ||
+                    static_cast<int64_t>(maxChunks) * header.ElementsPerChunk != capacity ||
+                    static_cast<int64_t>(chunks) * header.ElementsPerChunk < countAtGate)
+                    return ObjectHeaderOutcome::CapacityContradicted;
+                for (size_t index = 0; index < static_cast<size_t>(header.NumChunks); ++index)
                 {
                     const auto slot = AddOffset(storage, static_cast<int64_t>(index) * sizeof(uintptr_t));
                     uintptr_t chunk = 0;
@@ -1382,7 +1387,7 @@ namespace nextdumper::analysis
                                               ? 0
                                               : static_cast<size_t>(storedIndex / header.ElementsPerChunk);
                 const int32_t within = store.Fixed ? storedIndex : storedIndex % header.ElementsPerChunk;
-                if (chunkIndex >= store.Chunks.size())
+                if (chunkIndex >= (store.Fixed ? 1 : static_cast<size_t>(header.NumChunks)))
                     return false;
                 const auto item = AddOffset(store.Chunks[chunkIndex], static_cast<int64_t>(within) * store.Layout.Stride);
                 uintptr_t rawObject = 0;
@@ -1436,7 +1441,7 @@ namespace nextdumper::analysis
                 baseComplete = readIndexField(header.NumChunksAddress, chunks) && chunks == header.NumChunks &&
                                readIndexField(header.MaxChunksAddress, maxChunks) && maxChunks == header.MaxChunks &&
                                baseComplete;
-                for (size_t index = 0; index < store.Chunks.size(); ++index)
+                for (size_t index = 0; index < static_cast<size_t>(header.NumChunks); ++index)
                 {
                     uintptr_t chunk = 0;
                     const auto slot = AddOffset(store.Root, static_cast<int64_t>(index) * sizeof(uintptr_t));
@@ -1876,7 +1881,7 @@ namespace nextdumper::analysis
             seed.PrefixValid = static_cast<uint32_t>(store.Prefix.Valid);
             seed.PrefixTested = static_cast<uint32_t>(store.Prefix.Tested);
             seed.ChunkTable = !store.Fixed;
-            seed.ChunkCount = static_cast<int32_t>(store.Chunks.size());
+            seed.ChunkCount = store.Fixed ? 1 : header.NumChunks;
             seed.ElementsPerChunk = store.Fixed ? 0 : header.ElementsPerChunk;
             seed.ChunkValid = full.ChunkValid;
             seed.ChunkEmpty = full.ChunkEmpty;
@@ -1976,6 +1981,11 @@ namespace nextdumper::analysis
         if (!image.IsValid())
         {
             result.Error = "image-invalid";
+            return result;
+        }
+        if (options.MaxChunkPointers == 0 || options.MaxChunkPointers > static_cast<size_t>(INT32_MAX))
+        {
+            result.Error = "invalid-chunk-pointer-budget";
             return result;
         }
         LimitedMemoryView memory(image.Memory(), options.MaxReadOperations);
@@ -2101,7 +2111,8 @@ namespace nextdumper::analysis
             if (root.ChunkLike)
             {
                 StoreProbeRejection rejection = StoreProbeRejection::None;
-                if (auto chunked = ProbeChunkStore(memory, root.Target, root.References, prefixItems, rejection))
+                if (auto chunked = ProbeChunkStore(memory, root.Target, root.References, prefixItems,
+                                                   options.MaxChunkPointers, rejection))
                 {
                     ++result.ChunkStores;
                     stores.push_back(std::move(*chunked));
@@ -2208,7 +2219,7 @@ namespace nextdumper::analysis
                                                          }
                                                          const size_t index = found->second;
                                                          const int64_t capacity = store.Fixed ? header.MaxElements
-                                                                                              : static_cast<int64_t>(store.Chunks.size()) * header.ElementsPerChunk;
+                                                                                              : static_cast<int64_t>(header.NumChunks) * header.ElementsPerChunk;
                                                          if (capacity <= 0 || capacity > INT32_MAX)
                                                          {
                                                              result.ResourceLimitReached = true;
@@ -2441,6 +2452,11 @@ namespace nextdumper::analysis
                 continue;
             }
             const EvaluatedHeader &selected = *selectedHeader;
+            if (!store.Fixed)
+            {
+                storeEvidence.ChunkCount = selected.Header.NumChunks;
+                storeEvidence.ChunkPointers.resize(static_cast<size_t>(selected.Header.NumChunks));
+            }
             const bool onlyObserved = !selected.Validated;
             ObjectSeedEvidence seed = MakeSeedEvidence(store, selected.Header, *selected.Full);
             ObjectArrayContract contract;

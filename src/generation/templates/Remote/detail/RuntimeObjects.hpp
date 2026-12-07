@@ -31,40 +31,50 @@ namespace NextDumper
         const ReadStatus storageStatus = ReadPointer(storageAddress, storage);
         if (storageStatus != ReadStatus::Ok)
             return storageStatus;
-        if (count <= 0 || count > options_.maxObjectCount || !storage ||
-            (objectStorage_ && storage != objectStorage_) ||
-            (objectStorage_ && binding_.objects.kind == ObjectArrayKind::Fixed && count != objectCount_))
+        if (count <= 0 || count > options_.maxObjectCount || count < objectCount_ || !storage ||
+            (objectStorage_ && storage != objectStorage_))
             return ReadStatus::InvalidHeader;
-        if (binding_.objects.maxElementsOffset >= 0)
+        const auto readCapacity = [&](std::int32_t offset, std::optional<std::int32_t> &value)
         {
-            std::int32_t capacity = 0;
-            TargetAddress capacityAddress = 0;
-            if (!Add(objectRoot_, static_cast<std::uint32_t>(binding_.objects.maxElementsOffset), capacityAddress))
+            if (offset < 0)
+                return ReadStatus::Ok;
+            TargetAddress address = 0;
+            std::int32_t raw = 0;
+            if (!Add(objectRoot_, static_cast<std::uint32_t>(offset), address))
                 return ReadStatus::AddressOverflow;
-            const ReadResult capacityRead = ReadExact(capacityAddress, &capacity, sizeof(capacity));
-            if (!capacityRead.Ok())
-                return capacityRead.status;
-            if (capacity < count || capacity > options_.maxObjectCount)
-                return ReadStatus::InvalidHeader;
-        }
+            const ReadResult read = ReadExact(address, &raw, sizeof(raw));
+            if (!read.Ok())
+                return read.status;
+            value = raw;
+            return ReadStatus::Ok;
+        };
+        std::optional<std::int32_t> capacity;
+        const ReadStatus capacityStatus = readCapacity(binding_.objects.maxElementsOffset, capacity);
+        if (capacityStatus != ReadStatus::Ok)
+            return capacityStatus;
+        if (capacity && *capacity < count)
+            return ReadStatus::InvalidHeader;
         if (binding_.objects.kind == ObjectArrayKind::Chunked)
         {
             const std::int32_t requiredChunks = (count - 1) / binding_.objects.elementsPerChunk + 1;
-            for (const std::int32_t offset : {binding_.objects.numChunksOffset, binding_.objects.maxChunksOffset})
-            {
-                if (offset < 0)
-                    continue;
-                TargetAddress address = 0;
-                std::int32_t chunks = 0;
-                if (!Add(objectRoot_, static_cast<std::uint32_t>(offset), address))
-                    return ReadStatus::AddressOverflow;
-                const ReadResult chunkRead = ReadExact(address, &chunks, sizeof(chunks));
-                if (!chunkRead.Ok())
-                    return chunkRead.status;
-                if (chunks < requiredChunks || chunks > 0x1000)
-                    return ReadStatus::InvalidHeader;
-            }
+            std::optional<std::int32_t> numChunks;
+            std::optional<std::int32_t> maxChunks;
+            const ReadStatus numChunksStatus = readCapacity(binding_.objects.numChunksOffset, numChunks);
+            if (numChunksStatus != ReadStatus::Ok)
+                return numChunksStatus;
+            const ReadStatus maxChunksStatus = readCapacity(binding_.objects.maxChunksOffset, maxChunks);
+            if (maxChunksStatus != ReadStatus::Ok)
+                return maxChunksStatus;
+            if ((numChunks && *numChunks < requiredChunks) || (maxChunks && *maxChunks < requiredChunks) ||
+                (numChunks && maxChunks && *numChunks > *maxChunks) ||
+                (capacity && numChunks &&
+                 static_cast<std::int64_t>(*numChunks) * binding_.objects.elementsPerChunk > *capacity) ||
+                (capacity && maxChunks &&
+                 static_cast<std::int64_t>(*maxChunks) * binding_.objects.elementsPerChunk != *capacity))
+                return ReadStatus::InvalidHeader;
         }
+        else if (objectStorage_ && count > objectCount_ && !capacity)
+            return ReadStatus::InvalidHeader;
         objectStorage_ = storage;
         objectCount_ = count;
         return ReadStatus::Ok;

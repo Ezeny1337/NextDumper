@@ -124,36 +124,38 @@ namespace nextdumper::ue
             result.reason = "object-count-decreased-invalid-or-storage-changed";
             return result;
         }
-        const auto readCapacity = [&](int32_t offset, int32_t minimum, bool decodeCount)
+        const auto readCapacity = [&](int32_t offset, std::optional<int32_t> &value, bool decodeCount)
         {
             if (offset < 0)
                 return true;
             const auto address = AddOffset(root_, static_cast<uintptr_t>(offset));
-            int32_t value = 0;
-            if (!address || !memory_.ReadFreshBytes(*address, &value, sizeof(value)).Ok())
+            int32_t raw = 0;
+            if (!address || !memory_.ReadFreshBytes(*address, &raw, sizeof(raw)).Ok())
                 return false;
-            if (decodeCount)
-                value = decode_.objectCount(value, *address);
-            return value >= minimum && value <= 0x08000000;
+            value = decodeCount ? decode_.objectCount(raw, *address) : raw;
+            return true;
         };
-        if (!readCapacity(layout_.maxElementsOffset, result.count, true))
+        std::optional<int32_t> capacity;
+        if (!readCapacity(layout_.maxElementsOffset, capacity, true) || (capacity && *capacity < result.count))
         {
             result.reason = "object-capacity-invalid-or-unreadable";
             return result;
         }
         if (layout_.kind == ObjectContainerKind::Chunked)
         {
-            const int32_t chunks = (result.count - 1) / layout_.elementsPerChunk + 1;
-            if (!readCapacity(layout_.numChunksOffset, chunks, false) || !readCapacity(layout_.maxChunksOffset, chunks, false))
+            const int32_t requiredChunks = (result.count - 1) / layout_.elementsPerChunk + 1;
+            std::optional<int32_t> numChunks;
+            std::optional<int32_t> maxChunks;
+            if (!readCapacity(layout_.numChunksOffset, numChunks, false) ||
+                !readCapacity(layout_.maxChunksOffset, maxChunks, false) ||
+                (numChunks && *numChunks < requiredChunks) || (maxChunks && *maxChunks < requiredChunks) ||
+                (numChunks && maxChunks && *numChunks > *maxChunks) ||
+                (capacity && numChunks && static_cast<int64_t>(*numChunks) * layout_.elementsPerChunk > *capacity) ||
+                (capacity && maxChunks && static_cast<int64_t>(*maxChunks) * layout_.elementsPerChunk != *capacity))
             {
                 result.reason = "object-chunk-capacity-invalid-or-unreadable";
                 return result;
             }
-        }
-        else if (result.count != count_)
-        {
-            result.reason = "fixed-object-count-changed";
-            return result;
         }
         count_ = result.count;
         result.valid = true;

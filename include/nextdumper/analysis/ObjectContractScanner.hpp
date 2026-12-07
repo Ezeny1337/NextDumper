@@ -38,6 +38,7 @@ namespace nextdumper::analysis
         size_t MaxOuterDepth = 32;
         size_t MaxClassDepth = 8;
         size_t PrefixItems = 32;
+        size_t MaxChunkPointers = 64;
     };
 
     struct ObjectOuterCandidateEvidence
