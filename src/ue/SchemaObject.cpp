@@ -1035,6 +1035,7 @@ namespace nextdumper::ue::schema_probe
         size_t nameFailures = 0;
         size_t classFailures = 0;
         size_t outerFailures = 0;
+        size_t flagsFailures = 0;
         size_t classStoreFailures = 0;
         size_t outerStoreFailures = 0;
         size_t classNameFailures = 0;
@@ -1056,6 +1057,7 @@ namespace nextdumper::ue::schema_probe
             const auto cls = model.Class(address);
             const auto name = model.Name(address);
             const auto outer = model.Outer(address);
+            const auto flags = model.Flags(address);
             if (!internalIndex || *internalIndex != index)
             {
                 ++indexFailures;
@@ -1074,6 +1076,11 @@ namespace nextdumper::ue::schema_probe
             if (!outer)
             {
                 ++outerFailures;
+                continue;
+            }
+            if (!flags)
+            {
+                ++flagsFailures;
                 continue;
             }
             if (!memory_.IsReadable(*cls, extent))
@@ -1130,6 +1137,7 @@ namespace nextdumper::ue::schema_probe
                                   " name=" + std::to_string(nameFailures) +
                                   " class=" + std::to_string(classFailures) +
                                   " outer=" + std::to_string(outerFailures) +
+                                  " flags=" + std::to_string(flagsFailures) +
                                   " cls_store=" + std::to_string(classStoreFailures) +
                                   " outer_store=" + std::to_string(outerStoreFailures) +
                                   " cls_name=" + std::to_string(classNameFailures) +

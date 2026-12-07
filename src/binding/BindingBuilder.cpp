@@ -399,15 +399,12 @@ namespace nextdumper::binding
                         binding.report.nameContainerValidated = true;
                         ue::SchemaResolutionReport semantics;
                         auto objectSchema = std::make_shared<ue::EngineSchema>();
-                        const uint64_t semanticReadFailures = memory_.Stats().failures;
                         binding.report.semanticValidationPassed =
                             ue::ValidateBindingObjects(memory_, binding, semantics, objectSchema.get());
-                        if (objectLayout.kind == ObjectContainerKind::Fixed &&
-                            memory_.Stats().failures != semanticReadFailures)
+                        if (objectLayout.kind == ObjectContainerKind::Fixed && !semantics.evidenceComplete)
                         {
                             objectSearchIncomplete = true;
                             binding.report.semanticValidationPassed = false;
-                            semantics.failures.push_back("fixed binding semantic evidence contains failed reads");
                         }
                         if (!binding.report.semanticValidationPassed)
                         {

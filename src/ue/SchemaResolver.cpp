@@ -69,13 +69,38 @@ namespace nextdumper::ue
     bool ValidateBindingObjects(const IMemorySource &memory, const RuntimeBinding &binding, SchemaResolutionReport &report,
                                 EngineSchema *objectSchema)
     {
+        const uint64_t generation = memory.AddressSpaceGeneration();
         const SchemaProbeNames names;
         const auto profile = SchemaCatalog::Profiles().front();
         const auto session = CreateSchemaProbeSession(memory, binding, names);
         const schema_probe::SchemaProbeContext probe{memory, binding, profile, names, 0, 0, session->bootstrap, *session};
         EngineSchema schema;
         schema.features = profile.features;
-        const bool validated = probe.ResolveUObjectSchema(schema, report) && probe.ValidateUObjectSchema(schema, report);
+        const uint64_t discoveryFailuresBefore = memory.Stats().failures;
+        const bool resolved = probe.ResolveUObjectSchema(schema, report);
+        const uint64_t discoveryReadFailures = memory.Stats().failures - discoveryFailuresBefore;
+        report.evidence.push_back("UObject binding discovery resolved=" + std::to_string(resolved) +
+                                  " read_failures=" + std::to_string(discoveryReadFailures));
+
+        // 候选偏移可能把任意字节解释为索引或指针，选定布局的重验与候选探索独立计数
+        const uint64_t validationFailuresBefore = memory.Stats().failures;
+        const bool associated = resolved && probe.ValidateUObjectSchema(schema, report);
+        const uint64_t validationReadFailures = memory.Stats().failures - validationFailuresBefore;
+        const bool requiredReadFailed = session->bootstrap->readFailed || validationReadFailures != 0;
+        report.addressSpaceChanged = report.addressSpaceChanged || memory.AddressSpaceGeneration() != generation;
+        report.evidenceComplete = report.evidenceComplete && !requiredReadFailed &&
+                                  (resolved || discoveryReadFailures == 0);
+        report.probeLimited = report.probeLimited || !report.evidenceComplete;
+        report.evidence.push_back("UObject binding evidence bootstrap_read_failed=" +
+                                  std::to_string(session->bootstrap->readFailed) +
+                                  " validation_read_failures=" + std::to_string(validationReadFailures) +
+                                  " evidence_complete=" + std::to_string(report.evidenceComplete) +
+                                  " address_space_changed=" + std::to_string(report.addressSpaceChanged));
+        if (requiredReadFailed)
+            report.failures.push_back("UObject binding required evidence contains failed reads");
+        if (report.addressSpaceChanged)
+            report.failures.push_back("remote address-space generation changed during binding semantic validation");
+        const bool validated = associated && report.evidenceComplete && !report.addressSpaceChanged;
         if (validated && objectSchema)
             *objectSchema = schema;
         return validated;
