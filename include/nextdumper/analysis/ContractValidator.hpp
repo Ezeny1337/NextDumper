@@ -23,6 +23,9 @@ namespace nextdumper::analysis
         size_t SamplesPerBlock = 4;
         // 数组族按物理槽顺序抽样的条目上限（含首块与其余块）
         size_t MaxSampledEntries = 64;
+        uint64_t MaxReadOperations = 1'000'000;
+        uint64_t MaxReadBytes = 64ull * 1024 * 1024;
+        size_t MaxRootCandidates = 256;
     };
 
     struct NameValidation
@@ -61,20 +64,35 @@ namespace nextdumper::analysis
         size_t ElementIndexTested = 0;
         size_t ElementIndexMatched = 0;
         size_t AttemptedRoots = 0;
+        bool RootAmbiguous = false;
+        bool EvidenceComplete = false;
+        bool AddressSpaceChanged = false;
+        bool SnapshotChanged = false;
+        bool ReadBudgetExhausted = false;
+        uint64_t ReadOperations = 0;
+        uint64_t ReadBytes = 0;
+        uint64_t ReadFailures = 0;
         std::string Failure;
         std::string FailureDetail;
         std::string FirstEntryHex;
 
         [[nodiscard]] bool IsValidated() const
         {
-            return RootUsable && LayoutConsistent && DecoderValidated;
+            return RootUsable && LayoutConsistent && DecoderValidated && EvidenceComplete &&
+                   !RootAmbiguous && !AddressSpaceChanged && !SnapshotChanged && !ReadBudgetExhausted;
         }
 
         [[nodiscard]] bool IsBindable() const
         {
-            return IsValidated();
+            return IsValidated() && (Family == NameStoreFamily::Array || BoundaryReadable);
         }
     };
+
+    [[nodiscard]] NameValidation ValidateNameStoreAt(const MemoryView &memory,
+                                                     const NameStoreContract &contract,
+                                                     uintptr_t root,
+                                                     size_t contractIndex,
+                                                     const NameValidationOptions &options = {});
 
     [[nodiscard]] NameValidation ValidateNameStore(const MemoryView &memory,
                                                    const NameStoreContract &contract,

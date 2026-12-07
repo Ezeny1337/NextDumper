@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <string_view>
@@ -70,24 +71,192 @@ namespace nextdumper::analysis
             bool Strong = false;
         };
 
+        struct SnapshotRead
+        {
+            uintptr_t Address = 0;
+            std::vector<uint8_t> Bytes;
+        };
+
+        struct SnapshotKey
+        {
+            uintptr_t Address = 0;
+            size_t Size = 0;
+
+            [[nodiscard]] bool operator==(const SnapshotKey &other) const = default;
+        };
+
+        struct SnapshotKeyHash
+        {
+            size_t operator()(const SnapshotKey &key) const
+            {
+                return std::hash<uintptr_t>{}(key.Address) ^ (std::hash<size_t>{}(key.Size) << 1);
+            }
+        };
+
+        struct ValidationReadState
+        {
+            const MemoryView &Memory;
+            const NameValidationOptions &Options;
+            uint64_t Generation = 0;
+            uint64_t Operations = 0;
+            uint64_t Bytes = 0;
+            uint64_t Failures = 0;
+            bool BudgetExhausted = false;
+            bool AddressSpaceChanged = false;
+            bool SnapshotChanged = false;
+            bool SnapshotReadFailed = false;
+
+            ValidationReadState(const MemoryView &memory, const NameValidationOptions &options)
+                : Memory(memory), Options(options), Generation(memory.AddressSpaceGeneration()) {}
+
+            memory::ReadResult Read(uintptr_t address, void *buffer, size_t size, bool fresh)
+            {
+                if (size == 0 || buffer == nullptr || address > UINTPTR_MAX - (size - 1))
+                {
+                    ++Failures;
+                    return {memory::ReadError::InvalidArgument, address, size, 0, 0};
+                }
+                if (Memory.AddressSpaceGeneration() != Generation)
+                {
+                    AddressSpaceChanged = true;
+                    return {memory::ReadError::AddressSpaceChanged, address, size, 0, 0};
+                }
+                if (Operations >= Options.MaxReadOperations || Bytes > Options.MaxReadBytes ||
+                    size > Options.MaxReadBytes - Bytes)
+                {
+                    BudgetExhausted = true;
+                    return {memory::ReadError::LimitExceeded, address, size, 0, 0};
+                }
+                ++Operations;
+                Bytes += size;
+                const auto result = fresh ? Memory.ReadFreshBytes(address, buffer, size)
+                                          : Memory.ReadBytes(address, buffer, size);
+                if (!result.Ok())
+                    ++Failures;
+                if (Memory.AddressSpaceGeneration() != Generation || result.error == memory::ReadError::AddressSpaceChanged)
+                    AddressSpaceChanged = true;
+                if (result.error == memory::ReadError::LimitExceeded || result.error == memory::ReadError::ProbeLimit)
+                    BudgetExhausted = true;
+                return result;
+            }
+        };
+
+        class ValidationMemoryView final : public MemoryView
+        {
+        public:
+            explicit ValidationMemoryView(ValidationReadState &state) : state_(state) {}
+
+            bool IsInitialized() const override { return state_.Memory.IsInitialized(); }
+            bool IsReadable(uintptr_t address, size_t size) const override
+            {
+                return state_.Memory.IsReadable(address, size);
+            }
+            bool IsExecutable(uintptr_t address, size_t size) const override
+            {
+                return state_.Memory.IsExecutable(address, size);
+            }
+            std::span<const memory::MemoryRegion> Regions() const override { return state_.Memory.Regions(); }
+            uint64_t AddressSpaceGeneration() const override { return state_.Memory.AddressSpaceGeneration(); }
+            memory::ReadResult ReadBytes(uintptr_t address, void *buffer, size_t size) const override
+            {
+                return Read(address, buffer, size, false);
+            }
+            memory::ReadResult ReadFreshBytes(uintptr_t address, void *buffer, size_t size) const override
+            {
+                return Read(address, buffer, size, true);
+            }
+
+            void SetCapture(bool enabled) { capture_ = enabled; }
+            void MarkRequiredReadFailed() { requiredReadFailed_ = true; }
+            [[nodiscard]] bool RequiredReadFailed() const { return requiredReadFailed_; }
+            [[nodiscard]] bool SnapshotChanged() const { return snapshotChanged_; }
+            [[nodiscard]] bool Stopped() const { return state_.BudgetExhausted || state_.AddressSpaceChanged; }
+            std::vector<SnapshotRead> TakeReads() { return std::move(reads_); }
+
+            void CaptureBytes(uintptr_t address, const void *buffer, size_t size) const
+            {
+                if (size == 0)
+                    return;
+                const SnapshotKey key{address, size};
+                const auto found = index_.find(key);
+                if (found != index_.end())
+                {
+                    if (std::memcmp(reads_[found->second].Bytes.data(), buffer, size) != 0)
+                        snapshotChanged_ = true;
+                    return;
+                }
+                SnapshotRead read;
+                read.Address = address;
+                const auto *bytes = static_cast<const uint8_t *>(buffer);
+                read.Bytes.assign(bytes, bytes + size);
+                index_.emplace(key, reads_.size());
+                reads_.push_back(std::move(read));
+            }
+
+        private:
+            memory::ReadResult Read(uintptr_t address, void *buffer, size_t size, bool fresh) const
+            {
+                const auto result = state_.Read(address, buffer, size, fresh);
+                if (!capture_)
+                    return result;
+                if (!result.Ok())
+                {
+                    requiredReadFailed_ = true;
+                    return result;
+                }
+                CaptureBytes(address, buffer, size);
+                return result;
+            }
+
+            ValidationReadState &state_;
+            bool capture_ = true;
+            mutable bool requiredReadFailed_ = false;
+            mutable bool snapshotChanged_ = false;
+            mutable std::vector<SnapshotRead> reads_;
+            mutable std::unordered_map<SnapshotKey, size_t, SnapshotKeyHash> index_;
+        };
+
+        bool VerifySnapshot(ValidationReadState &state, const std::vector<SnapshotRead> &reads)
+        {
+            std::vector<uint8_t> bytes;
+            for (const auto &read : reads)
+            {
+                bytes.resize(read.Bytes.size());
+                if (!state.Read(read.Address, bytes.data(), bytes.size(), true).Ok())
+                {
+                    state.SnapshotReadFailed = true;
+                    return false;
+                }
+                if (bytes != read.Bytes)
+                {
+                    state.SnapshotChanged = true;
+                    return false;
+                }
+            }
+            if (state.Memory.AddressSpaceGeneration() != state.Generation)
+                state.AddressSpaceChanged = true;
+            return !state.AddressSpaceChanged && !state.BudgetExhausted;
+        }
+
         std::optional<uintptr_t> AddOffset(uintptr_t base, int64_t offset)
         {
             if (offset >= 0)
             {
-                const uintptr_t value = static_cast<uintptr_t>(offset);
-                if (base > UINTPTR_MAX - value)
+                const uint64_t value = static_cast<uint64_t>(offset);
+                if (value > UINTPTR_MAX || base > UINTPTR_MAX - static_cast<uintptr_t>(value))
                     return std::nullopt;
-                return base + value;
+                return base + static_cast<uintptr_t>(value);
             }
-            const uintptr_t value = static_cast<uintptr_t>(-(offset + 1)) + 1;
-            if (base < value)
+            const uint64_t value = static_cast<uint64_t>(-(offset + 1)) + 1;
+            if (value > UINTPTR_MAX || base < static_cast<uintptr_t>(value))
                 return std::nullopt;
-            return base - value;
+            return base - static_cast<uintptr_t>(value);
         }
 
         bool ReadExact(const MemoryView &memory, uintptr_t address, void *buffer, size_t size)
         {
-            return memory.ReadBytes(address, buffer, size).Ok();
+            return size != 0 && address <= UINTPTR_MAX - (size - 1) &&
+                   memory.ReadBytes(address, buffer, size).Ok();
         }
 
         std::string HexBytes(const std::vector<uint8_t> &bytes)
@@ -108,7 +277,7 @@ namespace nextdumper::analysis
 
         bool FieldsSane(const NamePoolFields &fields)
         {
-            return fields.BlocksOffset >= 8 && fields.BlocksOffset <= 4096 &&
+            return fields.BlocksOffset >= 0 && fields.BlocksOffset <= 4096 &&
                    fields.BlocksBit >= 1 && fields.BlocksBit <= 24 &&
                    fields.EntryStride >= 1 && fields.EntryStride <= 64 &&
                    fields.HeaderOffset >= 0 && fields.HeaderOffset <= 64 &&
@@ -117,9 +286,15 @@ namespace nextdumper::analysis
         }
 
         bool ReadEntry(const MemoryView &memory, const NamePoolFields &fields, uintptr_t address,
-                       EntryRead &out, std::string &failure)
+                       EntryRead &out, std::string &failure, uint64_t available)
         {
             out = {};
+            const uint64_t headerOffset = static_cast<uint64_t>(fields.HeaderOffset);
+            if (headerOffset > available || sizeof(out.Header) > available - headerOffset)
+            {
+                failure = "entry-header-extent";
+                return false;
+            }
             const auto headerAddress = AddOffset(address, fields.HeaderOffset);
             if (!headerAddress)
             {
@@ -143,6 +318,14 @@ namespace nextdumper::analysis
 
             const size_t width = out.Wide ? sizeof(uint16_t) : sizeof(uint8_t);
             const size_t textBytes = out.Length * width;
+            const size_t rawSize = static_cast<size_t>(fields.StringOffset) + textBytes;
+            const size_t stride = static_cast<size_t>(fields.EntryStride);
+            out.Size = (rawSize + stride - 1) / stride * stride;
+            if (rawSize > kMaxEntryBytes || out.Size > available)
+            {
+                failure = "entry-extent";
+                return false;
+            }
             const auto textAddress = AddOffset(address, fields.StringOffset);
             if (!textAddress)
             {
@@ -155,14 +338,6 @@ namespace nextdumper::analysis
                 failure = "entry-text-unreadable";
                 return false;
             }
-            const size_t rawSize = static_cast<size_t>(fields.StringOffset) + textBytes;
-            if (rawSize > kMaxEntryBytes)
-            {
-                failure = "entry-extent";
-                return false;
-            }
-            const size_t stride = static_cast<size_t>(fields.EntryStride);
-            out.Size = (rawSize + stride - 1) / stride * stride;
             return true;
         }
 
@@ -342,7 +517,7 @@ namespace nextdumper::analysis
                     break;
                 EntryRead entry;
                 std::string failure;
-                if (!ReadEntry(memory, fields, address, entry, failure))
+                if (!ReadEntry(memory, fields, address, entry, failure, byteLimit - consumed))
                 {
                     out.Failure = "sample-read:" + failure;
                     out.Site = address;
@@ -380,7 +555,14 @@ namespace nextdumper::analysis
                 else
                     ++out.Narrow;
                 consumed += entry.Size;
-                address += entry.Size;
+                const auto next = AddOffset(address, static_cast<int64_t>(entry.Size));
+                if (!next)
+                {
+                    out.Failure = "sample-overflow";
+                    out.Site = address;
+                    return false;
+                }
+                address = *next;
             }
             return true;
         }
@@ -388,7 +570,9 @@ namespace nextdumper::analysis
         bool ReadBlockPointer(const MemoryView &memory, uintptr_t blocksAddress, uint64_t index,
                               uintptr_t &out)
         {
-            const auto slot = AddOffset(blocksAddress, static_cast<int64_t>(index) * static_cast<int64_t>(sizeof(uintptr_t)));
+            if (index > static_cast<uint64_t>(INT64_MAX) / sizeof(uintptr_t))
+                return false;
+            const auto slot = AddOffset(blocksAddress, static_cast<int64_t>(index * sizeof(uintptr_t)));
             return slot && ReadExact(memory, *slot, &out, sizeof(out)) && out != 0 &&
                    memory.IsReadable(out, sizeof(uint16_t));
         }
@@ -423,7 +607,7 @@ namespace nextdumper::analysis
             return result;
         }
 
-        std::optional<BoundaryCandidate> DiscoverBoundary(const MemoryView &memory, uintptr_t root,
+        std::optional<BoundaryCandidate> DiscoverBoundary(const ValidationMemoryView &memory, uintptr_t root,
                                                           uintptr_t blocksAddress,
                                                           const NamePoolFields &fields,
                                                           uint64_t blockSize, uint64_t maxBlocks,
@@ -431,8 +615,6 @@ namespace nextdumper::analysis
                                                           const NameTextCodec &decoder)
         {
             const int32_t standardOffset = fields.BlocksOffset - 8;
-            if (standardOffset < 0)
-                return std::nullopt;
             const uint32_t stride = static_cast<uint32_t>(fields.EntryStride);
             std::vector<BoundaryCandidate> best;
             int bestScore = -1;
@@ -450,7 +632,7 @@ namespace nextdumper::analysis
                     return false;
                 EntryRead entry;
                 std::string failure;
-                if (!ReadEntry(memory, fields, currentBlock, entry, failure))
+                if (!ReadEntry(memory, fields, currentBlock, entry, failure, cursor))
                     return false;
                 if (entry.Length != 0)
                 {
@@ -496,13 +678,21 @@ namespace nextdumper::analysis
 
             // 商业构建可能把边界移到根对象前后；先扫根前 4KB，再扫 Blocks 数组及尾部
             for (int32_t offset = -0x1000; offset <= -4; offset += 4)
+            {
+                if (memory.Stopped())
+                    return std::nullopt;
                 tryOffset(offset);
+            }
             const int64_t windowEnd = std::min<int64_t>(
                 static_cast<int64_t>(fields.BlocksOffset) +
                     static_cast<int64_t>(maxBlocks) * static_cast<int64_t>(sizeof(uintptr_t)) + 64,
                 int64_t{1} << 20);
             for (int32_t offset = 0; static_cast<int64_t>(offset) <= windowEnd; offset += 4)
+            {
+                if (memory.Stopped())
+                    return std::nullopt;
                 tryOffset(offset);
+            }
 
             if (best.empty())
                 return std::nullopt;
@@ -520,7 +710,7 @@ namespace nextdumper::analysis
             validation.FailureDetail = std::move(detail);
         }
 
-        bool ValidatePoolAt(const MemoryView &memory, const NameStoreContract &contract, uintptr_t root,
+        bool ValidatePoolAt(ValidationMemoryView &memory, const NameStoreContract &contract, uintptr_t root,
                             const NameValidationOptions &options, NameValidation &validation)
         {
             const NamePoolFields &fields = contract.NamePool;
@@ -556,21 +746,44 @@ namespace nextdumper::analysis
             }
             validation.BlockSize = static_cast<uint32_t>(blockSize);
             validation.LayoutConsistent = true;
+            if (options.MaxSampledBlocks == 0 || options.SamplesPerBlock == 0)
+            {
+                Fail(validation, "sample-budget-empty");
+                return false;
+            }
+
+            uint64_t prefixLimit = blockSize;
+            memory.SetCapture(false);
+            const auto standardBoundary = AddOffset(root, static_cast<int64_t>(fields.BlocksOffset) - 8);
+            std::array<uint32_t, 2> initialBoundary{};
+            if (standardBoundary && memory.ReadFreshBytes(*standardBoundary, initialBoundary.data(), sizeof(initialBoundary)).Ok() &&
+                initialBoundary[0] == 0 && initialBoundary[1] > 0 && initialBoundary[1] <= blockSize &&
+                initialBoundary[1] % static_cast<uint32_t>(fields.EntryStride) == 0)
+                prefixLimit = initialBoundary[1];
 
             std::vector<WalkedEntry> walked;
             uintptr_t prefixAddress = block0;
             uintptr_t entryAddress = block0;
             uint64_t consumed = 0;
-            for (size_t index = 0; index < kMaxKnownWalk && consumed < blockSize; ++index)
+            // 最小已知名前缀用于恢复解码器；边界确认后再把这些字节纳入必需证据。
+            for (size_t index = 0; index < kMinKnownMatches && consumed < prefixLimit; ++index)
             {
                 EntryRead entry;
                 std::string failure;
-                if (!ReadEntry(memory, fields, prefixAddress, entry, failure))
-                    break;
+                if (!ReadEntry(memory, fields, prefixAddress, entry, failure, prefixLimit - consumed))
+                {
+                    if (failure == "entry-header-unreadable" || failure == "entry-text-unreadable")
+                        memory.MarkRequiredReadFailed();
+                    Fail(validation, "known-prefix:" + failure);
+                    return false;
+                }
                 if (entry.Length == 0)
                     break;
-                if (entry.Size == 0 || entry.Size > blockSize - consumed)
-                    break;
+                if (entry.Size == 0 || entry.Size > prefixLimit - consumed)
+                {
+                    Fail(validation, "known-prefix-extent");
+                    return false;
+                }
                 if (index == 0)
                     validation.FirstEntryHex = HexBytes(entry.Text);
                 WalkedEntry item;
@@ -580,7 +793,13 @@ namespace nextdumper::analysis
                 const size_t size = item.Entry.Size;
                 walked.push_back(std::move(item));
                 consumed += size;
-                prefixAddress += size;
+                const auto next = AddOffset(prefixAddress, static_cast<int64_t>(size));
+                if (!next)
+                {
+                    Fail(validation, "known-prefix-overflow");
+                    return false;
+                }
+                prefixAddress = *next;
             }
             if (walked.empty())
             {
@@ -633,6 +852,7 @@ namespace nextdumper::analysis
             const NameTextCodec &decoder = *validation.Decoder;
             entryAddress = prefixAddress;
 
+            memory.SetCapture(false);
             const size_t allocated = ScanAllocatedBlocks(memory, *blocksAddress, maxBlocks);
             if (allocated == 0)
             {
@@ -643,10 +863,42 @@ namespace nextdumper::analysis
             const std::optional<BoundaryCandidate> boundary =
                 DiscoverBoundary(memory, root, *blocksAddress, fields, blockSize, maxBlocks,
                                  consumed, allocated, decoder);
+            memory.SetCapture(true);
+            for (const WalkedEntry &walk : walked)
+            {
+                const auto header = AddOffset(walk.Address, fields.HeaderOffset);
+                const auto text = AddOffset(walk.Address, fields.StringOffset);
+                if (!header || !text)
+                {
+                    Fail(validation, "known-prefix-overflow");
+                    return false;
+                }
+                memory.CaptureBytes(*header, &walk.Entry.Header, sizeof(walk.Entry.Header));
+                memory.CaptureBytes(*text, walk.Entry.Text.data(), walk.Entry.Text.size());
+            }
 
             SampleOutcome block0Samples;
             if (boundary)
             {
+                const auto boundaryAddress = AddOffset(root, boundary->Offset);
+                std::array<uint32_t, 2> observed{};
+                if (!boundaryAddress || !memory.ReadFreshBytes(*boundaryAddress, observed.data(), sizeof(observed)).Ok())
+                {
+                    Fail(validation, "publication-boundary-unreadable");
+                    return false;
+                }
+                if (observed[0] != boundary->CurrentBlock || observed[1] != boundary->ByteCursor)
+                {
+                    validation.SnapshotChanged = true;
+                    Fail(validation, "publication-boundary-changed");
+                    return false;
+                }
+                uintptr_t currentPointer = 0;
+                if (!ReadBlockPointer(memory, *blocksAddress, observed[0], currentPointer))
+                {
+                    Fail(validation, "published-block-unreadable");
+                    return false;
+                }
                 validation.BoundaryReadable = true;
                 validation.CurrentBlock = boundary->CurrentBlock;
                 validation.ByteCursor = boundary->ByteCursor;
@@ -673,7 +925,7 @@ namespace nextdumper::analysis
                 }
 
                 std::vector<uint32_t> blocks;
-                const size_t cap = std::max<size_t>(1, options.MaxSampledBlocks);
+                const size_t cap = std::min(options.MaxSampledBlocks, kMaxBlockScan);
                 if (validation.CurrentBlock <= cap)
                 {
                     for (uint32_t block = 1; block <= validation.CurrentBlock; ++block)
@@ -713,6 +965,7 @@ namespace nextdumper::analysis
             else
             {
                 // 无发布边界时不读取额外块，避免把未初始化条目误判为布局失败
+                memory.SetCapture(false);
                 validation.BoundaryDetail = "unavailable" + DumpWords(memory, root, fields.BlocksOffset);
                 const auto dumpTail = [&](uint64_t slots, const char *label)
                 {
@@ -728,6 +981,7 @@ namespace nextdumper::analysis
                 dumpTail(std::min<uint64_t>(maxBlocks, 8192), "tail8k");
                 if (maxBlocks > 8192)
                     dumpTail(maxBlocks, "tailmax");
+                memory.SetCapture(true);
             }
             validation.Block0Samples = block0Samples.Tested;
             validation.Block0Valid = block0Samples.Valid;
@@ -760,22 +1014,33 @@ namespace nextdumper::analysis
                    memory.IsReadable(chunk, stride);
         }
 
-        std::optional<WalkedEntry> ReadArrayEntry(const MemoryView &memory, const NameArrayFields &fields,
+        std::optional<WalkedEntry> ReadArrayEntry(ValidationMemoryView &memory, const NameArrayFields &fields,
                                                   uintptr_t chunk, uint64_t chunkIndex, uint64_t withinChunk,
                                                   NameValidation &validation)
         {
             const uint64_t slotOffset = withinChunk * static_cast<uint64_t>(fields.SlotStride);
             uintptr_t address = 0;
-            if (!ReadArrayBytes(memory, chunk, slotOffset, &address, sizeof(address)) || address == 0)
+            if (!ReadArrayBytes(memory, chunk, slotOffset, &address, sizeof(address)))
+            {
+                Fail(validation, "array-slot-unreadable");
+                return std::nullopt;
+            }
+            if (address == 0)
                 return std::nullopt;
 
             uint32_t raw = 0;
             if (!ReadArrayBytes(memory, address, static_cast<uint64_t>(fields.EntryIndexOffset), &raw, sizeof(raw)))
+            {
+                Fail(validation, "array-entry-index-unreadable");
                 return std::nullopt;
+            }
             ++validation.ElementIndexTested;
             const uint64_t expected = (chunkIndex << fields.ChunkShift) + withinChunk;
             if ((raw >> 1) != expected)
+            {
+                Fail(validation, "array-element-index");
                 return std::nullopt;
+            }
             ++validation.ElementIndexMatched;
 
             WalkedEntry walked;
@@ -794,9 +1059,25 @@ namespace nextdumper::analysis
             bool terminated = false;
             while (!terminated && read < textCapacity)
             {
-                const size_t want = std::min(kTextWindow, textCapacity - read);
-                if (!ReadArrayBytes(memory, address, stringOffset + read, text.data() + read, want))
+                size_t want = std::min(kTextWindow, textCapacity - read);
+                const auto textAddress = AddOffset(address, static_cast<int64_t>(stringOffset + read));
+                if (!textAddress)
+                {
+                    Fail(validation, "array-text-overflow");
                     return std::nullopt;
+                }
+                while (want >= width && !memory.IsReadable(*textAddress, want))
+                    want = (want / 2) / width * width;
+                memory.SetCapture(false);
+                const bool readable = want >= width &&
+                                      ReadArrayBytes(memory, address, stringOffset + read, text.data() + read, want);
+                memory.SetCapture(true);
+                if (!readable)
+                {
+                    memory.MarkRequiredReadFailed();
+                    Fail(validation, "array-text-unreadable");
+                    return std::nullopt;
+                }
                 for (size_t position = read; position < read + want; position += width)
                 {
                     if (text[position] == 0 && (!entry.Wide || text[position + 1] == 0))
@@ -809,7 +1090,17 @@ namespace nextdumper::analysis
                 read += want;
             }
             if (!terminated)
+            {
+                Fail(validation, "array-text-unterminated");
                 return std::nullopt;
+            }
+            const auto stringAddress = AddOffset(address, static_cast<int64_t>(stringOffset));
+            if (!stringAddress)
+            {
+                Fail(validation, "array-text-overflow");
+                return std::nullopt;
+            }
+            memory.CaptureBytes(*stringAddress, text.data(), (length + 1) * width);
             entry.Length = length;
             entry.Text.assign(text.data(), text.data() + length * width);
             entry.Size = stringOffset + length * width;
@@ -828,7 +1119,7 @@ namespace nextdumper::analysis
             return true;
         }
 
-        bool ValidateArrayAt(const MemoryView &memory, const NameArrayFields &fields, uintptr_t root,
+        bool ValidateArrayAt(ValidationMemoryView &memory, const NameArrayFields &fields, uintptr_t root,
                              const NameValidationOptions &options, NameValidation &validation)
         {
             validation.Root = root;
@@ -862,6 +1153,11 @@ namespace nextdumper::analysis
             const uint64_t slotCount = uint64_t{1} << fields.ChunkShift;
             validation.BlockSize = static_cast<uint32_t>(std::min<uint64_t>(slotCount * stride, UINT32_MAX));
             validation.LayoutConsistent = true;
+            if (options.MaxSampledEntries == 0 || options.MaxSampledBlocks == 0 || options.SamplesPerBlock == 0)
+            {
+                Fail(validation, "sample-budget-empty");
+                return false;
+            }
 
             std::vector<WalkedEntry> walked;
             const uint64_t knownLimit = std::min<uint64_t>({slotCount, kMaxKnownWalk, 2048});
@@ -869,7 +1165,11 @@ namespace nextdumper::analysis
             {
                 auto entry = ReadArrayEntry(memory, fields, chunk0, 0, slot, validation);
                 if (!entry)
+                {
+                    if (!validation.Failure.empty())
+                        return false;
                     break;
+                }
                 walked.push_back(std::move(*entry));
             }
             if (walked.empty())
@@ -939,23 +1239,38 @@ namespace nextdumper::analysis
             for (uint64_t chunkIndex = 1; chunkIndex <= lastChunk; ++chunkIndex)
             {
                 uintptr_t chunk = 0;
-                if (!ReadArrayBytes(memory, *chunksAddress, chunkIndex * sizeof(uintptr_t), &chunk, sizeof(chunk)) ||
-                    !ArrayChunkReadable(memory, chunk, stride))
+                if (!ReadArrayBytes(memory, *chunksAddress, chunkIndex * sizeof(uintptr_t), &chunk, sizeof(chunk)))
+                {
+                    Fail(validation, "array-chunk-pointer-unreadable");
+                    return false;
+                }
+                if (chunk == 0)
                     break;
+                if (!ArrayChunkReadable(memory, chunk, stride))
+                {
+                    Fail(validation, "array-chunk-unreadable");
+                    return false;
+                }
                 ++validation.AllocatedBlocks;
                 const size_t sampleCount = std::min(perChunk, remainingSamples);
+                if (sampleCount == 0)
+                {
+                    Fail(validation, "sample-budget-empty");
+                    return false;
+                }
+                size_t sampled = 0;
                 for (size_t slot = 0; slot < sampleCount; ++slot)
                 {
-                    uintptr_t entryAddress = 0;
-                    if (!ReadArrayBytes(memory, chunk, slot * stride, &entryAddress, sizeof(entryAddress)) ||
-                        entryAddress == 0)
+                    const auto entry = ReadArrayEntry(memory, fields, chunk, chunkIndex, slot, validation);
+                    if (!entry)
                     {
-                        // 末尾块只填满一部分，空槽是合法状态而非布局失败
+                        if (!validation.Failure.empty())
+                            return false;
                         break;
                     }
                     ++validation.HighBlockSamples;
-                    const auto entry = ReadArrayEntry(memory, fields, chunk, chunkIndex, slot, validation);
-                    if (!entry || !DecodeArraySample(entry->Entry, decoder, validation))
+                    ++sampled;
+                    if (!DecodeArraySample(entry->Entry, decoder, validation))
                     {
                         Fail(validation, "sample-consistency",
                              "chunk=" + std::to_string(chunkIndex) + " site=" + common::Hex(chunk) +
@@ -964,7 +1279,17 @@ namespace nextdumper::analysis
                     }
                     ++validation.HighBlockValid;
                 }
-                remainingSamples -= sampleCount;
+                remainingSamples -= sampled;
+                if (sampled == 0 || remainingSamples == 0)
+                    break;
+            }
+            if (validation.Block0Samples == 0 || validation.Block0Samples != validation.Block0Valid ||
+                validation.HighBlockSamples != validation.HighBlockValid ||
+                (validation.AllocatedBlocks > 1 && validation.HighBlockSamples == 0) ||
+                validation.ElementIndexTested == 0 || validation.ElementIndexTested != validation.ElementIndexMatched)
+            {
+                Fail(validation, "sample-consistency");
+                return false;
             }
             validation.DecoderValidated = true;
             validation.LayoutDetail = "family=array chunks=" + std::to_string(validation.AllocatedBlocks) +
@@ -972,15 +1297,64 @@ namespace nextdumper::analysis
             return true;
         }
 
-        bool ValidateAt(const MemoryView &memory, const NameStoreContract &contract, uintptr_t root,
+        bool ValidateAt(ValidationMemoryView &memory, const NameStoreContract &contract, uintptr_t root,
                         const NameValidationOptions &options, NameValidation &validation)
         {
             validation.Family = contract.Family;
+            validation.Root = root;
+            if (root == 0 || !memory.IsInitialized())
+            {
+                Fail(validation, root == 0 ? "root-unresolved" : "memory-uninitialized");
+                return false;
+            }
             return contract.Family == NameStoreFamily::Pool
                        ? ValidatePoolAt(memory, contract, root, options, validation)
                        : ValidateArrayAt(memory, contract.NameArray, root, options, validation);
         }
+
+        void FinishValidation(NameValidation &validation, ValidationReadState &state, bool complete)
+        {
+            validation.AddressSpaceChanged = state.AddressSpaceChanged ||
+                                             state.Memory.AddressSpaceGeneration() != state.Generation;
+            validation.SnapshotChanged = validation.SnapshotChanged || state.SnapshotChanged;
+            validation.ReadBudgetExhausted = state.BudgetExhausted;
+            validation.ReadOperations = state.Operations;
+            validation.ReadBytes = state.Bytes;
+            validation.ReadFailures = state.Failures;
+            validation.EvidenceComplete = complete && !validation.AddressSpaceChanged &&
+                                          !validation.SnapshotChanged && !validation.ReadBudgetExhausted;
+            if (validation.AddressSpaceChanged)
+                Fail(validation, "address-space-changed");
+            else if (validation.ReadBudgetExhausted)
+                Fail(validation, "read-budget-exhausted");
+            else if (validation.SnapshotChanged)
+                Fail(validation, "snapshot-changed");
+            else if (state.SnapshotReadFailed)
+                Fail(validation, "snapshot-unreadable");
+            else if (validation.RootAmbiguous)
+                Fail(validation, "root-ambiguous");
+            else if (!validation.EvidenceComplete && validation.Failure.empty())
+                Fail(validation, "validation-incomplete");
+        }
     } // namespace
+
+    NameValidation ValidateNameStoreAt(const MemoryView &memory, const NameStoreContract &contract,
+                                       uintptr_t root, size_t contractIndex, const NameValidationOptions &options)
+    {
+        NameValidation result;
+        result.ContractIndex = contractIndex;
+        result.Family = contract.Family;
+        result.AttemptedRoots = 1;
+        ValidationReadState state(memory, options);
+        ValidationMemoryView view(state);
+        bool complete = ValidateAt(view, contract, root, options, result);
+        result.SnapshotChanged = result.SnapshotChanged || view.SnapshotChanged();
+        complete = complete && !view.RequiredReadFailed() && !result.SnapshotChanged;
+        if (complete)
+            complete = VerifySnapshot(state, view.TakeReads());
+        FinishValidation(result, state, complete);
+        return result;
+    }
 
     NameValidation ValidateNameStore(const MemoryView &memory, const NameStoreContract &contract,
                                      size_t contractIndex, const NameValidationOptions &options)
@@ -990,53 +1364,93 @@ namespace nextdumper::analysis
         result.Family = contract.Family;
 
         std::vector<uintptr_t> roots;
-        const auto addRoot = [&roots](uintptr_t value)
+        bool rootOverflow = false;
+        const auto addRoot = [&](uintptr_t value)
         {
-            if (value != 0 && std::find(roots.begin(), roots.end(), value) == roots.end())
+            if (value == 0 || std::find(roots.begin(), roots.end(), value) != roots.end())
+                return;
+            if (roots.size() >= options.MaxRootCandidates)
+                rootOverflow = true;
+            else
                 roots.push_back(value);
         };
         addRoot(contract.Root);
         for (const uintptr_t hint : options.RootHints)
+        {
             addRoot(hint);
+            if (rootOverflow)
+                break;
+        }
         const size_t directRoots = roots.size();
         const int32_t tableOffset = contract.Family == NameStoreFamily::Pool ? contract.NamePool.BlocksOffset
                                                                              : contract.NameArray.ChunksOffset;
-        if (tableOffset > 0)
+        if (tableOffset > 0 && !rootOverflow)
         {
             for (size_t index = 0; index < directRoots; ++index)
             {
                 const auto root = AddOffset(roots[index], -static_cast<int64_t>(tableOffset));
                 if (root)
                     addRoot(*root);
+                if (rootOverflow)
+                    break;
             }
         }
         if (roots.empty())
         {
-            Fail(result, "root-unresolved");
+            Fail(result, rootOverflow ? "root-limit" : "root-unresolved");
             return result;
         }
 
+        ValidationReadState state(memory, options);
+        std::vector<SnapshotRead> reads;
+        bool validated = false;
+        bool ambiguous = false;
+        bool candidateIncomplete = false;
+        size_t attempted = 0;
         int bestScore = -1;
         for (const uintptr_t root : roots)
         {
+            if (state.BudgetExhausted || state.AddressSpaceChanged)
+                break;
             NameValidation attempt;
             attempt.ContractIndex = contractIndex;
-            if (ValidateAt(memory, contract, root, options, attempt))
+            ValidationMemoryView view(state);
+            ++attempted;
+            const bool accepted = ValidateAt(view, contract, root, options, attempt);
+            attempt.SnapshotChanged = attempt.SnapshotChanged || view.SnapshotChanged();
+            state.SnapshotChanged = state.SnapshotChanged || attempt.SnapshotChanged;
+            candidateIncomplete = candidateIncomplete ||
+                                  (attempt.LayoutConsistent && (view.RequiredReadFailed() || attempt.SnapshotChanged));
+            if (accepted && !view.RequiredReadFailed() && !attempt.SnapshotChanged)
             {
-                attempt.AttemptedRoots = roots.size();
-                return attempt;
+                auto evidence = view.TakeReads();
+                reads.insert(reads.end(), std::make_move_iterator(evidence.begin()),
+                             std::make_move_iterator(evidence.end()));
+                if (!validated)
+                    result = std::move(attempt);
+                else if (result.BlocksAddress != attempt.BlocksAddress)
+                    ambiguous = true;
+                validated = true;
+                continue;
             }
             const int score = (attempt.LayoutConsistent ? 8 : 0) + (attempt.BoundaryReadable ? 4 : 0) +
                               (attempt.RootUsable ? 2 : 0) + static_cast<int>(attempt.KnownMatched);
-            if (score > bestScore)
+            if (!validated && score > bestScore)
             {
                 bestScore = score;
                 result = std::move(attempt);
             }
         }
-        result.AttemptedRoots = roots.size();
-        if (result.Failure.empty())
+        result.AttemptedRoots = attempted;
+        result.RootAmbiguous = ambiguous;
+        bool complete = validated && !candidateIncomplete && !rootOverflow && attempted == roots.size();
+        if (complete)
+            complete = VerifySnapshot(state, reads);
+        if (rootOverflow)
+            Fail(result, "root-limit");
+        else if (!validated && result.Failure.empty())
             Fail(result, "validation-failed");
+        FinishValidation(result, state, complete);
         return result;
     }
 } // namespace nextdumper::analysis
