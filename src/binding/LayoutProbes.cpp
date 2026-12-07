@@ -412,7 +412,8 @@ namespace nextdumper::binding
         }
 
         std::string none;
-        if (!ReadEntry(entry0, layout, decode, none) || none != "None")
+        if (layout.kind == NameContainerKind::Array &&
+            (!ReadEntry(entry0, layout, decode, none) || none != "None"))
         {
             report.failures.push_back("name entry zero did not decode to None");
             return report;
@@ -422,20 +423,54 @@ namespace nextdumper::binding
         report.valid = 1;
         report.confidence = 1.0;
         report.accepted = true;
-        report.evidence.push_back("name entry zero decoded to None");
+        if (layout.kind == NameContainerKind::Array)
+            report.evidence.push_back("name entry zero decoded to None");
         if (layout.kind == NameContainerKind::Pool)
         {
             uintptr_t entry = entry0;
             size_t consumed = 0;
             int knownNames = 0;
             const char *stopReason = "sample-limit";
-            const size_t blockSize = (size_t{1} << layout.pool.blocksBit) * static_cast<size_t>(layout.pool.entryStride);
+            const uint32_t entriesPerBlock = uint32_t{1} << layout.pool.blocksBit;
+            if (entriesPerBlock > std::numeric_limits<size_t>::max() / static_cast<size_t>(layout.pool.entryStride))
+            {
+                report.accepted = false;
+                report.failures.push_back("name pool block size overflows");
+                return report;
+            }
+            const size_t blockSize = static_cast<size_t>(entriesPerBlock) * static_cast<size_t>(layout.pool.entryStride);
+            const uint64_t blockIndexLimit = uint64_t{1} << (31 - layout.pool.blocksBit);
+            const auto addresses = layout.pool.Locate(root);
+            std::array<uint32_t, 2> boundary{};
+            size_t publishedBytes = blockSize;
+            if (layout.pool.HasPublicationBoundary())
+            {
+                if (!addresses ||
+                    !memory_.ReadFreshBytes(addresses->currentBlock, &boundary[0], sizeof(boundary[0])).Ok() ||
+                    !memory_.ReadFreshBytes(addresses->byteCursor, &boundary[1], sizeof(boundary[1])).Ok() ||
+                    boundary[0] >= blockIndexLimit || boundary[1] > blockSize ||
+                    boundary[1] % static_cast<uint32_t>(layout.pool.entryStride) != 0)
+                {
+                    report.accepted = false;
+                    report.failures.push_back("name pool publication boundary is invalid or unreadable");
+                    return report;
+                }
+                if (boundary[0] == 0)
+                    publishedBytes = boundary[1];
+            }
             constexpr auto &known = ::nextdumper::common::kUeHardcodedNames;
             report.accepted = false;
             report.tested = 0;
             report.valid = 0;
             for (int sample = 0; sample < 16; ++sample)
             {
+                if (consumed >= publishedBytes ||
+                    static_cast<size_t>(layout.pool.entryHeaderOffset) > publishedBytes - consumed ||
+                    sizeof(uint16_t) > publishedBytes - consumed - static_cast<size_t>(layout.pool.entryHeaderOffset))
+                {
+                    stopReason = "published-boundary";
+                    break;
+                }
                 ++report.tested;
                 const auto headerAddress = Add(entry, static_cast<uintptr_t>(layout.pool.entryHeaderOffset));
                 uint16_t header = 0;
@@ -455,13 +490,14 @@ namespace nextdumper::binding
                 const size_t extent = static_cast<size_t>(layout.pool.entryStringOffset) + length * width;
                 const size_t stride = static_cast<size_t>(layout.pool.entryStride);
                 const size_t advance = (extent + stride - 1) / stride * stride;
-                if (consumed > blockSize || advance > blockSize - consumed)
+                if (advance > publishedBytes - consumed)
                 {
                     stopReason = "block-boundary";
                     break;
                 }
                 std::string text;
                 if (!ReadEntry(entry, layout, decode, text) || text.empty() ||
+                    (sample == 0 && text != "None") ||
                     !std::all_of(text.begin(), text.end(), [](unsigned char c)
                                  { return c >= 0x20 && c <= 0x7E; }))
                 {
@@ -483,19 +519,20 @@ namespace nextdumper::binding
             report.accepted = report.valid >= 8 && knownNames >= 3 && report.confidence == 1.0;
             if (report.accepted && layout.pool.HasPublicationBoundary())
             {
-                const auto addresses = layout.pool.Locate(root);
                 uint32_t current = 0;
                 uint32_t cursor = 0;
                 const bool readable = addresses && memory_.ReadFreshBytes(addresses->currentBlock, &current, sizeof(current)).Ok() &&
                                       memory_.ReadFreshBytes(addresses->byteCursor, &cursor, sizeof(cursor)).Ok();
-                report.accepted = readable && current < 8192 && cursor <= blockSize &&
+                report.accepted = readable && current == boundary[0] && cursor == boundary[1] &&
+                                  static_cast<uint64_t>(current) < blockIndexLimit && cursor <= blockSize &&
                                   cursor % static_cast<uint32_t>(layout.pool.entryStride) == 0 &&
                                   (current != 0 || cursor >= consumed);
                 uintptr_t publishedBlock = 0;
                 if (report.accepted)
                 {
-                    const auto table = Add(root, static_cast<uintptr_t>(layout.pool.blocksOffset));
-                    const auto slot = table ? Add(*table, static_cast<uintptr_t>(current) * sizeof(uintptr_t)) : std::nullopt;
+                    const auto slot = addresses ? Scaled(addresses->blocks, static_cast<int32_t>(current),
+                                                         static_cast<int32_t>(sizeof(uintptr_t)))
+                                                : std::nullopt;
                     report.accepted = slot && memory_.ReadFreshBytes(*slot, &publishedBlock, sizeof(publishedBlock)).Ok();
                     if (report.accepted)
                     {

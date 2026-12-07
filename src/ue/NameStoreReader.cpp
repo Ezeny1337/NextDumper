@@ -89,9 +89,15 @@ namespace nextdumper::ue
             const NameArrayLayout &array = layout_.array;
             if (array.elementsPerChunk <= 0)
                 return std::nullopt;
+            if (array.numElementsOffset >= 0)
+            {
+                const auto countAddress = AddOffset(root_, static_cast<uintptr_t>(array.numElementsOffset));
+                int32_t count = 0;
+                if (!countAddress || !memory_.ReadFreshBytes(*countAddress, &count, sizeof(count)).Ok() ||
+                    count < 0 || index >= count)
+                    return std::nullopt;
+            }
             const int32_t chunkIndex = index / array.elementsPerChunk;
-            if (chunkIndex >= 128)
-                return std::nullopt;
             const int32_t withinChunk = index % array.elementsPerChunk;
             const auto chunksAddress = AddOffset(root_, static_cast<uintptr_t>(array.chunksOffset));
             if (!chunksAddress)
@@ -112,15 +118,28 @@ namespace nextdumper::ue
             if (!rawEntry)
                 return std::nullopt;
             const uintptr_t entry = decode_.nameEntry(*rawEntry, *entrySlot);
-            return entry != 0 && memory_.IsReadable(entry, sizeof(uint32_t)) ? std::optional<EntryLocation>({entry, 2048}) : std::nullopt;
+            const auto indexAddress = AddOffset(entry, static_cast<uintptr_t>(array.entryIndexOffset));
+            uint32_t rawIndex = 0;
+            if (entry == 0 || !indexAddress || !memory_.ReadFreshBytes(*indexAddress, &rawIndex, sizeof(rawIndex)).Ok() ||
+                (decode_.nameEntryIndex(rawIndex, *indexAddress) >> 1) != static_cast<uint32_t>(index))
+                return std::nullopt;
+            return EntryLocation{entry, 2048};
         }
 
         const NamePoolLayout &pool = layout_.pool;
-        const int32_t blockIndex = index >> pool.blocksBit;
-        if (blockIndex >= 8192)
+        if (pool.blocksBit <= 0 || pool.blocksBit > 31 || pool.entryStride <= 0)
             return std::nullopt;
-        const int32_t entryIndex = index & ((1 << pool.blocksBit) - 1);
-        const size_t blockSize = (size_t{1} << pool.blocksBit) * static_cast<size_t>(pool.entryStride);
+        const uint32_t stable = static_cast<uint32_t>(index);
+        const uint32_t entriesPerBlock = uint32_t{1} << pool.blocksBit;
+        const int32_t blockIndex = static_cast<int32_t>(stable >> pool.blocksBit);
+        const int32_t entryIndex = static_cast<int32_t>(stable & (entriesPerBlock - 1u));
+        const uint64_t blockIndexLimit = pool.HasPublicationBoundary() ? uint64_t{1} << (31 - pool.blocksBit) : 8192;
+        if (static_cast<uint64_t>(blockIndex) >= blockIndexLimit ||
+            entriesPerBlock > std::numeric_limits<size_t>::max() / static_cast<size_t>(pool.entryStride))
+            return std::nullopt;
+        const size_t blockSize = static_cast<size_t>(entriesPerBlock) * static_cast<size_t>(pool.entryStride);
+        if (blockSize > std::numeric_limits<uint32_t>::max())
+            return std::nullopt;
         const size_t offset = static_cast<size_t>(entryIndex) * static_cast<size_t>(pool.entryStride);
         const auto addresses = pool.Locate(root_);
         if (!addresses)
@@ -134,19 +153,23 @@ namespace nextdumper::ue
                 currentBlock_.reset();
                 boundaryGeneration_ = generation;
             }
-            // 该名称池仅以追加方式新增名称
-            // 在出现需要扩展边界的新名称之前，应复用 published 内存边界
+            // 缓存余量不足最大受支持条目时先重读发布边界，避免旧 cursor 截断新条目
+            const size_t maxEntryBytes = static_cast<size_t>(pool.entryStringOffset) + 2u * 1024u;
             if (!currentBlock_ || static_cast<uint32_t>(blockIndex) > *currentBlock_ ||
-                (static_cast<uint32_t>(blockIndex) == *currentBlock_ && offset >= byteCursor_))
+                (static_cast<uint32_t>(blockIndex) == *currentBlock_ &&
+                 (offset >= byteCursor_ || maxEntryBytes > byteCursor_ - offset)))
             {
                 uint32_t current = 0;
                 uint32_t cursor = static_cast<uint32_t>(blockSize);
                 const std::array<memory::ReadRequest, 2> requests{{{addresses->currentBlock, &current, sizeof(current)}, {addresses->byteCursor, &cursor, sizeof(cursor)}}};
                 std::array<memory::ReadResult, 2> reads{};
                 if (!memory_.ReadBatch(requests, reads, true) || !reads[0].Ok() || !reads[1].Ok() ||
-                    current >= 8192 || cursor > blockSize ||
+                    static_cast<uint64_t>(current) >= blockIndexLimit || cursor > blockSize ||
                     cursor % static_cast<uint32_t>(pool.entryStride) != 0)
+                {
+                    currentBlock_.reset();
                     return std::nullopt;
+                }
                 currentBlock_ = current;
                 byteCursor_ = cursor;
             }
@@ -219,7 +242,8 @@ namespace nextdumper::ue
         return result;
     }
 
-    std::optional<std::string> NameStoreReader::ReadEntry(uintptr_t entry, size_t depth, size_t available) const
+    std::optional<std::string> NameStoreReader::ReadEntry(uintptr_t entry, size_t depth, size_t available,
+                                                          int32_t expectedIndex) const
     {
         if (entry == 0 || depth >= 32)
             return std::nullopt;
@@ -230,9 +254,11 @@ namespace nextdumper::ue
             uint32_t rawIndex = 0;
             const auto indexAddress = AddOffset(entry, static_cast<uintptr_t>(array.entryIndexOffset));
             const auto stringAddress = AddOffset(entry, static_cast<uintptr_t>(array.entryStringOffset));
-            if (!indexAddress || !stringAddress || !memory_.Read(*indexAddress, rawIndex))
+            if (!indexAddress || !stringAddress || !memory_.ReadFreshBytes(*indexAddress, &rawIndex, sizeof(rawIndex)).Ok())
                 return std::nullopt;
             const uint32_t indexField = decode_.nameEntryIndex(rawIndex, *indexAddress);
+            if (expectedIndex < 0 || (indexField >> 1) != static_cast<uint32_t>(expectedIndex))
+                return std::nullopt;
             const bool wide = (indexField & 1u) != 0;
             if (wide)
                 return ReadUtf16AsUtf8(*stringAddress, 1024);
@@ -243,7 +269,9 @@ namespace nextdumper::ue
         uint16_t rawHeader = 0;
         const auto headerAddress = AddOffset(entry, static_cast<uintptr_t>(pool.entryHeaderOffset));
         const auto stringAddress = AddOffset(entry, static_cast<uintptr_t>(pool.entryStringOffset));
-        if (!headerAddress || !stringAddress || !memory_.Read(*headerAddress, rawHeader))
+        const size_t headerOffset = static_cast<size_t>(pool.entryHeaderOffset);
+        if (headerOffset > available || sizeof(rawHeader) > available - headerOffset ||
+            !headerAddress || !stringAddress || !memory_.Read(*headerAddress, rawHeader))
             return std::nullopt;
         const uint16_t header = decode_.nameHeader(rawHeader, *headerAddress);
         const int32_t length = static_cast<int32_t>(header >> pool.entryLengthShift);
@@ -265,7 +293,7 @@ namespace nextdumper::ue
             const int32_t index = decode_.nameIndex(rawIndex, *indexAddress);
             number = decode_.nameNumber(number, *numberAddress);
             const auto baseEntry = LocateEntry(index);
-            auto base = baseEntry ? ReadEntry(baseEntry->address, depth + 1, baseEntry->available) : std::nullopt;
+            auto base = baseEntry ? ReadEntry(baseEntry->address, depth + 1, baseEntry->available, index) : std::nullopt;
             if (!base)
                 return std::nullopt;
             if (number > 0)
@@ -285,7 +313,7 @@ namespace nextdumper::ue
     std::optional<std::string> NameStoreReader::ReadName(int32_t index) const
     {
         const auto entry = LocateEntry(index);
-        return entry ? ReadEntry(entry->address, 0, entry->available) : std::nullopt;
+        return entry ? ReadEntry(entry->address, 0, entry->available, index) : std::nullopt;
     }
 
     std::optional<std::string> NameStoreReader::ReadFName(uintptr_t fnameAddress) const

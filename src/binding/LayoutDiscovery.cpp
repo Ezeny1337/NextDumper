@@ -1253,9 +1253,15 @@ namespace nextdumper::binding
                                 {
                                     uint32_t block = 0;
                                     uint32_t cursor = 0;
-                                    const size_t blockSize = (size_t{1} << pool.blocksBit) * stride;
-                                    if (memory_.Read(table - 8, block) && memory_.Read(table - 4, cursor) &&
-                                        block < 8192 && cursor <= blockSize && cursor % static_cast<uint32_t>(stride) == 0)
+                                    const uint32_t entriesPerBlock = uint32_t{1} << pool.blocksBit;
+                                    if (entriesPerBlock > std::numeric_limits<size_t>::max() / static_cast<size_t>(stride))
+                                        continue;
+                                    const size_t blockSize = static_cast<size_t>(entriesPerBlock) * static_cast<size_t>(stride);
+                                    const uint64_t blockIndexLimit = uint64_t{1} << (31 - pool.blocksBit);
+                                    if (memory_.ReadFreshBytes(table - 8, &block, sizeof(block)).Ok() &&
+                                        memory_.ReadFreshBytes(table - 4, &cursor, sizeof(cursor)).Ok() &&
+                                        static_cast<uint64_t>(block) < blockIndexLimit && cursor <= blockSize &&
+                                        cursor % static_cast<uint32_t>(stride) == 0)
                                     {
                                         pool.currentBlockFromBlocks = -8;
                                         pool.byteCursorFromBlocks = -4;

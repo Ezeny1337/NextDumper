@@ -574,7 +574,7 @@ namespace nextdumper::analysis
                                          " current_block=" + std::to_string(validation.CurrentBlock) +
                                          " byte_cursor=" + std::to_string(validation.ByteCursor) +
                                          " block_size=" + std::to_string(validation.BlockSize) +
-                                         " allocated_blocks=" + std::to_string(validation.AllocatedBlocks) +
+                                         " published_blocks=" + std::to_string(validation.AllocatedBlocks) +
                                          " boundary=" + (validation.BoundaryReadable ? validation.BoundaryDetail : "unavailable") +
                                          " current_offset=" + std::to_string(validation.CurrentBlockOffset) +
                                          " cursor_offset=" + std::to_string(validation.ByteCursorOffset);
@@ -597,6 +597,8 @@ namespace nextdumper::analysis
                                      " evidence_complete=" + std::to_string(validation.EvidenceComplete) +
                                      " snapshot_changed=" + std::to_string(validation.SnapshotChanged) +
                                      " read_budget_exhausted=" + std::to_string(validation.ReadBudgetExhausted) +
+                                     " resource_limit_reached=" + std::to_string(validation.ResourceLimitReached) +
+                                     " required_read_failed=" + std::to_string(validation.RequiredReadFailed) +
                                      " read_operations=" + std::to_string(validation.ReadOperations) +
                                      " read_bytes=" + std::to_string(validation.ReadBytes) +
                                      " read_failures=" + std::to_string(validation.ReadFailures);
@@ -615,7 +617,7 @@ namespace nextdumper::analysis
                     if (isPool)
                     {
                         if (validation.AllocatedBlocks != 0)
-                            validationMessage += " allocated_blocks=" + std::to_string(validation.AllocatedBlocks);
+                            validationMessage += " published_blocks=" + std::to_string(validation.AllocatedBlocks);
                         if (!validation.BoundaryDetail.empty())
                             validationMessage += " boundary=" + validation.BoundaryDetail;
                         if (validation.CurrentBlockOffset >= 0)
@@ -657,6 +659,11 @@ namespace nextdumper::analysis
                     {
                         dataNameView = NameStoreView::From(result.NameStores[selected]);
                         dataNameView.Root = found->Root;
+                        if (dataNameView.Family == NameStoreFamily::Pool)
+                        {
+                            dataNameView.PublishedBlocks = found->CurrentBlock + 1;
+                            dataNameView.PublishedByteCursor = found->ByteCursor;
+                        }
                         dataNameDecoder = *found->Decoder;
                     }
                 }

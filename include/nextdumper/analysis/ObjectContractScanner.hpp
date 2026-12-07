@@ -38,6 +38,7 @@ namespace nextdumper::analysis
         size_t MaxOuterDepth = 32;
         size_t MaxClassDepth = 8;
         size_t PrefixItems = 32;
+        // 限制每个候选的块指针探测
         size_t MaxChunkPointers = 64;
     };
 

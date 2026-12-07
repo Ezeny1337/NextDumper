@@ -26,6 +26,8 @@ namespace nextdumper::analysis
         uint64_t MaxReadOperations = 1'000'000;
         uint64_t MaxReadBytes = 64ull * 1024 * 1024;
         size_t MaxRootCandidates = 256;
+        // 验证池族发布区间的块指针预算，与可寻址块数分别约束
+        size_t MaxPublishedBlocks = 8192;
     };
 
     struct NameValidation
@@ -46,6 +48,7 @@ namespace nextdumper::analysis
         int32_t CurrentBlockOffset = -1;
         int32_t ByteCursorOffset = -1;
         uint32_t BlockSize = 0;
+        // 池族仅计已验证的发布区间；数组族仅计实际采样到的 chunk
         uint32_t AllocatedBlocks = 0;
         std::string BoundaryDetail;
         size_t KnownMatched = 0;
@@ -70,6 +73,7 @@ namespace nextdumper::analysis
         bool SnapshotChanged = false;
         bool ReadBudgetExhausted = false;
         bool RequiredReadFailed = false;
+        bool ResourceLimitReached = false;
         uint64_t ReadOperations = 0;
         uint64_t ReadBytes = 0;
         uint64_t ReadFailures = 0;
@@ -81,7 +85,7 @@ namespace nextdumper::analysis
         {
             return RootUsable && LayoutConsistent && DecoderValidated && EvidenceComplete &&
                    !RootAmbiguous && !AddressSpaceChanged && !SnapshotChanged && !ReadBudgetExhausted &&
-                   !RequiredReadFailed;
+                   !RequiredReadFailed && !ResourceLimitReached;
         }
 
         [[nodiscard]] bool IsBindable() const

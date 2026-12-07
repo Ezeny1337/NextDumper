@@ -300,7 +300,7 @@ namespace nextdumper::analysis
                 }
                 if (options_.RootWindowBytes < sizeof(uintptr_t) || options_.RootWindowBytes > 4096 ||
                     options_.MaxReferencePaths == 0 || options_.MaxGeometryBlocks == 0 ||
-                    options_.MaxGeometryBlocks > 8192)
+                    options_.MaxGeometryBlocks > UINT32_MAX)
                 {
                     result_.Error = "invalid-name-scan-limits";
                     return std::move(result_);
@@ -1050,8 +1050,10 @@ namespace nextdumper::analysis
                                              : ProbeState::Mismatch;
                         return geometry;
                     }
-                    boundary = a == ProbeState::Match && b == ProbeState::Match && cursor > 0 &&
-                               current < 8192 && cursor <= (knownSize ? extent : kMaxBlockBytes) &&
+                    const uint64_t blockIndexLimit = knownSize ? uint64_t{1} << (31 - fields.BlocksBit)
+                                                               : uint64_t{1} << 31;
+                    boundary = a == ProbeState::Match && b == ProbeState::Match &&
+                               current < blockIndexLimit && cursor <= (knownSize ? extent : kMaxBlockBytes) &&
                                cursor % static_cast<uint32_t>(fields.EntryStride) == 0 &&
                                (current != 0 || cursor >= prefixBytes);
                     if (validation && (!boundary || current != validation->CurrentBlock || cursor != validation->ByteCursor))
@@ -1112,7 +1114,10 @@ namespace nextdumper::analysis
                     spans.emplace(block, *end);
                     geometry.Blocks.push_back(block);
                 }
-                geometry.State = boundary || geometry.Blocks.size() >= 2 ? ProbeState::Match : ProbeState::Unresolved;
+                if (memory_.Stopped() || (boundary && geometry.Blocks.size() != count))
+                    geometry.State = ProbeState::Unknown;
+                else
+                    geometry.State = boundary || geometry.Blocks.size() >= 2 ? ProbeState::Match : ProbeState::Unresolved;
                 return geometry;
             }
 
@@ -1163,7 +1168,7 @@ namespace nextdumper::analysis
             bool ValidationUnknown(const NameValidation &validation) const
             {
                 return validation.RequiredReadFailed || validation.ReadBudgetExhausted ||
-                       validation.AddressSpaceChanged || validation.SnapshotChanged;
+                       validation.AddressSpaceChanged || validation.SnapshotChanged || validation.ResourceLimitReached;
             }
 
             void QueueUnresolved(NameStoreContract contract, size_t tableIndex, bool unknown)
@@ -1222,7 +1227,9 @@ namespace nextdumper::analysis
                 }
                 candidate.StrongShape = candidate.Contract.Family == NameStoreFamily::Array ||
                                         candidate.Storage.State == ProbeState::Match || table.Explicit;
-                candidate.Validation = ValidateNameStoreAt(memory_, candidate.Contract, table.Address, 0);
+                NameValidationOptions validationOptions;
+                validationOptions.MaxPublishedBlocks = options_.MaxGeometryBlocks;
+                candidate.Validation = ValidateNameStoreAt(memory_, candidate.Contract, table.Address, 0, validationOptions);
                 candidate.Accepted = candidate.Validation.IsBindable() && candidate.Validation.Block0 == table.FirstBlock;
                 candidate.Incomplete = ValidationUnknown(candidate.Validation);
                 candidate.Unresolved = candidate.Validation.IsValidated() && !candidate.Validation.IsBindable();
@@ -1252,7 +1259,9 @@ namespace nextdumper::analysis
                     if (!candidate.Accepted)
                         continue;
                     const Table &table = tables_[candidate.TableIndex];
-                    candidate.Validation = ValidateNameStoreAt(memory_, candidate.Contract, table.Address, 0);
+                    NameValidationOptions validationOptions;
+                    validationOptions.MaxPublishedBlocks = options_.MaxGeometryBlocks;
+                    candidate.Validation = ValidateNameStoreAt(memory_, candidate.Contract, table.Address, 0, validationOptions);
                     candidate.Accepted = candidate.Validation.IsBindable() && candidate.Validation.Block0 == table.FirstBlock;
                     candidate.Incomplete = candidate.Incomplete || ValidationUnknown(candidate.Validation);
                     if (candidate.Accepted && candidate.Contract.Family == NameStoreFamily::Pool)

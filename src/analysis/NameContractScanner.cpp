@@ -183,11 +183,14 @@ namespace nextdumper::analysis
             if (left.Family == NameStoreFamily::Array)
                 return left.NameArray == right.NameArray;
 
-            return left.NamePool.BlocksOffset == right.NamePool.BlocksOffset &&
-                   left.NamePool.BlocksBit == right.NamePool.BlocksBit &&
-                   left.NamePool.EntryStride == right.NamePool.EntryStride &&
-                   left.NamePool.HeaderOffset == right.NamePool.HeaderOffset &&
-                   left.NamePool.StringOffset == right.NamePool.StringOffset;
+            const auto &a = left.NamePool;
+            const auto &b = right.NamePool;
+            // 零值表示尚未识别，只允许完整观测替换兼容前缀，不拼接互补的部分证据
+            return a.BlocksOffset == b.BlocksOffset && a.BlocksBit == b.BlocksBit &&
+                   a.EntryStride == b.EntryStride && a.HeaderOffset == b.HeaderOffset &&
+                   a.StringOffset == b.StringOffset &&
+                   (a.LengthShift == 0 || b.LengthShift == 0 || a.LengthShift == b.LengthShift) &&
+                   (a.WideMask == 0 || b.WideMask == 0 || a.WideMask == b.WideMask);
         }
 
         class Scanner

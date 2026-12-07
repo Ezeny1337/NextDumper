@@ -40,7 +40,8 @@ namespace nextdumper::ue
             size_t available = 0;
         };
         [[nodiscard]] std::optional<EntryLocation> LocateEntry(int32_t index) const;
-        [[nodiscard]] std::optional<std::string> ReadEntry(uintptr_t entry, size_t depth, size_t available) const;
+        [[nodiscard]] std::optional<std::string> ReadEntry(uintptr_t entry, size_t depth, size_t available,
+                                                           int32_t expectedIndex) const;
         [[nodiscard]] std::optional<std::string> ReadBytesAsUtf8(uintptr_t address, size_t length) const;
         [[nodiscard]] std::optional<std::string> ReadUtf16AsUtf8(uintptr_t address, size_t length) const;
         [[nodiscard]] std::optional<uintptr_t> ReadPointer(uintptr_t address) const;

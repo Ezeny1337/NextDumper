@@ -182,12 +182,14 @@ namespace nextdumper::analysis
 
             [[nodiscard]] bool Available() const
             {
-                if (view_.Root == 0)
+                if (!view_.Complete())
                     return false;
                 if (view_.Family == NameStoreFamily::Array)
-                    return view_.Array.Complete();
-                return view_.Family == NameStoreFamily::Pool && view_.Pool.Complete() &&
-                       view_.Pool.BlocksBit < 32 && view_.Pool.LengthShift < 16;
+                    return view_.Array.SlotStride >= static_cast<int32_t>(sizeof(uintptr_t));
+                return view_.Family == NameStoreFamily::Pool && view_.Pool.BlocksBit <= 24 &&
+                       view_.Pool.EntryStride <= 64 && view_.Pool.HeaderOffset <= 64 &&
+                       view_.Pool.StringOffset <= 128 && view_.Pool.LengthShift < 16 &&
+                       view_.PublishedBlocks <= (uint64_t{1} << (31 - view_.Pool.BlocksBit));
             }
 
             bool Resolve(int32_t index, std::string &out)
@@ -216,9 +218,18 @@ namespace nextdumper::analysis
             {
                 const NamePoolFields &fields = view_.Pool;
                 const int32_t blockIndex = static_cast<int32_t>(stable >> fields.BlocksBit);
-                if (blockIndex < 0 || blockIndex >= 8192)
+                if (blockIndex < 0 || static_cast<uint32_t>(blockIndex) >= view_.PublishedBlocks)
                     return false;
-                const uint32_t within = stable & ((1u << fields.BlocksBit) - 1u);
+                const uint32_t within = stable & ((uint32_t{1} << fields.BlocksBit) - 1u);
+                const uint64_t blockBytes = (uint64_t{1} << fields.BlocksBit) * fields.EntryStride;
+                const uint64_t publishedBytes = static_cast<uint32_t>(blockIndex) + 1 == view_.PublishedBlocks
+                                                    ? view_.PublishedByteCursor
+                                                    : blockBytes;
+                const uint64_t offset = static_cast<uint64_t>(within) * fields.EntryStride;
+                if (publishedBytes > blockBytes || publishedBytes % static_cast<uint32_t>(fields.EntryStride) != 0 ||
+                    offset >= publishedBytes || static_cast<uint64_t>(fields.HeaderOffset) > publishedBytes - offset ||
+                    sizeof(uint16_t) > publishedBytes - offset - static_cast<uint64_t>(fields.HeaderOffset))
+                    return false;
                 const auto blocks = AddOffset(view_.Root, fields.BlocksOffset);
                 const auto slot = blocks ? AddOffset(*blocks, static_cast<int64_t>(blockIndex) * sizeof(uintptr_t))
                                          : std::nullopt;
@@ -233,7 +244,9 @@ namespace nextdumper::analysis
                     return false;
                 const int32_t length = static_cast<int32_t>(header >> fields.LengthShift);
                 const bool wide = (header & fields.WideMask) != 0;
-                if (length <= 0 || length > 1024 || wide)
+                if (length <= 0 || length > 1024 || wide ||
+                    static_cast<uint64_t>(fields.StringOffset) > publishedBytes - offset ||
+                    static_cast<uint64_t>(length) > publishedBytes - offset - static_cast<uint64_t>(fields.StringOffset))
                     return false;
                 std::vector<uint8_t> text(static_cast<size_t>(length));
                 const auto textAddress = entry ? AddOffset(*entry, fields.StringOffset) : std::nullopt;
@@ -250,8 +263,6 @@ namespace nextdumper::analysis
             {
                 const NameArrayFields &fields = view_.Array;
                 const uint32_t chunkIndex = index >> fields.ChunkShift;
-                if (chunkIndex >= 8192)
-                    return false;
                 const uint32_t within = index & ((1u << fields.ChunkShift) - 1u);
                 const int64_t chunkOffset = fields.ChunksOffset +
                                             static_cast<int64_t>(chunkIndex) * static_cast<int64_t>(sizeof(uintptr_t));
@@ -268,7 +279,7 @@ namespace nextdumper::analysis
                 const auto indexAddress = AddOffset(entry, fields.EntryIndexOffset);
                 uint32_t entryIndex = 0;
                 if (!indexAddress || !ReadExact(memory_, *indexAddress, &entryIndex, sizeof(entryIndex)) ||
-                    (entryIndex & 1u) != 0)
+                    (entryIndex & 1u) != 0 || (entryIndex >> 1) != index)
                     return false;
                 const auto textAddress = AddOffset(entry, fields.StringOffset);
                 if (!textAddress)
@@ -283,7 +294,8 @@ namespace nextdumper::analysis
                 while (!terminated && length < text.size())
                 {
                     const size_t want = std::min(kTextWindow, text.size() - length);
-                    if (!ReadExact(memory_, *textAddress + length, text.data() + length, want))
+                    const auto address = AddOffset(*textAddress, static_cast<int64_t>(length));
+                    if (!address || !ReadExact(memory_, *address, text.data() + length, want))
                         return false;
                     for (size_t position = length; position < length + want; ++position)
                     {

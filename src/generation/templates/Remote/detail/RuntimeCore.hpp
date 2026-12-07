@@ -225,9 +225,10 @@ namespace NextDumper
         if (objects.kind == ObjectArrayKind::Chunked && (objects.elementsPerChunk <= 0 || objects.numChunksOffset < 0))
             return false;
         if (names.kind == NameStoreKind::Pool)
-            return names.blocksOffset >= 0 && names.blocksBit > 0 && names.blocksBit <= 18 &&
+            return names.blocksOffset >= 0 && names.blocksBit > 0 && names.blocksBit <= 24 &&
                    (names.entryStride == 2 || names.entryStride == 4) && names.entryHeaderOffset >= 0 &&
-                   names.poolStringOffset >= names.entryHeaderOffset + 2 && names.entryLengthShift >= 0 &&
+                   names.entryHeaderOffset <= 64 && names.poolStringOffset >= names.entryHeaderOffset + 2 &&
+                   names.poolStringOffset <= 128 && names.entryLengthShift >= 0 &&
                    names.entryLengthShift < 16 && names.entryWideMask != 0;
         if (names.kind != NameStoreKind::Array)
             return false;

@@ -60,8 +60,10 @@ namespace nextdumper::analysis
 
         [[nodiscard]] bool Complete() const
         {
-            return BlocksOffset >= 0 && BlocksBit > 0 && EntryStride > 0 && HeaderOffset >= 0 &&
-                   StringOffset >= HeaderOffset + 2 && LengthShift > 0 && WideMask != 0;
+            return BlocksOffset >= 0 && BlocksOffset <= 4096 && BlocksBit >= 1 && BlocksBit <= 24 &&
+                   EntryStride >= 1 && EntryStride <= 64 && HeaderOffset >= 0 && HeaderOffset <= 64 &&
+                   StringOffset >= HeaderOffset + 2 && StringOffset <= 128 &&
+                   LengthShift >= 1 && LengthShift <= 15 && WideMask != 0;
         }
 
         [[nodiscard]] bool operator==(const NamePoolFields &other) const = default;
@@ -194,18 +196,21 @@ namespace nextdumper::analysis
         }
     };
 
-    // 解析名称所需的全部信息：根地址、族与族内字段；派生自契约，也用于直接指定
+    // 名称解析视图由布局契约与已验证的发布快照共同组成
     struct NameStoreView
     {
         uintptr_t Root = 0;
         NameStoreFamily Family = NameStoreFamily::Pool;
         NamePoolFields Pool;
         NameArrayFields Array;
+        // 池族的已验证发布快照，不包含仅预留但尚未使用的块
+        uint32_t PublishedBlocks = 0;
+        uint32_t PublishedByteCursor = 0;
 
         [[nodiscard]] bool Complete() const
         {
             return Root != 0 &&
-                   (Family == NameStoreFamily::Pool ? Pool.Complete() : Array.Complete());
+                   (Family == NameStoreFamily::Pool ? Pool.Complete() && PublishedBlocks != 0 : Array.Complete());
         }
 
         [[nodiscard]] static NameStoreView From(const NameStoreContract &contract)

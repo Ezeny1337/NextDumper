@@ -277,12 +277,7 @@ namespace nextdumper::analysis
 
         bool FieldsSane(const NamePoolFields &fields)
         {
-            return fields.BlocksOffset >= 0 && fields.BlocksOffset <= 4096 &&
-                   fields.BlocksBit >= 1 && fields.BlocksBit <= 24 &&
-                   fields.EntryStride >= 1 && fields.EntryStride <= 64 &&
-                   fields.HeaderOffset >= 0 && fields.HeaderOffset <= 64 &&
-                   fields.StringOffset >= fields.HeaderOffset + 2 && fields.StringOffset <= 128 &&
-                   fields.LengthShift >= 1 && fields.LengthShift <= 15 && fields.WideMask != 0;
+            return fields.Complete();
         }
 
         bool ReadEntry(const MemoryView &memory, const NamePoolFields &fields, uintptr_t address,
@@ -577,20 +572,6 @@ namespace nextdumper::analysis
                    memory.IsReadable(out, sizeof(uint16_t));
         }
 
-        size_t ScanAllocatedBlocks(const MemoryView &memory, uintptr_t blocksAddress, uint64_t maxBlocks)
-        {
-            size_t count = 0;
-            const uint64_t limit = std::min<uint64_t>(maxBlocks, kMaxBlockScan);
-            for (uint64_t index = 0; index < limit; ++index)
-            {
-                uintptr_t block = 0;
-                if (!ReadBlockPointer(memory, blocksAddress, index, block))
-                    break;
-                count = static_cast<size_t>(index) + 1;
-            }
-            return count;
-        }
-
         std::string DumpWords(const MemoryView &memory, uintptr_t root, int32_t limit)
         {
             std::string result;
@@ -611,7 +592,7 @@ namespace nextdumper::analysis
                                                           uintptr_t blocksAddress,
                                                           const NamePoolFields &fields,
                                                           uint64_t blockSize, uint64_t maxBlocks,
-                                                          uint64_t reservedBytes, size_t allocated,
+                                                          uint64_t reservedBytes,
                                                           const NameTextCodec &decoder)
         {
             const int32_t standardOffset = fields.BlocksOffset - 8;
@@ -620,19 +601,17 @@ namespace nextdumper::analysis
             int bestScore = -1;
             const auto consider = [&](int32_t offset, uint32_t current, uint32_t cursor) -> bool
             {
-                if (current >= maxBlocks || cursor == 0 || cursor > blockSize || cursor % stride != 0)
+                if (current >= maxBlocks || cursor > blockSize || cursor % stride != 0)
                     return false;
-                // 只有单一分配块时当前块才会是 0，且发布字节数必须覆盖已读取前缀
-                if (current == 0 && (reservedBytes > cursor || allocated > 1))
-                    return false;
-                if (allocated != 0 && current >= allocated)
+                // 预留块不扩展发布边界；首块的发布字节数必须覆盖已读取前缀
+                if (current == 0 && reservedBytes > cursor)
                     return false;
                 uintptr_t currentBlock = 0;
                 if (!ReadBlockPointer(memory, blocksAddress, current, currentBlock))
                     return false;
                 EntryRead entry;
                 std::string failure;
-                if (!ReadEntry(memory, fields, currentBlock, entry, failure, cursor))
+                if (cursor != 0 && !ReadEntry(memory, fields, currentBlock, entry, failure, cursor))
                     return false;
                 if (entry.Length != 0)
                 {
@@ -645,8 +624,6 @@ namespace nextdumper::analysis
                 if (offset == standardOffset)
                     score += 2;
                 if (current > 0)
-                    score += 2;
-                if (allocated != 0 && static_cast<size_t>(current) + 1 == allocated)
                     score += 2;
                 if (score > bestScore)
                 {
@@ -738,7 +715,7 @@ namespace nextdumper::analysis
             validation.RootUsable = true;
 
             const uint64_t blockSize = (uint64_t{1} << fields.BlocksBit) * static_cast<uint64_t>(fields.EntryStride);
-            const uint64_t maxBlocks = uint64_t{1} << (32 - fields.BlocksBit);
+            const uint64_t maxBlocks = uint64_t{1} << (31 - fields.BlocksBit);
             if (blockSize == 0 || blockSize > kMaxBlockBytes)
             {
                 Fail(validation, "block-size-inconsistent", "block_size=" + std::to_string(blockSize));
@@ -853,16 +830,9 @@ namespace nextdumper::analysis
             entryAddress = prefixAddress;
 
             memory.SetCapture(false);
-            const size_t allocated = ScanAllocatedBlocks(memory, *blocksAddress, maxBlocks);
-            if (allocated == 0)
-            {
-                Fail(validation, "blocks-table-empty");
-                return false;
-            }
-            validation.AllocatedBlocks = static_cast<uint32_t>(allocated);
             const std::optional<BoundaryCandidate> boundary =
                 DiscoverBoundary(memory, root, *blocksAddress, fields, blockSize, maxBlocks,
-                                 consumed, allocated, decoder);
+                                 consumed, decoder);
             memory.SetCapture(true);
             for (const WalkedEntry &walk : walked)
             {
@@ -893,11 +863,28 @@ namespace nextdumper::analysis
                     Fail(validation, "publication-boundary-changed");
                     return false;
                 }
-                uintptr_t currentPointer = 0;
-                if (!ReadBlockPointer(memory, *blocksAddress, observed[0], currentPointer))
+                const uint64_t publishedBlocks = static_cast<uint64_t>(observed[0]) + 1;
+                if (publishedBlocks > options.MaxPublishedBlocks)
                 {
-                    Fail(validation, "published-block-unreadable");
+                    validation.ResourceLimitReached = true;
+                    Fail(validation, "published-block-limit", "blocks=" + std::to_string(publishedBlocks));
                     return false;
+                }
+                for (uint64_t block = 0; block < publishedBlocks; ++block)
+                {
+                    uintptr_t pointer = 0;
+                    if (!ReadBlockPointer(memory, *blocksAddress, block, pointer))
+                    {
+                        Fail(validation, "published-block-unreadable", "block=" + std::to_string(block));
+                        return false;
+                    }
+                    if (block == 0 && pointer != block0)
+                    {
+                        validation.SnapshotChanged = true;
+                        Fail(validation, "block0-changed");
+                        return false;
+                    }
+                    ++validation.AllocatedBlocks;
                 }
                 validation.BoundaryReadable = true;
                 validation.CurrentBlock = boundary->CurrentBlock;
@@ -977,7 +964,7 @@ namespace nextdumper::analysis
                         validation.BoundaryDetail += std::string(" ") + label + "=" +
                                                      DumpWords(memory, *address, 64);
                 };
-                // UE 的 FNameMaxBlockBits 为 13，边界字段若在 Blocks 数组之后则位于 8192 个槽之后
+                // 标准池的尾部位置与索引域上界仅作诊断
                 dumpTail(std::min<uint64_t>(maxBlocks, 8192), "tail8k");
                 if (maxBlocks > 8192)
                     dumpTail(maxBlocks, "tailmax");
@@ -988,10 +975,12 @@ namespace nextdumper::analysis
             validation.NarrowSamples += block0Samples.Narrow;
             validation.WideSamples += block0Samples.Wide;
 
+            const bool highBlockPublished = validation.BoundaryReadable &&
+                                            (validation.CurrentBlock > 1 ||
+                                             (validation.CurrentBlock == 1 && validation.ByteCursor != 0));
             if (validation.HighBlockSamples != validation.HighBlockValid ||
                 validation.Block0Samples != validation.Block0Valid ||
-                (validation.BoundaryReadable && validation.CurrentBlock != 0 &&
-                 validation.HighBlockSamples == 0))
+                (highBlockPublished && validation.HighBlockSamples == 0))
             {
                 Fail(validation, "sample-consistency");
                 return false;
@@ -1123,24 +1112,8 @@ namespace nextdumper::analysis
                              const NameValidationOptions &options, NameValidation &validation)
         {
             validation.Root = root;
-            const auto chunksAddress = AddOffset(root, fields.ChunksOffset);
-            uintptr_t chunk0 = 0;
-            if (fields.ChunksOffset < 0 || fields.ChunksOffset > 4096 || !chunksAddress ||
-                !ReadArrayBytes(memory, *chunksAddress, 0, &chunk0, sizeof(chunk0)))
-            {
-                Fail(validation, "array-chunks-unreadable");
-                return false;
-            }
-            if (fields.SlotStride <= 0 || !ArrayChunkReadable(memory, chunk0, static_cast<size_t>(fields.SlotStride)))
-            {
-                Fail(validation, "array-chunk0-unreadable");
-                return false;
-            }
-            validation.BlocksAddress = *chunksAddress;
-            validation.Block0 = chunk0;
-            validation.RootUsable = true;
-
-            if (fields.SlotStride < static_cast<int32_t>(sizeof(uintptr_t)) || fields.SlotStride > 64 ||
+            if (fields.ChunksOffset < 0 || fields.ChunksOffset > 4096 ||
+                fields.SlotStride < static_cast<int32_t>(sizeof(uintptr_t)) || fields.SlotStride > 64 ||
                 fields.SlotStride % 4 != 0 || fields.ChunkShift < 8 || fields.ChunkShift > 24 ||
                 fields.EntryIndexOffset < 0 || fields.EntryIndexOffset > 64 ||
                 fields.StringOffset < fields.EntryIndexOffset + static_cast<int32_t>(sizeof(uint32_t)) ||
@@ -1149,6 +1122,22 @@ namespace nextdumper::analysis
                 Fail(validation, "layout-fields-invalid");
                 return false;
             }
+            const auto chunksAddress = AddOffset(root, fields.ChunksOffset);
+            uintptr_t chunk0 = 0;
+            if (!chunksAddress || !ReadArrayBytes(memory, *chunksAddress, 0, &chunk0, sizeof(chunk0)))
+            {
+                Fail(validation, "array-chunks-unreadable");
+                return false;
+            }
+            if (!ArrayChunkReadable(memory, chunk0, static_cast<size_t>(fields.SlotStride)))
+            {
+                Fail(validation, "array-chunk0-unreadable");
+                return false;
+            }
+            validation.BlocksAddress = *chunksAddress;
+            validation.Block0 = chunk0;
+            validation.RootUsable = true;
+
             const size_t stride = static_cast<size_t>(fields.SlotStride);
             const uint64_t slotCount = uint64_t{1} << fields.ChunkShift;
             validation.BlockSize = static_cast<uint32_t>(std::min<uint64_t>(slotCount * stride, UINT32_MAX));
@@ -1318,16 +1307,19 @@ namespace nextdumper::analysis
                                              state.Memory.AddressSpaceGeneration() != state.Generation;
             validation.SnapshotChanged = validation.SnapshotChanged || state.SnapshotChanged;
             validation.ReadBudgetExhausted = state.BudgetExhausted;
-            validation.RequiredReadFailed = state.SnapshotReadFailed;
+            validation.RequiredReadFailed = validation.RequiredReadFailed || state.SnapshotReadFailed;
             validation.ReadOperations = state.Operations;
             validation.ReadBytes = state.Bytes;
             validation.ReadFailures = state.Failures;
             validation.EvidenceComplete = complete && !validation.AddressSpaceChanged &&
-                                          !validation.SnapshotChanged && !validation.ReadBudgetExhausted;
+                                          !validation.SnapshotChanged && !validation.ReadBudgetExhausted &&
+                                          !validation.ResourceLimitReached;
             if (validation.AddressSpaceChanged)
                 Fail(validation, "address-space-changed");
             else if (validation.ReadBudgetExhausted)
                 Fail(validation, "read-budget-exhausted");
+            else if (validation.ResourceLimitReached)
+                Fail(validation, "published-block-limit");
             else if (validation.SnapshotChanged)
                 Fail(validation, "snapshot-changed");
             else if (state.SnapshotReadFailed)
@@ -1350,7 +1342,8 @@ namespace nextdumper::analysis
         ValidationMemoryView view(state);
         bool complete = ValidateAt(view, contract, root, options, result);
         result.SnapshotChanged = result.SnapshotChanged || view.SnapshotChanged();
-        complete = complete && !view.RequiredReadFailed() && !result.SnapshotChanged;
+        result.RequiredReadFailed = view.RequiredReadFailed();
+        complete = complete && !result.RequiredReadFailed && !result.SnapshotChanged;
         if (complete)
             complete = VerifySnapshot(state, view.TakeReads());
         FinishValidation(result, state, complete);
@@ -1407,6 +1400,8 @@ namespace nextdumper::analysis
         bool validated = false;
         bool ambiguous = false;
         bool candidateIncomplete = false;
+        bool resourceLimitReached = false;
+        bool requiredReadFailed = false;
         size_t attempted = 0;
         int bestScore = -1;
         for (const uintptr_t root : roots)
@@ -1420,7 +1415,9 @@ namespace nextdumper::analysis
             const bool accepted = ValidateAt(view, contract, root, options, attempt);
             attempt.SnapshotChanged = attempt.SnapshotChanged || view.SnapshotChanged();
             state.SnapshotChanged = state.SnapshotChanged || attempt.SnapshotChanged;
-            candidateIncomplete = candidateIncomplete ||
+            resourceLimitReached = resourceLimitReached || attempt.ResourceLimitReached;
+            requiredReadFailed = requiredReadFailed || (attempt.LayoutConsistent && view.RequiredReadFailed());
+            candidateIncomplete = candidateIncomplete || attempt.ResourceLimitReached ||
                                   (attempt.LayoutConsistent &&
                                    (view.RequiredReadFailed() || attempt.SnapshotChanged || state.SnapshotReadFailed));
             if (accepted && !view.RequiredReadFailed() && !attempt.SnapshotChanged)
@@ -1445,6 +1442,8 @@ namespace nextdumper::analysis
         }
         result.AttemptedRoots = attempted;
         result.RootAmbiguous = ambiguous;
+        result.ResourceLimitReached = resourceLimitReached;
+        result.RequiredReadFailed = result.RequiredReadFailed || requiredReadFailed;
         bool complete = validated && !candidateIncomplete && !rootOverflow && attempted == roots.size();
         if (complete)
             complete = VerifySnapshot(state, reads);

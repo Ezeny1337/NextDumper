@@ -40,8 +40,6 @@ namespace NextDumper
             }
             const std::int32_t chunkIndex = index / layout.elementsPerChunk;
             const std::int32_t within = index % layout.elementsPerChunk;
-            if (chunkIndex >= 128)
-                return ReadStatus::LimitExceeded;
             TargetAddress chunksAddress = 0, chunkSlot = 0, chunk = 0, entrySlot = 0;
             if (!Add(nameRoot_, static_cast<std::uint32_t>(layout.chunksOffset), chunksAddress) ||
                 !AddScaled(chunksAddress, chunkIndex, binding_.pointerWidth, chunkSlot))
@@ -53,22 +51,44 @@ namespace NextDumper
                 return ReadStatus::InvalidReference;
             if (!AddScaled(chunk, within, binding_.pointerWidth, entrySlot))
                 return ReadStatus::AddressOverflow;
-            status = ReadPointer(entrySlot, entry);
+            TargetAddress candidate = 0;
+            status = ReadPointer(entrySlot, candidate);
             if (status != ReadStatus::Ok)
                 return status;
-            if (!entry)
+            if (!candidate)
                 return ReadStatus::InvalidReference;
+            TargetAddress indexAddress = 0;
+            std::uint32_t rawIndex = 0;
+            if (!Add(candidate, static_cast<std::uint32_t>(layout.entryIndexOffset), indexAddress))
+                return ReadStatus::AddressOverflow;
+            const ReadResult read = ReadExact(indexAddress, &rawIndex, sizeof(rawIndex));
+            if (!read.Ok())
+                return read.status;
+            if ((rawIndex >> 1) != static_cast<std::uint32_t>(index))
+                return ReadStatus::InvalidIndex;
+            entry = candidate;
             available = 2048;
             return ReadStatus::Ok;
         }
 
         const auto &layout = binding_.names;
-        const std::int32_t blockIndex = index >> layout.blocksBit;
-        const std::int32_t entryIndex = index & ((1 << layout.blocksBit) - 1);
-        if (blockIndex < 0 || blockIndex >= 8192)
+        if (layout.blocksBit <= 0 || layout.blocksBit > 31 || layout.entryStride <= 0)
+            return ReadStatus::InvalidHeader;
+        const std::uint32_t stable = static_cast<std::uint32_t>(index);
+        const std::uint32_t entriesPerBlock = std::uint32_t{1} << layout.blocksBit;
+        const std::int32_t blockIndex = static_cast<std::int32_t>(stable >> layout.blocksBit);
+        const std::int32_t entryIndex = static_cast<std::int32_t>(stable & (entriesPerBlock - 1u));
+        const std::uint64_t blockIndexLimit = layout.hasPublicationBoundary
+                                                  ? std::uint64_t{1} << (31 - layout.blocksBit)
+                                                  : 8192;
+        if (static_cast<std::uint64_t>(blockIndex) >= blockIndexLimit)
             return ReadStatus::InvalidIndex;
+        if (entriesPerBlock > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(layout.entryStride))
+            return ReadStatus::AddressOverflow;
         const std::size_t blockSize =
-            (std::size_t{1} << layout.blocksBit) * static_cast<std::size_t>(layout.entryStride);
+            static_cast<std::size_t>(entriesPerBlock) * static_cast<std::size_t>(layout.entryStride);
+        if (blockSize > std::numeric_limits<std::uint32_t>::max())
+            return ReadStatus::InvalidHeader;
         const std::size_t offset = static_cast<std::size_t>(entryIndex) * static_cast<std::size_t>(layout.entryStride);
         std::size_t usedBytes = blockSize;
         TargetAddress blocks = 0;
@@ -87,7 +107,7 @@ namespace NextDumper
             read = ReadExact(cursorAddress, &cursor, sizeof(cursor));
             if (!read.Ok())
                 return read.status;
-            if (current >= 8192 || cursor > blockSize ||
+            if (static_cast<std::uint64_t>(current) >= blockIndexLimit || cursor > blockSize ||
                 cursor % static_cast<std::uint32_t>(layout.entryStride) != 0 ||
                 static_cast<std::uint32_t>(blockIndex) > current)
                 return ReadStatus::InvalidHeader;
@@ -150,6 +170,8 @@ namespace NextDumper
             const ReadResult read = ReadExact(indexAddress, &rawIndex, sizeof(rawIndex));
             if (!read.Ok())
                 return read.status;
+            if ((rawIndex >> 1) != static_cast<std::uint32_t>(index))
+                return ReadStatus::InvalidIndex;
             const bool wide = (rawIndex & 1u) != 0;
             const std::size_t chars = std::min<std::size_t>(1024, available / (wide ? 2 : 1));
             if (chars == 0)
@@ -166,6 +188,9 @@ namespace NextDumper
             if (!Add(entry, static_cast<std::uint32_t>(layout.entryHeaderOffset), headerAddress) ||
                 !Add(entry, static_cast<std::uint32_t>(layout.poolStringOffset), stringAddress))
                 return ReadStatus::AddressOverflow;
+            const std::size_t headerOffset = static_cast<std::size_t>(layout.entryHeaderOffset);
+            if (headerOffset > available || sizeof(header) > available - headerOffset)
+                return ReadStatus::InvalidHeader;
             const ReadResult read = ReadExact(headerAddress, &header, sizeof(header));
             if (!read.Ok())
                 return read.status;
