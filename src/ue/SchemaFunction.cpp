@@ -1429,6 +1429,7 @@ namespace nextdumper::ue::schema_probe
         {
             int32_t offset = -1;
             std::vector<uintptr_t> heads;
+            size_t matchedOwners = 0;
         };
         std::vector<ChildrenCandidate> childrenCandidates;
         size_t rejectedPointers = 0;
@@ -1523,20 +1524,59 @@ namespace nextdumper::ue::schema_probe
                 }
                 ++matches;
             }
+            candidate.matchedOwners = matches;
             if (!mismatch && matches >= 2)
                 childrenCandidates.push_back(std::move(candidate));
         }
         report.evidence.push_back("UFunction children validation owners=" + std::to_string(owners.size()) +
                                   " candidates=" + std::to_string(childrenCandidates.size()) +
                                   " rejected_pointers=" + std::to_string(rejectedPointers) +
+                                  " parameter_chain_samples=" + std::to_string(parameterChainSamples) +
+                                  " parameter_semantics_complete=" + std::to_string(parameterSemanticsComplete) +
+                                  " property_schema_validated=" + std::to_string(schema.validation.properties) +
                                   " index_limited=" + std::to_string(session_.indexLimited) +
                                   " read_failures=" + std::to_string(memory_.Stats().failures - childrenReadFailuresBefore));
+        for (const ChildrenCandidate &candidate : childrenCandidates)
+        {
+            std::string heads;
+            for (size_t ownerIndex = 0; ownerIndex < candidate.heads.size(); ++ownerIndex)
+            {
+                if (!heads.empty())
+                    heads += ",";
+                heads += Hex(candidate.heads[ownerIndex]);
+            }
+            report.evidence.push_back("UFunction children chain candidate offset=" + std::to_string(candidate.offset) +
+                                      " matched_owners=" + std::to_string(candidate.matchedOwners) +
+                                      " owners=" + std::to_string(owners.size()) + " heads=" + heads);
+        }
         report.rejectedCandidates += rejectedPointers;
 
         int32_t selectedChildren = childrenCandidates.size() == 1 ? childrenCandidates.front().offset : -1;
         const char *selectionReason = childrenCandidates.size() == 1 ? "unique-chain-candidate" : "unresolved";
 
-        if (childrenCandidates.size() > 1 && !session_.indexLimited && !session_.indexReadFailed)
+        // 一条已验证的 UProperty 链构成正向证据，不依赖于有限索引中缺失的对象
+        if (selectedChildren < 0 && childrenCandidates.size() > 1 && !schema.features.useFProperty &&
+            schema.validation.properties && report.evidenceComplete && propertyChainOffset >= 0 &&
+            inputChildrenOffset == propertyChainOffset && parameterSemanticsComplete &&
+            parameterChainSamples >= minimumHeaderSamples)
+        {
+            const auto propertyChain = std::find_if(childrenCandidates.begin(), childrenCandidates.end(),
+                                                    [&](const ChildrenCandidate &candidate)
+                                                    { return candidate.offset == propertyChainOffset && candidate.matchedOwners >= 2; });
+            if (propertyChain != childrenCandidates.end())
+            {
+                selectedChildren = propertyChain->offset;
+                selectionReason = "validated-property-parameter-chain";
+                report.evidence.push_back("UFunction children selected from validated UProperty chain offset=" +
+                                          std::to_string(selectedChildren) +
+                                          " property_schema=" + std::to_string(schema.validation.properties) +
+                                          " parameter_chain_samples=" + std::to_string(parameterChainSamples) +
+                                          " minimum_header_samples=" + std::to_string(minimumHeaderSamples) +
+                                          " owner_chain_matches=" + std::to_string(propertyChain->matchedOwners));
+            }
+        }
+
+        if (selectedChildren < 0 && childrenCandidates.size() > 1 && !session_.indexLimited && !session_.indexReadFailed)
         {
             const auto hasStoredIdentity = [&](const SchemaProbeSession::ObjectSample &object)
             {
