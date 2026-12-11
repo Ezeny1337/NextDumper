@@ -652,33 +652,30 @@ namespace nextdumper::analysis
                 };
                 for (const PoolShape &shape : poolShapes_)
                     tryPool(shape.Fields, true);
-                if (poolShapes_.empty())
+                for (int32_t text = 2; text <= 128 && !memory_.Stopped(); text += 2)
                 {
-                    for (int32_t text = 2; text <= 128 && !memory_.Stopped(); text += 2)
+                    if (static_cast<size_t>(text + 4) > probe.Size || NoneDecoders(probe.Bytes.data() + text).empty())
+                        continue;
+                    for (int32_t header = 0; header <= 64 && header + 2 <= text; header += 2)
                     {
-                        if (static_cast<size_t>(text + 4) > probe.Size || NoneDecoders(probe.Bytes.data() + text).empty())
+                        uint16_t raw = 0;
+                        if (!probe.At(static_cast<size_t>(header), raw))
                             continue;
-                        for (int32_t header = 0; header <= 64 && header + 2 <= text; header += 2)
+                        for (int32_t shift = 1; shift <= 15; ++shift)
                         {
-                            uint16_t raw = 0;
-                            if (!probe.At(static_cast<size_t>(header), raw))
+                            if ((raw >> shift) != 4)
                                 continue;
-                            for (int32_t shift = 1; shift <= 15; ++shift)
+                            for (int32_t stride = 1; stride <= 64; stride *= 2)
                             {
-                                if ((raw >> shift) != 4)
-                                    continue;
-                                for (int32_t stride = 1; stride <= 64; stride *= 2)
-                                {
-                                    NamePoolFields fields;
-                                    fields.BlocksOffset = 0;
-                                    fields.BlocksBit = -1;
-                                    fields.EntryStride = stride;
-                                    fields.HeaderOffset = header;
-                                    fields.StringOffset = text;
-                                    fields.LengthShift = shift;
-                                    fields.WideMask = 0;
-                                    tryPool(fields, false);
-                                }
+                                NamePoolFields fields;
+                                fields.BlocksOffset = 0;
+                                fields.BlocksBit = -1;
+                                fields.EntryStride = stride;
+                                fields.HeaderOffset = header;
+                                fields.StringOffset = text;
+                                fields.LengthShift = shift;
+                                fields.WideMask = 0;
+                                tryPool(fields, false);
                             }
                         }
                     }
@@ -755,19 +752,49 @@ namespace nextdumper::analysis
                 ++result_.Tables;
                 for (const PoolPrefix &prefix : anchor.Pools)
                 {
-                    NameStoreContract contract;
-                    contract.Root = address;
-                    contract.Family = NameStoreFamily::Pool;
-                    contract.NamePool = prefix.Fields;
                     if (prefix.CodeShape)
                     {
+                        NameStoreContract contract;
+                        contract.Root = address;
+                        contract.Family = NameStoreFamily::Pool;
+                        contract.NamePool = prefix.Fields;
                         const auto shape = std::find_if(poolShapes_.begin(), poolShapes_.end(),
                                                         [&](const PoolShape &value)
                                                         { return value.Fields == prefix.Fields; });
                         if (shape != poolShapes_.end())
                             AppendEvidence(contract.Evidence, shape->Evidence);
+                        TryCandidate(std::move(contract), tableIndex, prefix.Bytes);
+                        continue;
                     }
-                    TryCandidate(std::move(contract), tableIndex, prefix.Bytes);
+
+                    for (int32_t blocksBit = 1; blocksBit <= 24 && !memory_.Stopped(); ++blocksBit)
+                    {
+                        const uint64_t blockBytes = (uint64_t{1} << blocksBit) *
+                                                    static_cast<uint64_t>(prefix.Fields.EntryStride);
+                        if (blockBytes > kMaxBlockBytes)
+                            continue;
+                        for (int32_t wideBit = 0; wideBit < prefix.Fields.LengthShift; ++wideBit)
+                        {
+                            if (candidateKeys_.size() >= options_.MaxCandidates)
+                            {
+                                result_.ResourceLimitReached = true;
+                                break;
+                            }
+                            NameStoreContract contract;
+                            contract.Root = address;
+                            contract.Family = NameStoreFamily::Pool;
+                            contract.NamePool = prefix.Fields;
+                            contract.NamePool.BlocksBit = blocksBit;
+                            contract.NamePool.WideMask = static_cast<uint16_t>(uint16_t{1} << wideBit);
+                            contract.Evidence.push_back({EvidenceKind::HeaderLoad, table.FirstBlock,
+                                                         static_cast<uint64_t>(prefix.Fields.HeaderOffset)});
+                            contract.Evidence.push_back({EvidenceKind::TextOffset, table.FirstBlock,
+                                                         static_cast<uint64_t>(prefix.Fields.StringOffset)});
+                            TryCandidate(std::move(contract), tableIndex, prefix.Bytes);
+                        }
+                        if (result_.ResourceLimitReached)
+                            break;
+                    }
                 }
                 if (anchor.Entry0 != 0)
                     InferArray(tableIndex, anchor);
