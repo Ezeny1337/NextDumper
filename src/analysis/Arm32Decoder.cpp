@@ -1273,7 +1273,8 @@ namespace nextdumper::analysis
                 const int target = static_cast<int>((second >> 12) & 0xFu);
                 if (base == kArm32ProgramCounter)
                 {
-                    if (!encoding.Load || (encoding.UsesImm8 && (second & 0x0800u) == 0))
+                    // 当 Rn = PC 时，应转而使用 literal encoding：U 位于第一条指令的第 7 位，imm12 位于第二个 halfword 中
+                    if (!encoding.Load)
                     {
                         Unknown(out);
                         return true;
@@ -1380,6 +1381,7 @@ namespace nextdumper::analysis
                 out.AccessWidth = encoding.Width;
                 out.bSignExtends = encoding.Signed;
                 out.bWritesBackBase = writeBack;
+                out.bUnprivilegedAccess = unprivilegedAccess;
                 return true;
             }
         };
