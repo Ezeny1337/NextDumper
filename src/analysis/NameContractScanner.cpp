@@ -561,9 +561,6 @@ namespace nextdumper::analysis
                             value.PageBase = false;
                         break;
                     case InstructionKind::LoadLiteral:
-                        // Thumb-2 访存的 IR 尚未区分全部寻址形式，不能据此证明返回地址
-                        if (range.Mode == CodeMode::Thumb && instruction.Length == 4)
-                            return {};
                         if (instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends &&
                             instruction.Value <= UINTPTR_MAX)
                         {
@@ -572,7 +569,7 @@ namespace nextdumper::analysis
                         }
                         break;
                     case InstructionKind::Load:
-                        if (range.Mode == CodeMode::Thumb && instruction.Length == 4)
+                        if (instruction.Source >= 0)
                             return {};
                         if (instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
                             value = DereferencePointer(get(instruction.Base), instruction.Offset);
@@ -1137,8 +1134,12 @@ namespace nextdumper::analysis
                 }
                 case InstructionKind::Load:
                 {
+                    if (instruction.Source >= 0)
+                    {
+                        Assign(instruction.Dest, InputRole());
+                        return;
+                    }
                     const Role base = CopyRole(instruction.Base);
-                    const bool exactPointerLoad = decoder_->Stride() != 2 || instruction.Length != 4;
                     if (base.Kind == RoleKind::BlockSlot && instruction.AccessWidth == pointerWidth_)
                     {
                         Role role = base;
@@ -1184,7 +1185,7 @@ namespace nextdumper::analysis
                             Role role;
                             role.Kind = RoleKind::Global;
                             role.Global = value;
-                            if (base.Value.Known() && exactPointerLoad)
+                            if (base.Value.Known())
                                 role.Value.Address = value;
                             role.GlobalSite = site;
                             role.TableLoadSite = site;
@@ -1192,8 +1193,7 @@ namespace nextdumper::analysis
                             return;
                         }
                         Role role = InputRole();
-                        if (exactPointerLoad)
-                            role.Value = DereferencePointer(base.Value, instruction.Offset);
+                        role.Value = DereferencePointer(base.Value, instruction.Offset);
                         Assign(instruction.Dest, role);
                         return;
                     }
@@ -1210,7 +1210,7 @@ namespace nextdumper::analysis
                         return;
                     }
                     Role role = InputRole();
-                    if (exactPointerLoad && base.Kind == RoleKind::Input && instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
+                    if (base.Kind == RoleKind::Input && instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
                         role.Value = DereferencePointer(base.Value, instruction.Offset);
                     Assign(instruction.Dest, role);
                     return;
@@ -1228,8 +1228,7 @@ namespace nextdumper::analysis
                         Role role;
                         role.Kind = RoleKind::Global;
                         role.Global = value;
-                        if (decoder_->Stride() != 2 || instruction.Length != 4)
-                            role.Value.Address = value;
+                        role.Value.Address = value;
                         role.GlobalSite = site;
                         Assign(instruction.Dest, role);
                         return;
