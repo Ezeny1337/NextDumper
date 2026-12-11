@@ -178,6 +178,8 @@ namespace NextDumper
     [[nodiscard]] ReadStatus ReadNameText(TargetAddress address, std::size_t chars, bool wide,
                                           std::string &result) const;
 
+    [[nodiscard]] ReadStatus ReadTerminatedNameText(TargetAddress address, bool wide, std::string &result) const;
+
     static void AppendUtf8(std::string &output, std::uint32_t codePoint);
 
     [[nodiscard]] ReadStatus ReadFName(TargetAddress address, std::string &result);

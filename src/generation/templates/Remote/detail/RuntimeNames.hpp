@@ -3,7 +3,9 @@
 #include "../Runtime.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
@@ -173,10 +175,7 @@ namespace NextDumper
             if ((rawIndex >> 1) != static_cast<std::uint32_t>(index))
                 return ReadStatus::InvalidIndex;
             const bool wide = (rawIndex & 1u) != 0;
-            const std::size_t chars = std::min<std::size_t>(1024, available / (wide ? 2 : 1));
-            if (chars == 0)
-                return ReadStatus::InvalidHeader;
-            status = ReadNameText(stringAddress, chars, wide, name);
+            status = ReadTerminatedNameText(stringAddress, wide, name);
             if (status != ReadStatus::Ok)
                 return status;
         }
@@ -235,6 +234,107 @@ namespace NextDumper
         if (nameCache_.size() < 65536)
             nameCache_.emplace(index, name);
         return ReadStatus::Ok;
+    }
+
+    [[nodiscard]] inline ReadStatus RemoteRuntime::ReadTerminatedNameText(TargetAddress address, bool wide,
+                                                                          std::string &result) const
+    {
+        constexpr std::size_t maxCharacters = 1024;
+        constexpr std::size_t windowCharacters = 64;
+        const std::size_t width = wide ? sizeof(char16_t) : sizeof(std::uint8_t);
+        std::vector<std::uint8_t> raw;
+        raw.reserve(maxCharacters * width);
+        std::size_t charactersRead = 0;
+        const auto stable = [&](std::size_t byteCount)
+        {
+            std::array<std::uint8_t, 64> bytes{};
+            for (std::size_t offset = 0; offset < byteCount;)
+            {
+                std::size_t count = std::min(bytes.size(), byteCount - offset);
+                count -= count % width;
+                TargetAddress readAddress = 0;
+                if (count == 0 || !Add(address, static_cast<std::uint32_t>(offset), readAddress))
+                    return false;
+                const ReadResult read = ReadExact(readAddress, bytes.data(), count);
+                if (!read.Ok() || std::memcmp(bytes.data(), raw.data() + offset, count) != 0)
+                    return false;
+                offset += count;
+            }
+            return true;
+        };
+
+        while (charactersRead < maxCharacters)
+        {
+            std::size_t characters = std::min(windowCharacters, maxCharacters - charactersRead);
+            bool completedWindow = false;
+            ReadStatus lastStatus = ReadStatus::ReadFailure;
+            while (characters != 0)
+            {
+                TargetAddress windowAddress = 0;
+                if (!Add(address, static_cast<std::uint32_t>(charactersRead * width), windowAddress))
+                    return ReadStatus::AddressOverflow;
+                const std::size_t byteCount = characters * width;
+                std::vector<std::uint8_t> window(byteCount);
+                const ReadResult read = ReadExact(windowAddress, window.data(), window.size());
+                if (!read.Ok())
+                {
+                    lastStatus = read.status;
+                    characters /= 2;
+                    continue;
+                }
+                raw.insert(raw.end(), window.begin(), window.end());
+                charactersRead += characters;
+                std::vector<std::uint8_t> decoded = raw;
+                if (!binding_.decoding.nameText.Apply(decoded.data(), decoded.size(), charactersRead, wide))
+                    return ReadStatus::Unsupported;
+
+                if (!wide)
+                {
+                    const auto end = std::find(decoded.begin(), decoded.end(), std::uint8_t{0});
+                    if (end != decoded.end())
+                    {
+                        const std::size_t byteCount = static_cast<std::size_t>(end - decoded.begin()) + 1;
+                        if (!stable(byteCount))
+                            return ReadStatus::Incomplete;
+                        result.assign(decoded.begin(), end);
+                        return ReadStatus::Ok;
+                    }
+                }
+                else
+                {
+                    std::vector<char16_t> text(decoded.size() / sizeof(char16_t));
+                    std::memcpy(text.data(), decoded.data(), decoded.size());
+                    const auto end = std::find(text.begin(), text.end(), char16_t{0});
+                    if (end != text.end())
+                    {
+                        const std::size_t length = static_cast<std::size_t>(end - text.begin());
+                        if (!stable((length + 1) * width))
+                            return ReadStatus::Incomplete;
+                        result.clear();
+                        for (std::size_t index = 0; index < length; ++index)
+                        {
+                            std::uint32_t codePoint = text[index];
+                            if (codePoint >= 0xD800 && codePoint <= 0xDBFF)
+                            {
+                                if (index + 1 >= length || text[index + 1] < 0xDC00 || text[index + 1] > 0xDFFF)
+                                    return ReadStatus::InvalidHeader;
+                                codePoint = 0x10000 + ((codePoint - 0xD800) << 10) +
+                                            (static_cast<std::uint32_t>(text[++index]) - 0xDC00);
+                            }
+                            else if (codePoint >= 0xDC00 && codePoint <= 0xDFFF)
+                                return ReadStatus::InvalidHeader;
+                            AppendUtf8(result, codePoint);
+                        }
+                        return ReadStatus::Ok;
+                    }
+                }
+                completedWindow = true;
+                break;
+            }
+            if (!completedWindow)
+                return lastStatus;
+        }
+        return ReadStatus::InvalidHeader;
     }
 
     [[nodiscard]] inline ReadStatus RemoteRuntime::ReadNameText(TargetAddress address, std::size_t chars, bool wide,

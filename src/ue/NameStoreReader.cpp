@@ -242,6 +242,111 @@ namespace nextdumper::ue
         return result;
     }
 
+    std::optional<std::string> NameStoreReader::ReadNullTerminatedText(uintptr_t address, bool wide) const
+    {
+        constexpr size_t maxCharacters = 1024;
+        constexpr size_t windowCharacters = 64;
+        const size_t width = wide ? sizeof(char16_t) : sizeof(uint8_t);
+        std::vector<uint8_t> raw;
+        raw.reserve(maxCharacters * width);
+        size_t charactersRead = 0;
+        const auto stable = [&](size_t byteCount)
+        {
+            std::array<uint8_t, 64> bytes{};
+            for (size_t offset = 0; offset < byteCount;)
+            {
+                size_t count = std::min(bytes.size(), byteCount - offset);
+                count -= count % width;
+                const auto readAddress = AddOffset(address, static_cast<uintptr_t>(offset));
+                if (count == 0 || !readAddress ||
+                    !memory_.ReadFreshBytes(*readAddress, bytes.data(), count).Ok() ||
+                    std::memcmp(bytes.data(), raw.data() + offset, count) != 0)
+                    return false;
+                offset += count;
+            }
+            return true;
+        };
+
+        while (charactersRead < maxCharacters)
+        {
+            size_t characters = std::min(windowCharacters, maxCharacters - charactersRead);
+            bool completedWindow = false;
+            while (characters != 0)
+            {
+                const size_t byteOffset = charactersRead * width;
+                const auto windowAddress = AddOffset(address, static_cast<uintptr_t>(byteOffset));
+                const size_t byteCount = characters * width;
+                if (!windowAddress)
+                    return std::nullopt;
+                if (!memory_.IsReadable(*windowAddress, byteCount))
+                {
+                    characters /= 2;
+                    continue;
+                }
+
+                std::vector<uint8_t> window(byteCount);
+                if (!memory_.ReadBytes(*windowAddress, window.data(), window.size()).Ok())
+                {
+                    characters /= 2;
+                    continue;
+                }
+                raw.insert(raw.end(), window.begin(), window.end());
+                charactersRead += characters;
+                std::vector<uint8_t> decoded = raw;
+                if (!decode_.nameText(decoded, address, wide))
+                    return std::nullopt;
+
+                if (!wide)
+                {
+                    const auto end = std::find(decoded.begin(), decoded.end(), uint8_t{0});
+                    if (end != decoded.end())
+                    {
+                        const size_t byteCount = static_cast<size_t>(end - decoded.begin()) + 1;
+                        if (!stable(byteCount))
+                            return std::nullopt;
+                        return std::string(decoded.begin(), end);
+                    }
+                }
+                else
+                {
+                    std::vector<char16_t> text(decoded.size() / sizeof(char16_t));
+                    std::memcpy(text.data(), decoded.data(), decoded.size());
+                    const auto end = std::find(text.begin(), text.end(), char16_t{0});
+                    if (end != text.end())
+                    {
+                        const size_t length = static_cast<size_t>(end - text.begin());
+                        if (!stable((length + 1) * width))
+                            return std::nullopt;
+                        std::string result;
+                        for (size_t index = 0; index < length; ++index)
+                        {
+                            uint32_t codePoint = text[index];
+                            if (codePoint >= 0xD800 && codePoint <= 0xDBFF)
+                            {
+                                if (index + 1 >= length)
+                                    return std::nullopt;
+                                const uint32_t low = text[index + 1];
+                                if (low < 0xDC00 || low > 0xDFFF)
+                                    return std::nullopt;
+                                codePoint = 0x10000 + ((codePoint - 0xD800) << 10) + (low - 0xDC00);
+                                ++index;
+                            }
+                            else if (codePoint >= 0xDC00 && codePoint <= 0xDFFF)
+                                return std::nullopt;
+                            AppendUtf8(result, codePoint);
+                        }
+                        return result;
+                    }
+                }
+                completedWindow = true;
+                break;
+            }
+            if (!completedWindow)
+                return std::nullopt;
+        }
+        return std::nullopt;
+    }
+
     std::optional<std::string> NameStoreReader::ReadEntry(uintptr_t entry, size_t depth, size_t available,
                                                           int32_t expectedIndex) const
     {
@@ -260,9 +365,7 @@ namespace nextdumper::ue
             if (expectedIndex < 0 || (indexField >> 1) != static_cast<uint32_t>(expectedIndex))
                 return std::nullopt;
             const bool wide = (indexField & 1u) != 0;
-            if (wide)
-                return ReadUtf16AsUtf8(*stringAddress, 1024);
-            return ReadBytesAsUtf8(*stringAddress, 1024);
+            return ReadNullTerminatedText(*stringAddress, wide);
         }
 
         const NamePoolLayout &pool = layout_.pool;

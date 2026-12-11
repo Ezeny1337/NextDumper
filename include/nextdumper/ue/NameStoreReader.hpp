@@ -44,6 +44,7 @@ namespace nextdumper::ue
                                                            int32_t expectedIndex) const;
         [[nodiscard]] std::optional<std::string> ReadBytesAsUtf8(uintptr_t address, size_t length) const;
         [[nodiscard]] std::optional<std::string> ReadUtf16AsUtf8(uintptr_t address, size_t length) const;
+        [[nodiscard]] std::optional<std::string> ReadNullTerminatedText(uintptr_t address, bool wide) const;
         [[nodiscard]] std::optional<uintptr_t> ReadPointer(uintptr_t address) const;
 
         const IMemorySource &memory_;
