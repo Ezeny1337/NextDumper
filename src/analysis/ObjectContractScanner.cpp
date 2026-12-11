@@ -643,25 +643,6 @@ namespace nextdumper::analysis
             int32_t NumChunks = 0;
             int32_t MaxElements = 0;
             int32_t ElementsPerChunk = -1;
-            // 匹配标准 FFixedUObjectArray 的相对字段模型；槽位扫描只能提供计数下界
-            [[nodiscard]] bool HasFixedFieldOrder() const
-            {
-                return MaxElementsAddress >= ObjectsAddress && CountAddress >= MaxElementsAddress &&
-                       MaxElementsAddress - ObjectsAddress == sizeof(uintptr_t) &&
-                       CountAddress - MaxElementsAddress == sizeof(int32_t);
-            }
-
-            [[nodiscard]] bool HasChunkedFieldOrder() const
-            {
-                // 标准 chunked 容器在对象存储后依次放置预分配指针与容量、计数元数据
-                const uintptr_t pointerSize = sizeof(uintptr_t);
-                return MaxElementsAddress >= ObjectsAddress && CountAddress >= MaxElementsAddress &&
-                       MaxChunksAddress >= CountAddress && NumChunksAddress >= MaxChunksAddress &&
-                       MaxElementsAddress - ObjectsAddress == pointerSize * 2 &&
-                       CountAddress - MaxElementsAddress == sizeof(int32_t) &&
-                       MaxChunksAddress - CountAddress == sizeof(int32_t) &&
-                       NumChunksAddress - MaxChunksAddress == sizeof(int32_t);
-            }
         };
 
         using HeaderIdentityKey = std::tuple<uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t>;
@@ -798,8 +779,6 @@ namespace nextdumper::analysis
                             candidate.MaxElementsOffset = maxElementsOffset;
                             candidate.Count = count;
                             candidate.MaxElements = maxElements;
-                            if (!candidate.HasFixedFieldOrder())
-                                continue;
                             if (base == std::min({candidate.ObjectsAddress, candidate.CountAddress,
                                                   candidate.MaxElementsAddress}) &&
                                 !visitUnique(candidate))
@@ -889,8 +868,6 @@ namespace nextdumper::analysis
                                 candidate.NumChunks = numChunks;
                                 candidate.MaxElements = maxElements;
                                 candidate.ElementsPerChunk = elementsPerChunk;
-                                if (!candidate.HasChunkedFieldOrder())
-                                    continue;
                                 if (numChunks > observedChunks)
                                 {
                                     candidateLimitReached = true;
