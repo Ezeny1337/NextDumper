@@ -220,7 +220,20 @@ namespace nextdumper::analysis
             NameTextCodec Decoder;
             uint64_t Bytes = 0;
             bool CodeShape = false;
+            bool MultipleStrides = false;
+            std::array<uint64_t, kKnownSamples> EntryOffsets{};
+            std::vector<uint8_t> Snapshot;
         };
+
+        bool SamePoolObservation(const PoolPrefix &left, const PoolPrefix &right)
+        {
+            // 不同 stride 假设可能产生完全相同的条目起点，前缀本身不能区分这些假设
+            return left.Fields.HeaderOffset == right.Fields.HeaderOffset &&
+                   left.Fields.StringOffset == right.Fields.StringOffset &&
+                   left.Fields.LengthShift == right.Fields.LengthShift &&
+                   left.Decoder.Family == right.Decoder.Family && left.Decoder.Key == right.Decoder.Key &&
+                   left.EntryOffsets == right.EntryOffsets && left.Snapshot == right.Snapshot;
+        }
 
         struct Anchor
         {
@@ -269,6 +282,10 @@ namespace nextdumper::analysis
             bool Incomplete = false;
             bool Unresolved = false;
             bool StrongShape = false;
+            std::optional<PoolPrefix> Prefix;
+            bool CoveredObservation = false;
+            bool PrefixContradicted = false;
+            std::string UnresolvedReason;
         };
 
         using CandidateKey = std::tuple<uintptr_t, NameStoreFamily, std::array<int32_t, 7>>;
@@ -569,9 +586,15 @@ namespace nextdumper::analysis
             }
 
             ProbeState PoolKnownPrefix(uintptr_t block, const NamePoolFields &fields,
-                                       const NameTextCodec &decoder, uint64_t &consumed)
+                                       const NameTextCodec &decoder, uint64_t &consumed,
+                                       PoolPrefix *observation = nullptr, bool fresh = false)
             {
                 consumed = 0;
+                if (observation)
+                {
+                    observation->Snapshot.clear();
+                    observation->EntryOffsets.fill(0);
+                }
                 std::set<std::string> names;
                 for (size_t index = 0; index < kKnownSamples; ++index)
                 {
@@ -580,7 +603,7 @@ namespace nextdumper::analysis
                     uint16_t header = 0;
                     if (!headerAddress)
                         return ProbeState::Mismatch;
-                    const ProbeState headerRead = Read(*headerAddress, &header, sizeof(header));
+                    const ProbeState headerRead = Read(*headerAddress, &header, sizeof(header), fresh);
                     if (headerRead != ProbeState::Match)
                         return headerRead;
                     const size_t length = header >> fields.LengthShift;
@@ -595,9 +618,16 @@ namespace nextdumper::analysis
                     if (!textAddress)
                         return ProbeState::Mismatch;
                     std::vector<uint8_t> bytes(length);
-                    const ProbeState textRead = Read(*textAddress, bytes.data(), bytes.size());
+                    const ProbeState textRead = Read(*textAddress, bytes.data(), bytes.size(), fresh);
                     if (textRead != ProbeState::Match)
                         return textRead;
+                    if (observation)
+                    {
+                        observation->EntryOffsets[index] = consumed;
+                        const auto *rawHeader = reinterpret_cast<const uint8_t *>(&header);
+                        observation->Snapshot.insert(observation->Snapshot.end(), rawHeader, rawHeader + sizeof(header));
+                        observation->Snapshot.insert(observation->Snapshot.end(), bytes.begin(), bytes.end());
+                    }
                     if (!decoder.Apply(bytes.data(), bytes.size(), length, false))
                         return ProbeState::Mismatch;
                     const std::string text(bytes.begin(), bytes.end());
@@ -636,16 +666,34 @@ namespace nextdumper::analysis
                     for (const auto &decoder : NoneDecoders(probe.Bytes.data() + textOffset))
                     {
                         uint64_t bytes = 0;
-                        const ProbeState state = PoolKnownPrefix(firstBlock, fields, decoder, bytes);
-                        anchor.Unknown = anchor.Unknown || state == ProbeState::Unknown;
+                        PoolPrefix prefix;
+                        prefix.Fields = fields;
+                        prefix.Decoder = decoder;
+                        prefix.CodeShape = codeShape;
+                        const ProbeState state = PoolKnownPrefix(firstBlock, fields, decoder, bytes, &prefix);
+                        prefix.Bytes = bytes;
+                        // 未成立的组合不会使根失效，已确认前缀在 Finish 中逐字节复核
                         if (state == ProbeState::Match)
                         {
+                            const auto sameObservation = std::find_if(anchor.Pools.begin(), anchor.Pools.end(),
+                                                                      [&](const PoolPrefix &value)
+                                                                      {
+                                                                          return value.CodeShape == codeShape &&
+                                                                                 SamePoolObservation(value, prefix) &&
+                                                                                 (!codeShape || value.Fields == prefix.Fields);
+                                                                      });
+                            if (sameObservation != anchor.Pools.end())
+                            {
+                                sameObservation->MultipleStrides = sameObservation->MultipleStrides ||
+                                                                   sameObservation->Fields.EntryStride != fields.EntryStride;
+                                continue;
+                            }
                             if (anchor.Pools.size() >= options_.MaxCandidates)
                             {
                                 result_.ResourceLimitReached = true;
                                 return;
                             }
-                            anchor.Pools.push_back({fields, decoder, bytes, codeShape});
+                            anchor.Pools.push_back(std::move(prefix));
                             ++result_.StrongPoolPrefixes;
                         }
                     }
@@ -763,38 +811,20 @@ namespace nextdumper::analysis
                                                         { return value.Fields == prefix.Fields; });
                         if (shape != poolShapes_.end())
                             AppendEvidence(contract.Evidence, shape->Evidence);
-                        TryCandidate(std::move(contract), tableIndex, prefix.Bytes);
+                        TryCandidate(std::move(contract), tableIndex, prefix.Bytes, &prefix);
                         continue;
                     }
 
-                    for (int32_t blocksBit = 1; blocksBit <= 24 && !memory_.Stopped(); ++blocksBit)
-                    {
-                        const uint64_t blockBytes = (uint64_t{1} << blocksBit) *
-                                                    static_cast<uint64_t>(prefix.Fields.EntryStride);
-                        if (blockBytes > kMaxBlockBytes)
-                            continue;
-                        for (int32_t wideBit = 0; wideBit < prefix.Fields.LengthShift; ++wideBit)
-                        {
-                            if (candidateKeys_.size() >= options_.MaxCandidates)
-                            {
-                                result_.ResourceLimitReached = true;
-                                break;
-                            }
-                            NameStoreContract contract;
-                            contract.Root = address;
-                            contract.Family = NameStoreFamily::Pool;
-                            contract.NamePool = prefix.Fields;
-                            contract.NamePool.BlocksBit = blocksBit;
-                            contract.NamePool.WideMask = static_cast<uint16_t>(uint16_t{1} << wideBit);
-                            contract.Evidence.push_back({EvidenceKind::HeaderLoad, table.FirstBlock,
-                                                         static_cast<uint64_t>(prefix.Fields.HeaderOffset)});
-                            contract.Evidence.push_back({EvidenceKind::TextOffset, table.FirstBlock,
-                                                         static_cast<uint64_t>(prefix.Fields.StringOffset)});
-                            TryCandidate(std::move(contract), tableIndex, prefix.Bytes);
-                        }
-                        if (result_.ResourceLimitReached)
-                            break;
-                    }
+                    // 窄字符前缀没有跨块 ID 或宽字符标志的正向证据，保留未解析字段
+                    NameStoreContract contract;
+                    contract.Root = address;
+                    contract.Family = NameStoreFamily::Pool;
+                    contract.NamePool = prefix.Fields;
+                    contract.Evidence.push_back({EvidenceKind::HeaderLoad, table.FirstBlock,
+                                                 static_cast<uint64_t>(prefix.Fields.HeaderOffset)});
+                    contract.Evidence.push_back({EvidenceKind::TextOffset, table.FirstBlock,
+                                                 static_cast<uint64_t>(prefix.Fields.StringOffset)});
+                    TryCandidate(std::move(contract), tableIndex, prefix.Bytes, &prefix);
                 }
                 if (anchor.Entry0 != 0)
                     InferArray(tableIndex, anchor);
@@ -1217,7 +1247,8 @@ namespace nextdumper::analysis
                 candidates_.push_back(std::move(candidate));
             }
 
-            void TryCandidate(NameStoreContract contract, size_t tableIndex, uint64_t prefixBytes)
+            void TryCandidate(NameStoreContract contract, size_t tableIndex, uint64_t prefixBytes,
+                              const PoolPrefix *poolPrefix = nullptr)
             {
                 const CandidateKey key = Key(contract);
                 if (memory_.Stopped() || candidateKeys_.contains(key))
@@ -1226,6 +1257,11 @@ namespace nextdumper::analysis
                 candidate.Contract = std::move(contract);
                 candidate.TableIndex = tableIndex;
                 candidate.PrefixBytes = prefixBytes;
+                if (poolPrefix)
+                {
+                    candidate.Prefix = *poolPrefix;
+                    candidate.UnresolvedReason = "pool-block-id-and-wide-mask-witnesses-unavailable";
+                }
                 const Table &table = tables_[tableIndex];
                 if (candidate.Contract.Family == NameStoreFamily::Pool)
                 {
@@ -1247,7 +1283,7 @@ namespace nextdumper::analysis
                 if (!candidate.Contract.Complete())
                 {
                     candidate.Unresolved = candidate.Contract.Family == NameStoreFamily::Array ||
-                                           candidate.Storage.State == ProbeState::Match;
+                                           candidate.Storage.State == ProbeState::Match || candidate.Prefix.has_value();
                     candidate.Incomplete = candidate.Storage.State == ProbeState::Unknown;
                     candidates_.push_back(std::move(candidate));
                     return;
@@ -1303,7 +1339,59 @@ namespace nextdumper::analysis
                 }
                 for (Candidate &candidate : candidates_)
                 {
+                    if (!candidate.Prefix || candidate.Contract.Complete())
+                        continue;
+                    PoolPrefix fresh = *candidate.Prefix;
+                    uint64_t bytes = 0;
                     const Table &table = tables_[candidate.TableIndex];
+                    uintptr_t block0 = 0;
+                    if (!memory_.ReadFreshBytes(table.Address, &block0, sizeof(block0)).Ok())
+                    {
+                        candidate.Incomplete = true;
+                        candidate.UnresolvedReason = "pool-block0-slot-unreadable";
+                        result_.ValidationIncomplete = true;
+                        continue;
+                    }
+                    if (block0 != table.FirstBlock)
+                    {
+                        candidate.PrefixContradicted = true;
+                        candidate.UnresolvedReason = "pool-block0-slot-changed";
+                        result_.ValidationIncomplete = true;
+                        continue;
+                    }
+                    const ProbeState state = PoolKnownPrefix(table.FirstBlock, fresh.Fields, fresh.Decoder,
+                                                             bytes, &fresh, true);
+                    fresh.Bytes = bytes;
+                    if (state != ProbeState::Match || !SamePoolObservation(*candidate.Prefix, fresh))
+                    {
+                        candidate.Incomplete = state == ProbeState::Unknown;
+                        candidate.PrefixContradicted = !candidate.Incomplete;
+                        candidate.UnresolvedReason = candidate.Incomplete ? "pool-prefix-unreadable"
+                                                                          : "pool-prefix-changed-or-unmapped";
+                        result_.ValidationIncomplete = true;
+                        continue;
+                    }
+                    candidate.CoveredObservation = std::any_of(candidates_.begin(), candidates_.end(),
+                                                               [&](const Candidate &other)
+                                                               {
+                                                                   return other.TableIndex == candidate.TableIndex &&
+                                                                          other.Accepted && !other.Incomplete && other.Prefix &&
+                                                                          SamePoolObservation(*other.Prefix, fresh);
+                                                               });
+                    if (candidate.CoveredObservation)
+                        candidate.Incomplete = false;
+                }
+                std::vector<size_t> observedPools;
+                for (size_t candidateIndex = 0; candidateIndex < candidates_.size(); ++candidateIndex)
+                {
+                    Candidate &candidate = candidates_[candidateIndex];
+                    const Table &table = tables_[candidate.TableIndex];
+                    if (candidate.PrefixContradicted)
+                    {
+                        ++result_.RejectedCandidates;
+                        RecordRoot(candidate.TableIndex, NameStoreFamily::Pool, candidate.UnresolvedReason);
+                        continue;
+                    }
                     const bool strongUnresolved = candidate.Unresolved &&
                                                   (candidate.StrongShape || table.Explicit ||
                                                    candidate.Storage.State == ProbeState::Match ||
@@ -1318,6 +1406,11 @@ namespace nextdumper::analysis
                     }
                     if (reference == ProbeState::Unknown)
                         candidate.Incomplete = true;
+                    if (candidate.CoveredObservation && !candidate.Incomplete)
+                    {
+                        RecordRoot(candidate.TableIndex, NameStoreFamily::Pool, "pool-prefix-covered-by-validated-layout");
+                        continue;
+                    }
                     if (candidate.Unresolved)
                     {
                         if (candidate.Contract.Family == NameStoreFamily::Pool)
@@ -1330,6 +1423,14 @@ namespace nextdumper::analysis
                         result_.ValidationIncomplete = result_.ValidationIncomplete || candidate.Incomplete || strongUnresolved;
                         if (candidate.Incomplete)
                             ++result_.CandidateReadFailures;
+                        if (candidate.Prefix && !candidate.Contract.Complete())
+                        {
+                            for (const auto &[slot, pointer] : path)
+                                candidate.Contract.Evidence.push_back({EvidenceKind::DataReference, slot, pointer});
+                            observedPools.push_back(candidateIndex);
+                            RecordRoot(candidate.TableIndex, NameStoreFamily::Pool, candidate.UnresolvedReason);
+                            continue;
+                        }
                         RecordRoot(candidate.TableIndex, candidate.Contract.Family,
                                    strongUnresolved ? "layout-or-publication-unresolved" : candidate.Unresolved ? "first-block-only"
                                                                                                                 : candidate.Validation.Failure);
@@ -1350,6 +1451,37 @@ namespace nextdumper::analysis
                     result_.Contracts.push_back(std::move(contract));
                     result_.Validations.push_back(std::move(candidate.Validation));
                     RecordRoot(candidate.TableIndex, result_.Contracts.back().Family, "validated");
+                }
+                for (const size_t index : observedPools)
+                {
+                    if (result_.Contracts.size() >= options_.MaxContracts)
+                    {
+                        result_.ResourceLimitReached = true;
+                        break;
+                    }
+                    Candidate &candidate = candidates_[index];
+                    const Table &table = tables_[candidate.TableIndex];
+                    auto contract = candidate.Contract;
+                    contract.State = ContractState::Observed;
+                    if (candidate.Prefix->MultipleStrides)
+                        contract.NamePool.EntryStride = 0;
+                    contract.Evidence.push_back({EvidenceKind::DataTable, contract.Root, table.FirstBlock});
+                    NameValidation validation;
+                    validation.ContractIndex = result_.Contracts.size();
+                    validation.Family = NameStoreFamily::Pool;
+                    validation.Root = table.Address;
+                    validation.BlocksAddress = table.Address;
+                    validation.Block0 = table.FirstBlock;
+                    validation.RootUsable = !candidate.Incomplete;
+                    validation.RequiredReadFailed = candidate.Incomplete;
+                    validation.Decoder = candidate.Prefix->Decoder;
+                    validation.Failure = candidate.UnresolvedReason;
+                    validation.FailureDetail = "known_entries=" + std::to_string(kKnownSamples) +
+                                               " block_id_witnesses=unmeasured wide_mask_witnesses=unmeasured";
+                    if (candidate.Prefix->MultipleStrides)
+                        validation.FailureDetail += " stride_witnesses=insufficient";
+                    result_.Contracts.push_back(std::move(contract));
+                    result_.Validations.push_back(std::move(validation));
                 }
                 if (result_.Contracts.empty())
                 {
