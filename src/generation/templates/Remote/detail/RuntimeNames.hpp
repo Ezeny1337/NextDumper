@@ -245,22 +245,27 @@ namespace NextDumper
         std::vector<std::uint8_t> raw;
         raw.reserve(maxCharacters * width);
         std::size_t charactersRead = 0;
+        std::vector<std::size_t> windows;
         const auto stable = [&](std::size_t byteCount)
         {
-            std::array<std::uint8_t, 64> bytes{};
-            for (std::size_t offset = 0; offset < byteCount;)
+            std::array<std::uint8_t, windowCharacters * sizeof(char16_t)> bytes{};
+            std::size_t offset = 0;
+            for (const std::size_t windowBytes : windows)
             {
-                std::size_t count = std::min(bytes.size(), byteCount - offset);
-                count -= count % width;
+                const std::size_t count = std::min(windowBytes, byteCount - offset);
                 TargetAddress readAddress = 0;
                 if (count == 0 || !Add(address, static_cast<std::uint32_t>(offset), readAddress))
-                    return false;
+                    return ReadStatus::AddressOverflow;
                 const ReadResult read = ReadExact(readAddress, bytes.data(), count);
-                if (!read.Ok() || std::memcmp(bytes.data(), raw.data() + offset, count) != 0)
-                    return false;
+                if (!read.Ok())
+                    return read.status;
+                if (std::memcmp(bytes.data(), raw.data() + offset, count) != 0)
+                    return ReadStatus::Incomplete;
                 offset += count;
+                if (offset == byteCount)
+                    return ReadStatus::Ok;
             }
-            return true;
+            return ReadStatus::Incomplete;
         };
 
         while (charactersRead < maxCharacters)
@@ -278,38 +283,48 @@ namespace NextDumper
                 const ReadResult read = ReadExact(windowAddress, window.data(), window.size());
                 if (!read.Ok())
                 {
+                    if (read.status != ReadStatus::ReadFailure && read.status != ReadStatus::PartialRead)
+                        return read.status;
                     lastStatus = read.status;
                     characters /= 2;
                     continue;
                 }
+                windows.push_back(byteCount);
                 raw.insert(raw.end(), window.begin(), window.end());
                 charactersRead += characters;
-                std::vector<std::uint8_t> decoded = raw;
-                if (!binding_.decoding.nameText.Apply(decoded.data(), decoded.size(), charactersRead, wide))
-                    return ReadStatus::Unsupported;
-
                 if (!wide)
                 {
-                    const auto end = std::find(decoded.begin(), decoded.end(), std::uint8_t{0});
-                    if (end != decoded.end())
+                    const auto end = std::find(raw.begin(), raw.end(), std::uint8_t{0});
+                    if (end != raw.end())
                     {
-                        const std::size_t byteCount = static_cast<std::size_t>(end - decoded.begin()) + 1;
-                        if (!stable(byteCount))
-                            return ReadStatus::Incomplete;
-                        result.assign(decoded.begin(), end);
+                        const std::size_t byteCount = static_cast<std::size_t>(end - raw.begin()) + 1;
+                        const ReadStatus stability = stable(byteCount);
+                        if (stability != ReadStatus::Ok)
+                            return stability;
+                        std::vector<std::uint8_t> decoded(raw.begin(), end);
+                        if (!binding_.decoding.nameText.Apply(decoded.data(), decoded.size(), decoded.size(), false))
+                            return ReadStatus::Unsupported;
+                        result.assign(decoded.begin(), decoded.end());
                         return ReadStatus::Ok;
                     }
                 }
                 else
                 {
-                    std::vector<char16_t> text(decoded.size() / sizeof(char16_t));
-                    std::memcpy(text.data(), decoded.data(), decoded.size());
-                    const auto end = std::find(text.begin(), text.end(), char16_t{0});
-                    if (end != text.end())
+                    std::vector<char16_t> rawText(raw.size() / sizeof(char16_t));
+                    std::memcpy(rawText.data(), raw.data(), raw.size());
+                    const auto end = std::find(rawText.begin(), rawText.end(), char16_t{0});
+                    if (end != rawText.end())
                     {
-                        const std::size_t length = static_cast<std::size_t>(end - text.begin());
-                        if (!stable((length + 1) * width))
-                            return ReadStatus::Incomplete;
+                        const std::size_t length = static_cast<std::size_t>(end - rawText.begin());
+                        const ReadStatus stability = stable((length + 1) * width);
+                        if (stability != ReadStatus::Ok)
+                            return stability;
+                        std::vector<std::uint8_t> decoded(raw.begin(),
+                                                          raw.begin() + static_cast<std::ptrdiff_t>(length * width));
+                        if (!binding_.decoding.nameText.Apply(decoded.data(), decoded.size(), length, true))
+                            return ReadStatus::Unsupported;
+                        std::vector<char16_t> text(decoded.size() / sizeof(char16_t));
+                        std::memcpy(text.data(), decoded.data(), decoded.size());
                         result.clear();
                         for (std::size_t index = 0; index < length; ++index)
                         {

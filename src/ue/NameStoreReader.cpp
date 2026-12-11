@@ -250,6 +250,7 @@ namespace nextdumper::ue
         std::vector<uint8_t> raw;
         raw.reserve(maxCharacters * width);
         size_t charactersRead = 0;
+        const uint64_t generation = memory_.AddressSpaceGeneration();
         const auto stable = [&](size_t byteCount)
         {
             std::array<uint8_t, 64> bytes{};
@@ -258,13 +259,19 @@ namespace nextdumper::ue
                 size_t count = std::min(bytes.size(), byteCount - offset);
                 count -= count % width;
                 const auto readAddress = AddOffset(address, static_cast<uintptr_t>(offset));
-                if (count == 0 || !readAddress ||
+                if (!readAddress)
+                    return false;
+                while (count >= width && !memory_.IsReadable(*readAddress, count))
+                    count = (count / 2) / width * width;
+                if (count < width || memory_.AddressSpaceGeneration() != generation ||
                     !memory_.ReadFreshBytes(*readAddress, bytes.data(), count).Ok() ||
+                    std::memcmp(bytes.data(), raw.data() + offset, count) != 0 ||
+                    !memory_.ReadBytes(*readAddress, bytes.data(), count).Ok() ||
                     std::memcmp(bytes.data(), raw.data() + offset, count) != 0)
                     return false;
                 offset += count;
             }
-            return true;
+            return memory_.AddressSpaceGeneration() == generation;
         };
 
         while (charactersRead < maxCharacters)
@@ -285,38 +292,41 @@ namespace nextdumper::ue
                 }
 
                 std::vector<uint8_t> window(byteCount);
-                if (!memory_.ReadBytes(*windowAddress, window.data(), window.size()).Ok())
-                {
-                    characters /= 2;
-                    continue;
-                }
+                // 探索窗口不进入采集快照，找到终止符后才提交名称实际占用的字节
+                if (memory_.AddressSpaceGeneration() != generation ||
+                    !memory_.ReadFreshBytes(*windowAddress, window.data(), window.size()).Ok())
+                    return std::nullopt;
                 raw.insert(raw.end(), window.begin(), window.end());
                 charactersRead += characters;
-                std::vector<uint8_t> decoded = raw;
-                if (!decode_.nameText(decoded, address, wide))
-                    return std::nullopt;
-
                 if (!wide)
                 {
-                    const auto end = std::find(decoded.begin(), decoded.end(), uint8_t{0});
-                    if (end != decoded.end())
+                    const auto end = std::find(raw.begin(), raw.end(), uint8_t{0});
+                    if (end != raw.end())
                     {
-                        const size_t byteCount = static_cast<size_t>(end - decoded.begin()) + 1;
+                        const size_t byteCount = static_cast<size_t>(end - raw.begin()) + 1;
                         if (!stable(byteCount))
                             return std::nullopt;
-                        return std::string(decoded.begin(), end);
+                        std::vector<uint8_t> decoded(raw.begin(), end);
+                        if (!decode_.nameText(decoded, address, false))
+                            return std::nullopt;
+                        return std::string(decoded.begin(), decoded.end());
                     }
                 }
                 else
                 {
-                    std::vector<char16_t> text(decoded.size() / sizeof(char16_t));
-                    std::memcpy(text.data(), decoded.data(), decoded.size());
-                    const auto end = std::find(text.begin(), text.end(), char16_t{0});
-                    if (end != text.end())
+                    std::vector<char16_t> rawText(raw.size() / sizeof(char16_t));
+                    std::memcpy(rawText.data(), raw.data(), raw.size());
+                    const auto end = std::find(rawText.begin(), rawText.end(), char16_t{0});
+                    if (end != rawText.end())
                     {
-                        const size_t length = static_cast<size_t>(end - text.begin());
+                        const size_t length = static_cast<size_t>(end - rawText.begin());
                         if (!stable((length + 1) * width))
                             return std::nullopt;
+                        std::vector<uint8_t> decoded(raw.begin(), raw.begin() + static_cast<ptrdiff_t>(length * width));
+                        if (!decode_.nameText(decoded, address, true))
+                            return std::nullopt;
+                        std::vector<char16_t> text(decoded.size() / sizeof(char16_t));
+                        std::memcpy(text.data(), decoded.data(), decoded.size());
                         std::string result;
                         for (size_t index = 0; index < length; ++index)
                         {
