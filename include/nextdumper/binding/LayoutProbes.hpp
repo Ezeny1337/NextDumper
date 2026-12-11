@@ -48,6 +48,11 @@ namespace nextdumper::binding
                                                  const NameContainerLayout &layout,
                                                  const DecodePlan &decode) const;
 
+        [[nodiscard]] LayoutProbeReport Validate(uintptr_t root,
+                                                 const NameContainerLayout &layout,
+                                                 const DecodePlan &decode,
+                                                 bool requireChunkWitness) const;
+
     private:
         [[nodiscard]] bool ReadString(uintptr_t address, int32_t length, bool wide,
                                       const DecodePlan &decode, std::string &out) const;

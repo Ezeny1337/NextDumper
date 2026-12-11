@@ -7,6 +7,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <string_view>
 
 #include "nextdumper/common/Hex.hpp"
 #include "nextdumper/common/UeHardcodedNames.hpp"
@@ -406,6 +407,14 @@ namespace nextdumper::binding
                                                 const NameContainerLayout &layout,
                                                 const DecodePlan &decode) const
     {
+        return Validate(root, layout, decode, false);
+    }
+
+    LayoutProbeReport NameLayoutProbe::Validate(uintptr_t root,
+                                                const NameContainerLayout &layout,
+                                                const DecodePlan &decode,
+                                                bool requireChunkWitness) const
+    {
         LayoutProbeReport report;
         if (root == 0 || !layout.IsValid() || !decode.IsValid() ||
             (layout.kind == NameContainerKind::Array && decode.nameText.RequiresLength()))
@@ -414,22 +423,30 @@ namespace nextdumper::binding
             return report;
         }
 
+        const uint64_t generation = memory_.AddressSpaceGeneration();
+        std::map<uintptr_t, uintptr_t> arrayPointers;
+        std::map<uintptr_t, uint32_t> arrayIndices;
+        int32_t arrayWitnesses = 0;
         uintptr_t entry0 = 0;
         if (layout.kind == NameContainerKind::Array)
         {
             const auto chunks = Add(root, static_cast<uintptr_t>(layout.array.chunksOffset));
             uintptr_t rawChunk = 0;
-            if (!chunks || !memory_.Read(*chunks, rawChunk))
+            if (!chunks || !memory_.ReadFreshBytes(*chunks, &rawChunk, sizeof(rawChunk)).Ok())
             {
+                report.incomplete = true;
                 report.failures.push_back("name array chunk table is unreadable");
                 return report;
             }
+            arrayPointers.emplace(*chunks, rawChunk);
             const uintptr_t chunk = decode.nameChunks(rawChunk, *chunks);
-            if (!memory_.Read(chunk, entry0))
+            if (!memory_.ReadFreshBytes(chunk, &entry0, sizeof(entry0)).Ok())
             {
+                report.incomplete = true;
                 report.failures.push_back("name array entry zero is unreadable");
                 return report;
             }
+            arrayPointers.emplace(chunk, entry0);
             entry0 = decode.nameEntry(entry0, chunk);
         }
         else
@@ -446,15 +463,127 @@ namespace nextdumper::binding
         }
 
         std::string none;
-        if (layout.kind == NameContainerKind::Array &&
-            (!ReadEntry(entry0, layout, decode, none) || none != "None"))
+        if (layout.kind == NameContainerKind::Array)
         {
-            report.failures.push_back("name entry zero did not decode to None");
-            return report;
+            const auto entryIndex = Add(entry0, static_cast<uintptr_t>(layout.array.entryIndexOffset));
+            uint32_t rawIndex0 = 0;
+            if (!entryIndex || !memory_.ReadFreshBytes(*entryIndex, &rawIndex0, sizeof(rawIndex0)).Ok())
+            {
+                report.incomplete = true;
+                report.failures.push_back("name array entry zero index is unreadable");
+                return report;
+            }
+            if ((decode.nameEntryIndex(rawIndex0, *entryIndex) >> 1) != 0)
+            {
+                report.failures.push_back("name array entry zero index is inconsistent");
+                return report;
+            }
+            arrayIndices.emplace(*entryIndex, rawIndex0);
+            if (!ReadEntry(entry0, layout, decode, none) || none != "None")
+            {
+                report.failures.push_back("name entry zero did not decode to None");
+                return report;
+            }
+
+            const auto chunks = Add(root, static_cast<uintptr_t>(layout.array.chunksOffset));
+            if (!chunks)
+            {
+                report.failures.push_back("name array chunk table address overflow");
+                return report;
+            }
+            size_t witnesses = 0;
+            bool foundLaterChunk = false;
+            for (int32_t chunkIndex = 1; chunkIndex < 8 && !foundLaterChunk; ++chunkIndex)
+            {
+                const auto chunkSlot = Scaled(*chunks, chunkIndex, static_cast<int32_t>(sizeof(uintptr_t)));
+                uintptr_t rawChunk = 0;
+                if (!chunkSlot || !memory_.ReadFreshBytes(*chunkSlot, &rawChunk, sizeof(rawChunk)).Ok())
+                {
+                    report.incomplete = true;
+                    report.failures.push_back("name array later chunk pointer is unreadable");
+                    return report;
+                }
+                arrayPointers.emplace(*chunkSlot, rawChunk);
+                const uintptr_t chunk = decode.nameChunks(rawChunk, *chunkSlot);
+                if (chunk == 0)
+                    break;
+                if (!memory_.IsReadable(chunk, sizeof(uintptr_t)))
+                {
+                    report.failures.push_back("name array later chunk is invalid");
+                    return report;
+                }
+                for (int32_t within = 0; within < std::min(16, layout.array.elementsPerChunk); ++within)
+                {
+                    const auto entrySlot = Scaled(chunk, within, static_cast<int32_t>(sizeof(uintptr_t)));
+                    uintptr_t rawEntry = 0;
+                    if (!entrySlot || !memory_.ReadFreshBytes(*entrySlot, &rawEntry, sizeof(rawEntry)).Ok())
+                    {
+                        report.incomplete = true;
+                        report.failures.push_back("name array later entry slot is unreadable");
+                        return report;
+                    }
+                    arrayPointers.emplace(*entrySlot, rawEntry);
+                    const uintptr_t entry = decode.nameEntry(rawEntry, *entrySlot);
+                    if (entry == 0)
+                        continue;
+                    const auto indexAddress = Add(entry, static_cast<uintptr_t>(layout.array.entryIndexOffset));
+                    uint32_t rawIndex = 0;
+                    if (!indexAddress || !memory_.ReadFreshBytes(*indexAddress, &rawIndex, sizeof(rawIndex)).Ok())
+                    {
+                        report.incomplete = true;
+                        report.failures.push_back("name array later entry index is unreadable");
+                        return report;
+                    }
+                    arrayIndices.emplace(*indexAddress, rawIndex);
+                    const uint64_t expected = static_cast<uint64_t>(chunkIndex) *
+                                                  static_cast<uint32_t>(layout.array.elementsPerChunk) +
+                                              static_cast<uint32_t>(within);
+                    if ((decode.nameEntryIndex(rawIndex, *indexAddress) >> 1) != expected)
+                    {
+                        report.failures.push_back("name array chunk size contradicts entry indices");
+                        return report;
+                    }
+                    if (++witnesses >= 2)
+                    {
+                        foundLaterChunk = true;
+                        break;
+                    }
+                }
+            }
+            for (const auto &[slot, expected] : arrayPointers)
+            {
+                uintptr_t current = 0;
+                if (!memory_.ReadFreshBytes(slot, &current, sizeof(current)).Ok() || current != expected)
+                {
+                    report.incomplete = true;
+                    report.failures.push_back("name array pointer snapshot changed or became unreadable");
+                    return report;
+                }
+            }
+            for (const auto &[field, expected] : arrayIndices)
+            {
+                uint32_t current = 0;
+                if (!memory_.ReadFreshBytes(field, &current, sizeof(current)).Ok() || current != expected)
+                {
+                    report.incomplete = true;
+                    report.failures.push_back("name array index snapshot changed or became unreadable");
+                    return report;
+                }
+            }
+            if (requireChunkWitness && witnesses < 2)
+            {
+                report.incomplete = true;
+                report.failures.push_back("inferred name array chunk size lacks current index witnesses");
+                return report;
+            }
+            arrayWitnesses = static_cast<int32_t>(witnesses);
+            report.evidence.push_back(witnesses >= 2
+                                          ? "name array chunk size corroborated by later entry indices"
+                                          : "name array supplied chunk size has no later-chunk index witnesses");
         }
 
-        report.tested = 1;
-        report.valid = 1;
+        report.tested = 1 + arrayWitnesses;
+        report.valid = report.tested;
         report.confidence = 1.0;
         report.accepted = true;
         if (layout.kind == NameContainerKind::Array)
@@ -473,6 +602,7 @@ namespace nextdumper::binding
                 return report;
             }
             const size_t blockSize = static_cast<size_t>(entriesPerBlock) * static_cast<size_t>(layout.pool.entryStride);
+            const uint64_t readFailuresBefore = memory_.Stats().failures;
             const uint64_t blockIndexLimit = uint64_t{1} << (31 - layout.pool.blocksBit);
             const auto addresses = layout.pool.Locate(root);
             std::array<uint32_t, 2> boundary{};
@@ -551,12 +681,16 @@ namespace nextdumper::binding
             }
             report.confidence = report.tested > 0 ? static_cast<double>(report.valid) / report.tested : 0;
             report.accepted = report.valid >= 8 && knownNames >= 3 && report.confidence == 1.0;
+            if (report.valid >= 8 && knownNames >= 3 &&
+                (std::string_view(stopReason) == "header-unreadable" || memory_.Stats().failures != readFailuresBefore))
+                report.incomplete = true;
             if (report.accepted && layout.pool.HasPublicationBoundary())
             {
                 uint32_t current = 0;
                 uint32_t cursor = 0;
                 const bool readable = addresses && memory_.ReadFreshBytes(addresses->currentBlock, &current, sizeof(current)).Ok() &&
                                       memory_.ReadFreshBytes(addresses->byteCursor, &cursor, sizeof(cursor)).Ok();
+                report.incomplete = report.incomplete || !readable || current != boundary[0] || cursor != boundary[1];
                 report.accepted = readable && current == boundary[0] && cursor == boundary[1] &&
                                   static_cast<uint64_t>(current) < blockIndexLimit && cursor <= blockSize &&
                                   cursor % static_cast<uint32_t>(layout.pool.entryStride) == 0 &&
@@ -568,6 +702,7 @@ namespace nextdumper::binding
                                                          static_cast<int32_t>(sizeof(uintptr_t)))
                                                 : std::nullopt;
                     report.accepted = slot && memory_.ReadFreshBytes(*slot, &publishedBlock, sizeof(publishedBlock)).Ok();
+                    report.incomplete = report.incomplete || !report.accepted;
                     if (report.accepted)
                     {
                         publishedBlock = decode.nameBlocks(publishedBlock, *slot);
@@ -589,6 +724,12 @@ namespace nextdumper::binding
                                       " stop_reason=" + stopReason);
             if (!report.accepted && report.failures.empty())
                 report.failures.push_back("name pool stride/header failed sequential name validation");
+        }
+        if (memory_.AddressSpaceGeneration() != generation)
+        {
+            report.accepted = false;
+            report.incomplete = true;
+            report.failures.push_back("address-space generation changed during name probe");
         }
         return report;
     }

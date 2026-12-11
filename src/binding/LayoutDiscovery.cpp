@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <tuple>
 
 #include "nextdumper/common/Hex.hpp"
+#include "nextdumper/binding/LayoutProbes.hpp"
 
 namespace nextdumper::binding
 {
@@ -56,22 +58,26 @@ namespace nextdumper::binding
             return leftOffset < rightOffset + rightSize && rightOffset < leftOffset + leftSize;
         }
 
-        constexpr int32_t kMaxChunkIndex = 0x1000;
-        int32_t CountChunkPrefix(const IMemorySource &memory, uintptr_t storage, const DecodePlan &decode)
+        constexpr int32_t kChunkPointerProbeBudget = 0x1000;
+        int32_t CountChunkPrefix(const IMemorySource &memory, uintptr_t storage, const DecodePlan &decode,
+                                 bool &probeLimitReached, bool &readIncomplete)
         {
             constexpr int32_t kWindowChunks = 64;
             int32_t prefix = 0;
-            for (int32_t base = 0; base < kMaxChunkIndex; base += kWindowChunks)
+            probeLimitReached = false;
+            readIncomplete = false;
+            for (int32_t base = 0; base < kChunkPointerProbeBudget; base += kWindowChunks)
             {
                 std::array<uintptr_t, kWindowChunks> window{};
                 const size_t bytes = static_cast<size_t>(kWindowChunks) * sizeof(uintptr_t);
                 const auto windowAddress = Scaled(storage, base, static_cast<int32_t>(sizeof(uintptr_t)));
                 if (!windowAddress)
+                {
+                    readIncomplete = true;
                     break;
+                }
                 const auto result = memory.ReadBytes(*windowAddress, window.data(), bytes);
-                const size_t available = result.transferred >= sizeof(uintptr_t)
-                                             ? result.transferred / sizeof(uintptr_t) * sizeof(uintptr_t)
-                                             : 0;
+                const size_t available = std::min(result.transferred, bytes) / sizeof(uintptr_t) * sizeof(uintptr_t);
                 bool stopped = false;
                 for (size_t index = 0; index * sizeof(uintptr_t) < available; ++index)
                 {
@@ -82,10 +88,16 @@ namespace nextdumper::binding
                     }
                     prefix = base + static_cast<int32_t>(index) + 1;
                 }
-                if (stopped || available < bytes)
+                if (stopped)
                     break;
+                if (!result.Ok())
+                {
+                    readIncomplete = true;
+                    break;
+                }
             }
-            return std::min(prefix, kMaxChunkIndex);
+            probeLimitReached = prefix == kChunkPointerProbeBudget && !readIncomplete;
+            return prefix;
         }
 
         bool ReadInt32(const IMemorySource &memory, uintptr_t address, int32_t &value)
@@ -122,6 +134,64 @@ namespace nextdumper::binding
             uintptr_t firstFunction = 0;
             return memory.Read(object, vtable) && IsReadablePointer(memory, vtable) && memory.Read(vtable, firstFunction) &&
                    firstFunction != 0 && memory.IsExecutable(firstFunction, sizeof(uintptr_t));
+        }
+
+        std::vector<int32_t> InferNameArrayChunkShifts(const IMemorySource &memory, uintptr_t chunks,
+                                                       int32_t slotStride, int32_t indexOffset,
+                                                       const DecodePlan &decode)
+        {
+            constexpr uint64_t maxElementsPerChunk = uint64_t{1} << 24;
+            constexpr size_t maxChunks = 8;
+            constexpr size_t slotsPerChunk = 16;
+            std::map<int32_t, size_t> witnesses;
+            if (slotStride != static_cast<int32_t>(sizeof(uintptr_t)) || indexOffset < 0)
+                return {};
+
+            for (size_t chunkIndex = 1; chunkIndex < maxChunks; ++chunkIndex)
+            {
+                const auto chunkSlot = Scaled(chunks, static_cast<int32_t>(chunkIndex),
+                                              static_cast<int32_t>(sizeof(uintptr_t)));
+                uintptr_t rawChunk = 0;
+                if (!chunkSlot || !memory.Read(*chunkSlot, rawChunk))
+                    break;
+                const uintptr_t chunk = decode.nameChunks(rawChunk, *chunkSlot);
+                if (chunk == 0)
+                    break;
+                if (!IsReadablePointer(memory, chunk))
+                    continue;
+
+                for (size_t within = 0; within < slotsPerChunk; ++within)
+                {
+                    const auto entrySlot = Scaled(chunk, static_cast<int32_t>(within), slotStride);
+                    uintptr_t rawEntry = 0;
+                    if (!entrySlot || !memory.Read(*entrySlot, rawEntry))
+                        break;
+                    const uintptr_t entry = decode.nameEntry(rawEntry, *entrySlot);
+                    if (entry == 0)
+                        continue;
+                    const auto indexAddress = Add(entry, static_cast<uintptr_t>(indexOffset));
+                    uint32_t rawIndex = 0;
+                    if (!indexAddress || !memory.Read(*indexAddress, rawIndex))
+                        continue;
+                    const uint64_t reported = decode.nameEntryIndex(rawIndex, *indexAddress) >> 1;
+                    if (reported < within)
+                        continue;
+                    const uint64_t difference = reported - within;
+                    if (difference % chunkIndex != 0)
+                        continue;
+                    const uint64_t elementsPerChunk = difference / chunkIndex;
+                    if (!std::has_single_bit(elementsPerChunk) || elementsPerChunk < 256 ||
+                        elementsPerChunk > maxElementsPerChunk)
+                        continue;
+                    ++witnesses[static_cast<int32_t>(std::countr_zero(elementsPerChunk))];
+                }
+            }
+
+            std::vector<int32_t> shifts;
+            for (const auto &[shift, count] : witnesses)
+                if (count >= 2)
+                    shifts.push_back(shift);
+            return shifts;
         }
 
         // AddSingle/AddRange 先递增 NumElements 再返回索引，调用方随后才填充该槽位，FreeUObjectIndex 只清空槽位，从不回退计数
@@ -374,6 +444,8 @@ namespace nextdumper::binding
         struct ChunkFacts
         {
             int32_t prefix = 0;
+            bool probeLimitReached = false;
+            bool readIncomplete = false;
             std::vector<int32_t> matchingOffsets;
         };
         std::map<uintptr_t, ChunkFacts> chunkFacts;
@@ -383,7 +455,7 @@ namespace nextdumper::binding
             if (cached != chunkFacts.end())
                 return cached->second;
             ChunkFacts facts;
-            facts.prefix = CountChunkPrefix(memory_, storage, decode);
+            facts.prefix = CountChunkPrefix(memory_, storage, decode, facts.probeLimitReached, facts.readIncomplete);
             if (facts.prefix > 0)
             {
                 for (int32_t offset = 0; offset <= headerBytes - static_cast<int32_t>(sizeof(int32_t)); offset += 4)
@@ -770,14 +842,44 @@ namespace nextdumper::binding
                         if (!ReadInt32(memory_, maxChunksAddress, maxChunks))
                             continue;
                         maxChunks = decode.objectCount(maxChunks, maxChunksAddress);
-                        if (maxChunks <= 0 || maxChunks > 0x1000 || maxElements % maxChunks != 0)
+                        if (maxChunks <= 0 || maxElements % maxChunks != 0)
                             continue;
                         const int32_t elementsPerChunk = maxElements / maxChunks;
-                        // NumChunks 取窗口内取值等于 chunk 表实测连续非空前缀数的字段
-                        // 该关系只依赖 chunk 表本身，不假设它与 MaxChunks 相邻
+                        // NumChunks must be an independent field equal to the observed chunk prefix.
                         const ChunkFacts &facts = chunkFactsFor(storage);
-                        if (facts.prefix <= 0 || facts.prefix > maxChunks ||
-                            static_cast<int64_t>(facts.prefix) * elementsPerChunk < count)
+                        if (elementsPerChunk <= 0 || facts.prefix <= 0 || facts.prefix > maxChunks)
+                            continue;
+                        if ((facts.readIncomplete || facts.probeLimitReached) && facts.prefix < maxChunks)
+                        {
+                            bool viable = false;
+                            for (int packed = 0; packed <= (sizeof(uintptr_t) == 8 ? 1 : 0); ++packed)
+                                viable = shapeFor(storage, true, packed != 0, elementsPerChunk).valid || viable;
+                            const bool hasCountField = std::any_of(facts.matchingOffsets.begin(), facts.matchingOffsets.end(),
+                                                                   [&](int32_t offset)
+                                                                   {
+                                                                       constexpr int32_t pointerSize = static_cast<int32_t>(sizeof(uintptr_t));
+                                                                       return !Overlaps(pointerOffset, pointerSize, countOffset, 4) &&
+                                                                              !Overlaps(pointerOffset, pointerSize, maxElementsOffset, 4) &&
+                                                                              !Overlaps(pointerOffset, pointerSize, maxChunksOffset, 4) &&
+                                                                              !Overlaps(pointerOffset, pointerSize, offset, 4) &&
+                                                                              countOffset != maxElementsOffset &&
+                                                                              countOffset != maxChunksOffset && countOffset != offset &&
+                                                                              maxElementsOffset != maxChunksOffset &&
+                                                                              maxElementsOffset != offset && maxChunksOffset != offset;
+                                                                   });
+                            if (viable && hasCountField)
+                            {
+                                result.chunkProbeIncomplete = true;
+                                if (chunkEvidence++ < kMaxDiscoveryEvidence)
+                                    result.Evidence.push_back("chunked status=incomplete reason=chunk-prefix-probe"
+                                                              " observed=" +
+                                                              std::to_string(facts.prefix) +
+                                                              " probe_limit=" + std::to_string(facts.probeLimitReached) +
+                                                              " read_incomplete=" + std::to_string(facts.readIncomplete));
+                            }
+                            continue;
+                        }
+                        if (static_cast<int64_t>(facts.prefix) * elementsPerChunk < count)
                             continue;
                         for (const int32_t numChunksOffset : facts.matchingOffsets)
                         {
@@ -1009,7 +1111,7 @@ namespace nextdumper::binding
                                      " max_chunks=" + std::to_string(maxChunks) +
                                      " num_chunks=" + std::to_string(numChunks);
                 if (count < 64 || count > 0x08000000 || maxElements < count || maxElements > 0x08000000 ||
-                    maxChunks <= 0 || maxChunks > 0x1000 || numChunks <= 0 || numChunks > maxChunks)
+                    maxChunks <= 0 || numChunks <= 0 || numChunks > maxChunks)
                 {
                     result.Evidence.push_back(prefix + " status=rejected reason=field-relations");
                     continue;
@@ -1192,30 +1294,65 @@ namespace nextdumper::binding
                                             std::string &name) const
     {
         uint16_t header = 0;
-        const uintptr_t headerAddress = entry + static_cast<uintptr_t>(layout.entryHeaderOffset);
-        if (!memory_.Read(headerAddress, header))
+        const auto headerAddress = Add(entry, static_cast<uintptr_t>(layout.entryHeaderOffset));
+        if (!headerAddress || !memory_.Read(*headerAddress, header))
             return false;
-        header = decode.nameHeader(header, headerAddress);
+        header = decode.nameHeader(header, *headerAddress);
         const int32_t length = static_cast<int32_t>(header >> layout.entryLengthShift);
         if (length != 4 || (header & layout.entryWideMask) != 0)
             return false;
         std::array<uint8_t, 4> text{};
-        const uintptr_t stringAddress = entry + static_cast<uintptr_t>(layout.entryStringOffset);
-        if (!memory_.ReadBytes(stringAddress, text.data(), text.size()).Ok() ||
-            !decode.nameText(text, stringAddress, false))
+        const auto stringAddress = Add(entry, static_cast<uintptr_t>(layout.entryStringOffset));
+        if (!stringAddress || !memory_.ReadBytes(*stringAddress, text.data(), text.size()).Ok() ||
+            !decode.nameText(text, *stringAddress, false))
             return false;
         name.assign(reinterpret_cast<const char *>(text.data()), text.size());
         return true;
     }
 
     std::vector<std::pair<NameContainerLayout, double>> NameLayoutDiscovery::Discover(
-        uintptr_t root,
-        const DecodePlan &decode,
-        int32_t maxCandidates) const
+        uintptr_t root, const DecodePlan &decode, int32_t maxCandidates) const
+    {
+        bool searchIncomplete = false;
+        auto layouts = Discover(root, decode, maxCandidates, searchIncomplete);
+        if (searchIncomplete)
+            layouts.clear();
+        return layouts;
+    }
+
+    std::vector<std::pair<NameContainerLayout, double>> NameLayoutDiscovery::Discover(
+        uintptr_t root, const DecodePlan &decode, int32_t maxCandidates, bool &searchIncomplete) const
     {
         std::vector<std::pair<NameContainerLayout, double>> result;
+        searchIncomplete = false;
         if (root == 0 || maxCandidates <= 0 || !memory_.IsReadable(root, 0x100))
             return result;
+        const auto appendCandidate = [&](NameContainerLayout layout, double score)
+        {
+            if (std::any_of(result.begin(), result.end(), [&](const auto &candidate)
+                            { return candidate.first.kind == layout.kind &&
+                                     (layout.kind == NameContainerKind::Pool ? candidate.first.pool.blocksOffset == layout.pool.blocksOffset &&
+                                                                                   candidate.first.pool.blocksBit == layout.pool.blocksBit &&
+                                                                                   candidate.first.pool.entryStride == layout.pool.entryStride &&
+                                                                                   candidate.first.pool.entryHeaderOffset == layout.pool.entryHeaderOffset &&
+                                                                                   candidate.first.pool.entryStringOffset == layout.pool.entryStringOffset &&
+                                                                                   candidate.first.pool.entryLengthShift == layout.pool.entryLengthShift &&
+                                                                                   candidate.first.pool.entryWideMask == layout.pool.entryWideMask &&
+                                                                                   candidate.first.pool.currentBlockFromBlocks == layout.pool.currentBlockFromBlocks &&
+                                                                                   candidate.first.pool.byteCursorFromBlocks == layout.pool.byteCursorFromBlocks
+                                                                             : candidate.first.array.chunksOffset == layout.array.chunksOffset &&
+                                                                                   candidate.first.array.elementsPerChunk == layout.array.elementsPerChunk &&
+                                                                                   candidate.first.array.entryIndexOffset == layout.array.entryIndexOffset &&
+                                                                                   candidate.first.array.entryStringOffset == layout.array.entryStringOffset); }))
+                return true;
+            if (static_cast<int32_t>(result.size()) >= maxCandidates)
+            {
+                searchIncomplete = true;
+                return false;
+            }
+            result.emplace_back(std::move(layout), score);
+            return true;
+        };
 
         for (int32_t pointerOffset = 0; pointerOffset <= 0x100 - static_cast<int32_t>(sizeof(uintptr_t)); pointerOffset += 4)
         {
@@ -1239,9 +1376,7 @@ namespace nextdumper::binding
                             continue;
                         for (int32_t stride : {2, 4})
                         {
-                            // 0x10 是 UE 标准块大小，厂商变体只在其不通过校验时才有机会
-                            // 每个组合只采用首个通过的候选，重复布局会让下游探针判定为歧义并整体拒绝
-                            for (int32_t blocksBit : {0x10, 0x0e, 0x12})
+                            for (int32_t blocksBit = 1; blocksBit <= 24; ++blocksBit)
                             {
                                 NamePoolLayout pool;
                                 pool.blocksOffset = pointerOffset;
@@ -1276,10 +1411,12 @@ namespace nextdumper::binding
                                 NameContainerLayout layout;
                                 layout.kind = NameContainerKind::Pool;
                                 layout.pool = pool;
-                                result.emplace_back(std::move(layout), 0.90);
-                                if (static_cast<int32_t>(result.size()) >= maxCandidates)
+                                const LayoutProbeReport prefix = NameLayoutProbe(memory_).Validate(root, layout, decode);
+                                searchIncomplete = searchIncomplete || prefix.incomplete;
+                                if (!prefix.accepted)
+                                    continue;
+                                if (!appendCandidate(std::move(layout), 0.90))
                                     return result;
-                                break;
                             }
                         }
                     }
@@ -1306,49 +1443,51 @@ namespace nextdumper::binding
             if (!IsReadablePointer(memory_, entry))
                 continue;
 
-            int32_t stringOffset = -1;
+            std::vector<int32_t> stringOffsets;
             for (int32_t offset = 0; offset <= 0x20 - 4; offset += 2)
             {
                 std::array<uint8_t, 4> text{};
-                const uintptr_t stringAddress = entry + static_cast<uintptr_t>(offset);
-                if (memory_.ReadBytes(stringAddress, text.data(), text.size()).Ok() &&
-                    decode.nameText(text, stringAddress, false) &&
+                const auto stringAddress = Add(entry, static_cast<uintptr_t>(offset));
+                if (stringAddress && memory_.ReadBytes(*stringAddress, text.data(), text.size()).Ok() &&
+                    decode.nameText(text, *stringAddress, false) &&
                     std::memcmp(text.data(), "None", 4) == 0)
-                {
-                    stringOffset = offset;
-                    break;
-                }
+                    stringOffsets.push_back(offset);
             }
-            if (stringOffset < 0)
+            if (stringOffsets.empty())
                 continue;
 
-            int32_t indexOffset = -1;
-            for (int32_t offset = 0; offset <= stringOffset; offset += 4)
+            for (const int32_t stringOffset : stringOffsets)
             {
-                int32_t indexValue = 0;
-                if (!memory_.Read(entry + static_cast<uintptr_t>(offset), indexValue))
-                    continue;
-                indexValue = static_cast<int32_t>(decode.nameEntryIndex(static_cast<uint32_t>(indexValue), entry + static_cast<uintptr_t>(offset)) >> 1);
-                if (indexValue == 0)
+                std::vector<int32_t> indexOffsets;
+                for (int32_t offset = 0; offset + static_cast<int32_t>(sizeof(uint32_t)) <= stringOffset;
+                     offset += static_cast<int32_t>(sizeof(uint32_t)))
                 {
-                    indexOffset = offset;
-                    break;
+                    int32_t indexValue = 0;
+                    const auto indexAddress = Add(entry, static_cast<uintptr_t>(offset));
+                    if (indexAddress && memory_.Read(*indexAddress, indexValue) &&
+                        (decode.nameEntryIndex(static_cast<uint32_t>(indexValue), *indexAddress) >> 1) == 0)
+                        indexOffsets.push_back(offset);
+                }
+                for (const int32_t indexOffset : indexOffsets)
+                {
+                    const auto shifts = InferNameArrayChunkShifts(memory_, chunksAddress,
+                                                                  static_cast<int32_t>(sizeof(uintptr_t)),
+                                                                  indexOffset, decode);
+                    for (const int32_t shift : shifts)
+                    {
+                        NameArrayLayout array;
+                        array.chunksOffset = chunksOffset;
+                        array.elementsPerChunk = 1 << shift;
+                        array.entryIndexOffset = indexOffset;
+                        array.entryStringOffset = stringOffset;
+                        NameContainerLayout layout;
+                        layout.kind = NameContainerKind::Array;
+                        layout.array = array;
+                        if (!appendCandidate(std::move(layout), 0.80))
+                            return result;
+                    }
                 }
             }
-            if (indexOffset < 0)
-                continue;
-
-            NameArrayLayout array;
-            array.chunksOffset = chunksOffset;
-            array.elementsPerChunk = 0x4000;
-            array.entryIndexOffset = indexOffset;
-            array.entryStringOffset = stringOffset;
-            NameContainerLayout layout;
-            layout.kind = NameContainerKind::Array;
-            layout.array = array;
-            result.emplace_back(std::move(layout), 0.80);
-            if (static_cast<int32_t>(result.size()) >= maxCandidates)
-                break;
         }
         return result;
     }

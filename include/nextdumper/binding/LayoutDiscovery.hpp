@@ -33,6 +33,7 @@ namespace nextdumper::binding
         std::vector<std::string> Evidence;
         bool candidateOverflow = false;
         bool fixedProbeIncomplete = false;
+        bool chunkProbeIncomplete = false;
     };
 
     class ObjectLayoutDiscovery
@@ -80,6 +81,12 @@ namespace nextdumper::binding
             uintptr_t root,
             const DecodePlan &decode,
             int32_t maxCandidates = 32) const;
+
+        [[nodiscard]] std::vector<std::pair<NameContainerLayout, double>> Discover(
+            uintptr_t root,
+            const DecodePlan &decode,
+            int32_t maxCandidates,
+            bool &searchIncomplete) const;
 
     private:
         [[nodiscard]] bool ReadPointer(uintptr_t address, uintptr_t &value) const;

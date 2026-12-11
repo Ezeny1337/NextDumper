@@ -191,6 +191,7 @@ namespace nextdumper::binding
         std::optional<RuntimeBinding> bestBinding;
         double bestObjectScore = -1.0;
         double bestNameScore = -1.0;
+        bool nameIdentityAmbiguous = false;
         size_t semanticRejections = 0;
         struct FixedIdentity
         {
@@ -204,10 +205,28 @@ namespace nextdumper::binding
 
             bool operator==(const FixedIdentity &) const = default;
         };
+        struct ChunkedIdentity
+        {
+            uintptr_t chunks = 0;
+            uintptr_t count = 0;
+            uintptr_t capacity = 0;
+            uintptr_t numChunks = 0;
+            uintptr_t maxChunks = 0;
+            int32_t elementsPerChunk = -1;
+            int32_t itemObjectOffset = -1;
+            int32_t itemStride = -1;
+            int32_t itemIndexOffset = -1;
+            bool packedPointers = false;
+
+            bool operator==(const ChunkedIdentity &) const = default;
+        };
         std::optional<FixedIdentity> validatedFixedIdentity;
+        std::optional<ChunkedIdentity> validatedChunkedLayout;
         bool fixedIdentityAmbiguous = false;
         bool validatedChunkedIdentity = false;
+        bool objectIdentityAmbiguous = false;
         bool objectSearchIncomplete = false;
+        bool nameSearchIncomplete = false;
         const auto fixedIdentityFor = [](uintptr_t root, const ObjectContainerLayout &layout)
             -> std::optional<FixedIdentity>
         {
@@ -233,39 +252,37 @@ namespace nextdumper::binding
             uintptr_t root;
             std::vector<std::pair<NameContainerLayout, double>> layouts;
             std::vector<LayoutProbeReport> reports;
+            bool searchIncomplete = false;
         };
         std::vector<NameCandidates> discoveredNames;
         for (uintptr_t nameRoot : nameRoots)
         {
             if (progress)
                 progress("binding: probing name root=" + Hex(nameRoot));
-            NameCandidates group{nameRoot,
-                                 hints.names && appliesTo(hints.nameRoot, nameRoot)
-                                     ? std::vector<std::pair<NameContainerLayout, double>>{{*hints.names, 1.0}}
-                                     : nameDiscovery.Discover(nameRoot, decode),
-                                 {}};
+            NameCandidates group;
+            group.root = nameRoot;
+            const bool suppliedLayout = hints.names && appliesTo(hints.nameRoot, nameRoot);
+            if (suppliedLayout)
+                group.layouts = {{*hints.names, 1.0}};
+            else
+                group.layouts = nameDiscovery.Discover(nameRoot, decode, 32, group.searchIncomplete);
             for (const auto &[layout, score] : group.layouts)
             {
                 (void)score;
-                group.reports.push_back(nameProbe.Validate(nameRoot, layout, decode));
+                group.reports.push_back(nameProbe.Validate(nameRoot, layout, decode, !suppliedLayout));
+                group.searchIncomplete = group.searchIncomplete || group.reports.back().incomplete;
             }
             const size_t accepted = static_cast<size_t>(std::count_if(group.reports.begin(), group.reports.end(),
                                                                       [](const LayoutProbeReport &report)
                                                                       { return report.accepted; }));
-            if (accepted > 1)
-            {
-                if (progress)
-                    progress("binding: ambiguous name layout at root=" + Hex(nameRoot));
-                for (auto &report : group.reports)
-                {
-                    report.accepted = false;
-                    report.failures.push_back("multiple distinct name layouts passed validation");
-                }
-            }
+            if (accepted > 1 && progress)
+                progress("binding: deferring name-layout ambiguity to semantic validation at root=" + Hex(nameRoot));
+            nameSearchIncomplete = nameSearchIncomplete || group.searchIncomplete;
             if (progress)
             {
                 progress("binding_name_root root=" + Hex(nameRoot) +
                          " candidates=" + std::to_string(group.layouts.size()) +
+                         " search_incomplete=" + std::to_string(group.searchIncomplete) +
                          " validated=" + std::to_string(accepted) + " ambiguous=" + std::to_string(accepted > 1));
                 for (size_t index = 0; index < group.layouts.size(); ++index)
                 {
@@ -285,6 +302,12 @@ namespace nextdumper::binding
             }
             discoveredNames.push_back(std::move(group));
         }
+        if (nameSearchIncomplete)
+        {
+            if (progress)
+                progress("binding_validation accepted=0 reason=name-candidate-search-incomplete");
+            return std::nullopt;
+        }
 
         // 等价根节点必须指代相同的 table slots，而不仅仅是相同的首个 block
         // 解码器回调函数接收的是槽位地址，因此这种机制同样保证了其输入参数的稳定性
@@ -302,6 +325,36 @@ namespace nextdumper::binding
                    left.entryHeaderOffset == right.entryHeaderOffset && left.entryStringOffset == right.entryStringOffset &&
                    left.entryLengthShift == right.entryLengthShift && left.entryWideMask == right.entryWideMask;
         };
+        const auto sameNameLayout = [&](uintptr_t leftRoot, const NameContainerLayout &left,
+                                        uintptr_t rightRoot, const NameContainerLayout &right)
+        {
+            if (left.kind != right.kind)
+                return false;
+            if (left.kind == NameContainerKind::Pool)
+                return samePool(leftRoot, left.pool, rightRoot, right.pool);
+            if (leftRoot > UINTPTR_MAX - static_cast<uintptr_t>(left.array.chunksOffset) ||
+                rightRoot > UINTPTR_MAX - static_cast<uintptr_t>(right.array.chunksOffset))
+                return false;
+            const uintptr_t leftChunks = leftRoot + static_cast<uintptr_t>(left.array.chunksOffset);
+            const uintptr_t rightChunks = rightRoot + static_cast<uintptr_t>(right.array.chunksOffset);
+            if ((left.array.numElementsOffset >= 0) != (right.array.numElementsOffset >= 0))
+                return false;
+            if (left.array.numElementsOffset >= 0 &&
+                (leftRoot > UINTPTR_MAX - static_cast<uintptr_t>(left.array.numElementsOffset) ||
+                 rightRoot > UINTPTR_MAX - static_cast<uintptr_t>(right.array.numElementsOffset) ||
+                 leftRoot + static_cast<uintptr_t>(left.array.numElementsOffset) !=
+                     rightRoot + static_cast<uintptr_t>(right.array.numElementsOffset)))
+                return false;
+            return leftChunks == rightChunks && left.array.elementsPerChunk == right.array.elementsPerChunk &&
+                   left.array.entryIndexOffset == right.array.entryIndexOffset &&
+                   left.array.entryStringOffset == right.array.entryStringOffset;
+        };
+        struct ValidatedNameIdentity
+        {
+            uintptr_t root = 0;
+            NameContainerLayout layout;
+        };
+        std::vector<ValidatedNameIdentity> validatedNames;
 
         for (const ResolvedObjectRoot &objectRoot : objectRoots)
         {
@@ -334,7 +387,8 @@ namespace nextdumper::binding
                     // 标准候选被数据否定后按结构族探测；固定族保留 P/Max/Num 的字段身份
                     const ObjectLayoutDiscoveryResult discovered =
                         objectDiscovery.Discover(objectRoot.address, decode);
-                    objectCandidatesIncomplete = discovered.candidateOverflow || discovered.fixedProbeIncomplete;
+                    objectCandidatesIncomplete = discovered.candidateOverflow || discovered.fixedProbeIncomplete ||
+                                                 discovered.chunkProbeIncomplete;
                     for (const std::string &line : discovered.Evidence)
                     {
                         if (progress)
@@ -401,9 +455,10 @@ namespace nextdumper::binding
                         auto objectSchema = std::make_shared<ue::EngineSchema>();
                         binding.report.semanticValidationPassed =
                             ue::ValidateBindingObjects(memory_, binding, semantics, objectSchema.get());
-                        if (objectLayout.kind == ObjectContainerKind::Fixed && !semantics.evidenceComplete)
+                        if (!semantics.evidenceComplete)
                         {
                             objectSearchIncomplete = true;
+                            nameSearchIncomplete = true;
                             binding.report.semanticValidationPassed = false;
                         }
                         if (!binding.report.semanticValidationPassed)
@@ -419,6 +474,17 @@ namespace nextdumper::binding
                                     progress("binding_semantics evidence=" + evidence);
                             }
                             continue;
+                        }
+                        const auto previousName = std::find_if(validatedNames.begin(), validatedNames.end(),
+                                                               [&](const ValidatedNameIdentity &identity)
+                                                               {
+                                                                   return sameNameLayout(identity.root, identity.layout,
+                                                                                         nameRoot, nameLayout);
+                                                               });
+                        if (previousName == validatedNames.end())
+                        {
+                            nameIdentityAmbiguous = nameIdentityAmbiguous || !validatedNames.empty();
+                            validatedNames.push_back({nameRoot, nameLayout});
                         }
                         if (objectLayout.kind == ObjectContainerKind::Fixed)
                         {
@@ -436,6 +502,32 @@ namespace nextdumper::binding
                         }
                         else
                         {
+                            const auto address = [root = objectRoot.address](int32_t offset) -> std::optional<uintptr_t>
+                            {
+                                if (offset < 0)
+                                    return uintptr_t{0};
+                                if (static_cast<uintptr_t>(offset) > UINTPTR_MAX - root)
+                                    return std::nullopt;
+                                return root + static_cast<uintptr_t>(offset);
+                            };
+                            const auto chunks = address(objectLayout.objectsOffset);
+                            const auto count = address(objectLayout.numElementsOffset);
+                            const auto capacity = address(objectLayout.maxElementsOffset);
+                            const auto numChunks = address(objectLayout.numChunksOffset);
+                            const auto maxChunks = address(objectLayout.maxChunksOffset);
+                            if (!chunks || !count || !capacity || !numChunks || !maxChunks)
+                            {
+                                objectIdentityAmbiguous = true;
+                                continue;
+                            }
+                            const ChunkedIdentity identity{*chunks, *count, *capacity, *numChunks, *maxChunks,
+                                                           objectLayout.elementsPerChunk, objectLayout.itemObjectOffset,
+                                                           objectLayout.itemStride, objectLayout.itemIndexOffset,
+                                                           objectLayout.packedPointers};
+                            if (validatedChunkedLayout && *validatedChunkedLayout != identity)
+                                objectIdentityAmbiguous = true;
+                            else
+                                validatedChunkedLayout = identity;
                             validatedChunkedIdentity = true;
                             fixedIdentityAmbiguous = fixedIdentityAmbiguous || validatedFixedIdentity.has_value();
                         }
@@ -500,16 +592,18 @@ namespace nextdumper::binding
                 progress("binding_validation accepted=0 reason=address-space-generation-changed");
             return std::nullopt;
         }
-        if (objectSearchIncomplete)
+        if (objectSearchIncomplete || nameSearchIncomplete || nameIdentityAmbiguous)
         {
             if (progress)
-                progress("binding_validation accepted=0 reason=object-candidate-search-incomplete");
+                progress("binding_validation accepted=0 reason=candidate-search-incomplete object=" +
+                         std::to_string(objectSearchIncomplete) + " name=" + std::to_string(nameSearchIncomplete) +
+                         " name_identity_ambiguous=" + std::to_string(nameIdentityAmbiguous));
             return std::nullopt;
         }
-        if (fixedIdentityAmbiguous)
+        if (fixedIdentityAmbiguous || objectIdentityAmbiguous)
         {
             if (progress)
-                progress("binding_validation accepted=0 reason=fixed-identity-ambiguous");
+                progress("binding_validation accepted=0 reason=object-identity-ambiguous");
             return std::nullopt;
         }
         if (bestBinding && progress)
