@@ -944,6 +944,13 @@ namespace nextdumper::analysis
             bool ReadLimited = false;
             bool Passed = false;
 
+            [[nodiscard]] bool HasConsistentEvidence() const
+            {
+                return Stats.ReadFailures == 0 && Stats.IndexContradictions == 0 &&
+                       Stats.Valid >= 8 && Stats.InvalidBetweenValid <= Stats.Valid &&
+                       Stats.DerivedCount > 0;
+            }
+
             [[nodiscard]] bool Complete() const
             {
                 return !BudgetLimited && !ReadLimited && Stats.ReadFailures == 0 &&
@@ -1050,10 +1057,7 @@ namespace nextdumper::analysis
             }
             if (memory.AddressSpaceGeneration() != outcome.Generation)
                 outcome.ReadLimited = true;
-            outcome.Passed = outcome.Complete() && outcome.Stats.ReadFailures == 0 &&
-                             outcome.Stats.IndexContradictions == 0 &&
-                             outcome.Stats.Valid >= 8 && outcome.Stats.InvalidBetweenValid <= outcome.Stats.Valid &&
-                             outcome.Stats.DerivedCount > 0;
+            outcome.Passed = outcome.Complete() && outcome.HasConsistentEvidence();
             return outcome;
         }
 
@@ -2342,16 +2346,16 @@ namespace nextdumper::analysis
                                                          {
                                                              if (!scan)
                                                                  outcome = ObjectHeaderOutcome::NotEvaluated;
-                                                             else if (scan->Complete() && memory.AddressSpaceGeneration() != scan->Generation)
+                                                             else if (memory.AddressSpaceGeneration() != scan->Generation)
                                                                  outcome = ObjectHeaderOutcome::BoundaryChanged;
-                                                             else if (scan->Complete() && scan->Stats.DerivedCount > header.MaxElements)
+                                                             else if (scan->Stats.DerivedCount > header.MaxElements)
                                                                  outcome = ObjectHeaderOutcome::CapacityContradicted;
-                                                             else if (scan->Complete() && scan->Stats.DerivedCount > countAtGate)
+                                                             else if (scan->Stats.DerivedCount > countAtGate)
                                                                  outcome = ObjectHeaderOutcome::DerivedExceedsCount;
                                                              else if (!scan->Complete())
                                                              {
                                                                  outcome = scan->BudgetLimited ? ObjectHeaderOutcome::BudgetStarved : ObjectHeaderOutcome::ReadIncomplete;
-                                                                 usable = scan->Passed;
+                                                                 usable = scan->HasConsistentEvidence();
                                                              }
                                                              else if (!scan->Passed)
                                                                  outcome = ObjectHeaderOutcome::FullScanRejected;
