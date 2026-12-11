@@ -81,6 +81,7 @@ namespace nextdumper::analysis
 
         bool bSignExtends = false;
         bool bWritesBackBase = false;
+        bool bUnprivilegedAccess = false; // LDRT/STRT 执行非特权内存访问
         bool bClobbersAll = false;
         bool bExactAddress = false;
         bool bComposes = false;

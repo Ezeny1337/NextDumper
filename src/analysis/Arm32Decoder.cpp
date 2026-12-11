@@ -227,6 +227,7 @@ namespace nextdumper::analysis
                 out.Base = base;
                 out.Offset = offset;
                 out.bWritesBackBase = !preIndexed || writeBack;
+                out.bUnprivilegedAccess = !preIndexed && writeBack;
                 out.AccessWidth = byteAccess ? 1 : 4;
                 out.Kind = load ? InstructionKind::Load : InstructionKind::Store;
                 if (load)
@@ -939,10 +940,9 @@ namespace nextdumper::analysis
                 }
             }
 
-            // 32 位分支编码：S/J2/J1/imm10/imm11 组合成 25 位有符号位移
-            // 目标以「指令地址 + 4」为基准，个别实现按 4 字节对齐
+            // B.W 和 BL 以取反的 J 位形式编码 I1/I2；B<cond>.W 则采用直接的 T3 位序
             static bool EmitBranchImmediate(uint16_t first, uint16_t second, uintptr_t address,
-                                            InstructionKind kind, bool aligned, Instruction &out)
+                                            InstructionKind kind, bool switchesMode, Instruction &out)
             {
                 const uint32_t s = (first >> 10) & 0x1u;
                 const uint32_t j1 = (second >> 13) & 0x1u;
@@ -951,37 +951,74 @@ namespace nextdumper::analysis
                 const uint32_t i2 = j2 ^ s ^ 1u;
                 const uint32_t imm10 = first & 0x03FFu;
                 const uint32_t imm11 = second & 0x07FFu;
-                const int32_t offset = SignedBits((s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1), 25);
+                const int32_t offset = SignedBits((s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) |
+                                                      (imm11 << 1),
+                                                  25);
                 out.Kind = kind;
-                const uintptr_t target = address + 4 + static_cast<uint32_t>(offset);
-                out.Value = aligned ? (target & ~uintptr_t{3}) : target;
-                if (kind == InstructionKind::Call)
-                    out.bSwitchesMode = !aligned;
+                out.Value = address + 4 + static_cast<uint32_t>(offset);
+                out.bSwitchesMode = switchesMode;
                 return true;
             }
 
-            // 分支与杂项控制：第二个半字 bit15..12 决定具体编码，
-            // 0xC 为 BLX 立即数，0xB 为 B.W，0xF 为 BL，0xA 为条件分支
+            static bool EmitBranchExchangeImmediate(uint16_t first, uint16_t second, uintptr_t address,
+                                                    Instruction &out)
+            {
+                const uint32_t s = (first >> 10) & 0x1u;
+                const uint32_t j1 = (second >> 13) & 0x1u;
+                const uint32_t j2 = (second >> 11) & 0x1u;
+                const uint32_t i1 = j1 ^ s ^ 1u;
+                const uint32_t i2 = j2 ^ s ^ 1u;
+                const uint32_t imm10h = first & 0x03FFu;
+                const uint32_t imm10l = (second >> 1) & 0x03FFu;
+                if ((second & 0x1u) != 0)
+                {
+                    Unknown(out);
+                    return true;
+                }
+                const int32_t offset = SignedBits((s << 24) | (i1 << 23) | (i2 << 22) |
+                                                      (imm10h << 12) | (imm10l << 2),
+                                                  25);
+                const uintptr_t pc = (address + 4) & ~uintptr_t{3};
+                out.Kind = InstructionKind::Call;
+                out.Value = pc + static_cast<uint32_t>(offset);
+                out.bSwitchesMode = true;
+                return true;
+            }
+
+            static bool DecodeConditionalBranch(uint16_t first, uint16_t second, uintptr_t address, Instruction &out)
+            {
+                const uint32_t condition = (first >> 6) & 0xFu;
+                if (condition >= 0xEu)
+                {
+                    Unknown(out);
+                    return true;
+                }
+                const uint32_t s = (first >> 10) & 0x1u;
+                const uint32_t j1 = (second >> 13) & 0x1u;
+                const uint32_t j2 = (second >> 11) & 0x1u;
+                const uint32_t imm6 = first & 0x3Fu;
+                const uint32_t imm11 = second & 0x7FFu;
+                const int32_t offset = SignedBits((s << 20) | (j2 << 19) | (j1 << 18) |
+                                                      (imm6 << 12) | (imm11 << 1),
+                                                  21);
+                out.Kind = InstructionKind::ConditionalBranch;
+                out.Value = address + 4 + static_cast<uint32_t>(offset);
+                out.bConditional = true;
+                return true;
+            }
+
             static bool DecodeBranchMisc(uint16_t first, uint16_t second, uintptr_t address, Instruction &out)
             {
                 const uint32_t opcode = (second >> 12) & 0xFu;
-                if (opcode == 0xBu)
+                if (opcode == 0x9u || opcode == 0xBu)
                     return EmitBranchImmediate(first, second, address, InstructionKind::Branch, false, out);
-                if (opcode == 0xFu)
+                if (opcode == 0xDu || opcode == 0xFu)
                     return EmitBranchImmediate(first, second, address, InstructionKind::Call, false, out);
-                if (opcode == 0xCu)
-                    return EmitBranchImmediate(first, second, address, InstructionKind::Call, true, out);
-                if ((opcode & 0xEu) == 0xAu)
-                {
-                    // 条件分支的条件码在首个半字 bit9..6
-                    out.Kind = InstructionKind::ConditionalBranch;
-                    out.Value = address + 4;
-                    out.bConditional = true;
-                    return true;
-                }
-                // MSR/MRS 与提示指令不改变通用寄存器数据流
-                out.Kind = InstructionKind::Other;
-                out.Dest = -1;
+                if (opcode == 0xCu || opcode == 0xEu)
+                    return EmitBranchExchangeImmediate(first, second, address, out);
+                if (opcode == 0x8u || opcode == 0xAu)
+                    return DecodeConditionalBranch(first, second, address, out);
+                Unknown(out);
                 return true;
             }
 
@@ -1166,41 +1203,183 @@ namespace nextdumper::analysis
                 return true;
             }
 
-            // 单寄存器访存：bit6..5 为宽度，bit4 为加载位
             static bool Decode32SingleTransfer(uint16_t first, uint16_t second, uintptr_t address,
                                                Instruction &out)
             {
-                if ((first & 0xFF00u) != 0xF800u)
+                struct TransferEncoding
+                {
+                    bool Load = false;
+                    bool Signed = false;
+                    bool UsesImm8 = false;
+                    uint8_t Width = 0;
+                };
+                TransferEncoding encoding;
+                switch (first & 0xFFF0u)
+                {
+                case 0xF8D0u: // LDR (imm12)
+                    encoding = {true, false, false, 4};
+                    break;
+                case 0xF8C0u: // STR (imm12)
+                    encoding = {false, false, false, 4};
+                    break;
+                case 0xF850u: // LDR (register or imm8, P/U/W)
+                    encoding = {true, false, true, 4};
+                    break;
+                case 0xF840u: // STR (register or imm8, P/U/W)
+                    encoding = {false, false, true, 4};
+                    break;
+                case 0xF890u: // LDRB (imm12)
+                    encoding = {true, false, false, 1};
+                    break;
+                case 0xF880u: // STRB (imm12)
+                    encoding = {false, false, false, 1};
+                    break;
+                case 0xF810u: // LDRB (register or imm8, P/U/W)
+                    encoding = {true, false, true, 1};
+                    break;
+                case 0xF800u: // STRB (register or imm8, P/U/W)
+                    encoding = {false, false, true, 1};
+                    break;
+                case 0xF8B0u: // LDRH (imm12)
+                    encoding = {true, false, false, 2};
+                    break;
+                case 0xF8A0u: // STRH (imm12)
+                    encoding = {false, false, false, 2};
+                    break;
+                case 0xF830u: // LDRH (register or imm8, P/U/W)
+                    encoding = {true, false, true, 2};
+                    break;
+                case 0xF820u: // STRH (register or imm8, P/U/W)
+                    encoding = {false, false, true, 2};
+                    break;
+                case 0xF990u: // LDRSB (imm12)
+                    encoding = {true, true, false, 1};
+                    break;
+                case 0xF910u: // LDRSB (register or imm8, P/U/W)
+                    encoding = {true, true, true, 1};
+                    break;
+                case 0xF9B0u: // LDRSH (imm12)
+                    encoding = {true, true, false, 2};
+                    break;
+                case 0xF930u: // LDRSH (register or imm8, P/U/W)
+                    encoding = {true, true, true, 2};
+                    break;
+                default:
+                    Unknown(out);
+                    return true;
+                }
+
+                const int base = static_cast<int>(first & 0xFu);
+                const int target = static_cast<int>((second >> 12) & 0xFu);
+                if (base == kArm32ProgramCounter)
+                {
+                    if (!encoding.Load || (encoding.UsesImm8 && (second & 0x0800u) == 0))
+                    {
+                        Unknown(out);
+                        return true;
+                    }
+                    const uint32_t immediate = second & 0x0FFFu;
+                    const int64_t offset = (first & 0x0080u) != 0
+                                               ? static_cast<int64_t>(immediate)
+                                               : -static_cast<int64_t>(immediate);
+                    const uintptr_t pc = ThumbPc(address) & ~uintptr_t{3};
+                    if ((offset < 0 && static_cast<uint64_t>(-offset) > pc) ||
+                        (offset > 0 && static_cast<uint64_t>(offset) > UINTPTR_MAX - pc))
+                    {
+                        Unknown(out);
+                        return true;
+                    }
+                    if (target == kArm32ProgramCounter)
+                    {
+                        if (encoding.Width != 4 || encoding.Signed)
+                        {
+                            Unknown(out);
+                            return true;
+                        }
+                        out.Kind = InstructionKind::Branch;
+                        out.Base = kArm32ProgramCounter;
+                        out.Offset = offset;
+                        out.AccessWidth = encoding.Width;
+                        out.bSwitchesMode = true;
+                        return true;
+                    }
+                    out.Kind = InstructionKind::LoadLiteral;
+                    out.Dest = target;
+                    out.Value = offset < 0 ? pc - static_cast<uintptr_t>(-offset)
+                                           : pc + static_cast<uintptr_t>(offset);
+                    out.AccessWidth = encoding.Width;
+                    out.bSignExtends = encoding.Signed;
+                    out.bExactAddress = true;
+                    return true;
+                }
+
+                bool writeBack = false;
+                bool unprivilegedAccess = false;
+                int64_t offset = 0;
+                if (encoding.UsesImm8)
+                {
+                    if ((second & 0x0800u) == 0)
+                    {
+                        Unknown(out);
+                        return true;
+                    }
+                    const bool preIndexed = (second & 0x0400u) != 0;
+                    const bool add = (second & 0x0200u) != 0;
+                    const bool write = (second & 0x0100u) != 0;
+                    unprivilegedAccess = preIndexed && add && !write;
+                    if (!preIndexed && !write)
+                    {
+                        Unknown(out);
+                        return true;
+                    }
+                    writeBack = !preIndexed || write;
+                    const uint32_t immediate = second & 0x00FFu;
+                    if (preIndexed)
+                    {
+                        const int64_t signedImmediate = add ? static_cast<int64_t>(immediate)
+                                                            : -static_cast<int64_t>(immediate);
+                        offset = signedImmediate;
+                    }
+                }
+                else
+                {
+                    offset = static_cast<int64_t>(second & 0x0FFFu);
+                }
+
+                if (writeBack && base == target)
                 {
                     Unknown(out);
                     return true;
                 }
-                const int base = static_cast<int>(first & 0xFu);
-                const int dest = static_cast<int>((second >> 12) & 0xFu);
-                const uint32_t size = (first >> 5) & 0x3u;
-                const bool load = (first & 0x0010u) != 0;
-                const uint32_t immediate = second & 0xFFFu;
-                if (load && base == kArm32ProgramCounter)
+                if (encoding.Load && target == kArm32ProgramCounter)
                 {
-                    out.Kind = InstructionKind::LoadLiteral;
-                    out.Dest = dest;
-                    out.Value = (ThumbPc(address) & ~uintptr_t{3}) + immediate;
-                    out.bExactAddress = true;
-                    out.AccessWidth = 4;
+                    if (encoding.Width != 4 || encoding.Signed)
+                    {
+                        Unknown(out);
+                        return true;
+                    }
+                    out.Kind = InstructionKind::Branch;
+                    out.Base = base;
+                    out.Offset = offset;
+                    out.AccessWidth = encoding.Width;
+                    out.bWritesBackBase = writeBack;
+                    out.bUnprivilegedAccess = unprivilegedAccess;
+                    out.bSwitchesMode = true;
                     return true;
                 }
-                if (load && dest == kArm32ProgramCounter)
+                if (target == kArm32ProgramCounter)
                 {
-                    // 目标为 PC 的字节/半字加载属于预取提示，不写通用寄存器
-                    out.Kind = InstructionKind::Other;
-                    out.Dest = -1;
+                    Unknown(out);
                     return true;
                 }
-                out.Kind = load ? InstructionKind::Load : InstructionKind::Store;
+
+                out.Kind = encoding.Load ? InstructionKind::Load : InstructionKind::Store;
                 out.Base = base;
-                out.Dest = load ? dest : -1;
-                out.Offset = static_cast<int64_t>(immediate);
-                out.AccessWidth = size == 0x0u ? 1 : (size == 0x1u ? 2 : 4);
+                out.Dest = encoding.Load ? target : -1;
+                out.Offset = offset;
+                out.AccessWidth = encoding.Width;
+                out.bSignExtends = encoding.Signed;
+                out.bWritesBackBase = writeBack;
                 return true;
             }
         };

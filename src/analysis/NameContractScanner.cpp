@@ -870,6 +870,17 @@ namespace nextdumper::analysis
                 ++recognition_.ContractLimitHits;
             }
 
+            void InvalidatePathValues()
+            {
+                for (auto &role : roles_)
+                {
+                    role.Value = {};
+                    role.InputId = 0;
+                    role.IndexOriginsMatch = false;
+                }
+                pendingLowRegister_ = -1;
+            }
+
             void InvalidateWrites(const Instruction &instruction)
             {
                 switch (instruction.Kind)
@@ -938,20 +949,13 @@ namespace nextdumper::analysis
                 {
                     // 条件写入不能产生确定值；写回与加载目标重叠时也不消费本次加载证据
                     InvalidateWrites(instruction);
+                    if (instruction.Kind == InstructionKind::ConditionalBranch)
+                        InvalidatePathValues();
                     return;
                 }
                 ProcessDataFlow(instruction, site);
                 if (instruction.Kind == InstructionKind::ConditionalBranch || instruction.Kind == InstructionKind::TestBit)
-                {
-                    // 线性扫描不能合并分支两侧的地址与索引来源，已有池形状角色仍可保留
-                    for (auto &role : roles_)
-                    {
-                        role.Value = {};
-                        role.InputId = 0;
-                        role.IndexOriginsMatch = false;
-                    }
-                    pendingLowRegister_ = -1;
-                }
+                    InvalidatePathValues();
                 // 本次访问使用旧基址与有效偏移；写回后不能继续沿用旧基址角色
                 if (instruction.bWritesBackBase)
                     Assign(instruction.Base, Role{});
