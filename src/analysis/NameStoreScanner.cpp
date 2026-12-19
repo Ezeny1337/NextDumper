@@ -227,7 +227,7 @@ namespace nextdumper::analysis
 
         bool SamePoolObservation(const PoolPrefix &left, const PoolPrefix &right)
         {
-            // 不同 stride 假设可能产生完全相同的条目起点，前缀本身不能区分这些假设
+            // 不同 stride 假设可能产生完全相同的条目起点；前缀本身不能区分这些假设
             return left.Fields.HeaderOffset == right.Fields.HeaderOffset &&
                    left.Fields.StringOffset == right.Fields.StringOffset &&
                    left.Fields.LengthShift == right.Fields.LengthShift &&
@@ -815,7 +815,7 @@ namespace nextdumper::analysis
                         continue;
                     }
 
-                    // 窄字符前缀没有跨块 ID 或宽字符标志的正向证据，保留未解析字段
+                    // 窄字符前缀没有跨块 ID 或宽字符标志的正向见证，保留未解析字段
                     NameStoreContract contract;
                     contract.Root = address;
                     contract.Family = NameStoreFamily::Pool;
@@ -1035,12 +1035,14 @@ namespace nextdumper::analysis
                                 std::set<int32_t> shifts;
                                 if (measured.State == ProbeState::Match)
                                     shifts.insert(measured.Shift);
+                                // 代码形状只提供候选，当前数据未测出 chunk 大小时，只有已验证几何可以作为布局依据
                                 size_t codeShapes = 0;
                                 for (const auto &code : code_)
                                 {
                                     if (codeShapes++ >= options_.MaxCandidates)
                                         break;
-                                    if (code.Family == NameStoreFamily::Array && code.NameArray.Complete() &&
+                                    if (code.State == ContractState::Validated &&
+                                        code.Family == NameStoreFamily::Array && code.NameArray.Complete() &&
                                         code.NameArray.SlotStride == stride && code.NameArray.EntryIndexOffset == indexOffset &&
                                         code.NameArray.StringOffset == textOffset)
                                         shifts.insert(code.NameArray.ChunkShift);
