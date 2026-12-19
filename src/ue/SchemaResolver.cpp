@@ -333,17 +333,6 @@ namespace nextdumper::ue
             if (schema.features.enumHasPackage && schema.uenum.enumPackage >= 0)
                 report.layoutScore += 5;
 
-            const bool ue5Profile = profile_.family == EngineFamily::UE5FProperty;
-            if (schema.features.largeWorldCoordinates)
-            {
-                if (ue5Profile)
-                    report.versionEvidenceScore += 5;
-            }
-            else
-            {
-                if (!ue5Profile)
-                    report.versionEvidenceScore += 2;
-            }
             if (schema.optionalPropertySupport.sampleCount != 0)
             {
                 const bool optionalEraProfile = profile_.optionalPropertyAvailable;
@@ -360,9 +349,6 @@ namespace nextdumper::ue
                     if (evidence.observed == expected)
                         report.versionEvidenceScore += 3;
                 }
-                else if (evidence.kind == "uenum-tail-layout" &&
-                         evidence.observed == EnumTailLayoutName(schema.profileFeatures.enumTailLayout))
-                    report.versionEvidenceScore += 2;
             }
             report.evidence.push_back("schema scores: layout_score=" + std::to_string(report.layoutScore) +
                                       " version_evidence_score=" + std::to_string(report.versionEvidenceScore));

@@ -360,7 +360,9 @@ namespace nextdumper::generation::detail
         stream << "#pragma once\n#include <cstddef>\n#include <cstdint>\n#include <limits>\n#include <optional>\n#include <type_traits>\n#include <utility>\n\n";
         stream << "// For inspection and analysis; reflected offsets and sizes are authoritative.\n";
         stream << "// Declarations are not target-ABI-verified native objects. Do not use sizeof/offsetof as reflection data.\n";
-        stream << "// Canonical profile: " << identity.canonicalProfileId << " (" << identity.canonicalVersionRange << ").\n";
+        stream << "// Canonical profile: " << identity.canonicalProfileId
+               << "; compatible engine version range: " << identity.canonicalVersionRange << ".\n";
+        stream << "// Observed engine version: " << identity.observedVersion << ".\n";
         stream << "// Runtime layout: " << identity.layoutProfileId << "; layout confidence: validated.\n";
         stream << "// Engine-version confidence: " << identity.versionConfidence
                << " (selection: " << identity.selectionReason << ").\n";
@@ -776,6 +778,8 @@ namespace nextdumper::generation::detail
         stream << "// Runtime-resolved metadata offsets, not complete native C++ object layouts.\n";
         stream << "// A value of -1 means that the member offset was not resolved for this target.\n";
         stream << "// Layout profile: " << ::nextdumper::ue::SchemaLayoutVariantName(schema_.layout) << ".\n";
+        stream << "// Compatible engine version range: " << schema_.identity.canonicalVersionRange
+               << "; observed engine version: " << schema_.identity.observedVersion << ".\n";
         stream << "namespace NextDumper::EngineLayout\n{\n";
         stream << "inline constexpr const char *LayoutProfileId = \"" << EscapeJson(schema_.validation.profileId) << "\";\n";
         stream << "inline constexpr const char *LayoutVariant = \""

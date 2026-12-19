@@ -28,21 +28,20 @@ namespace nextdumper::ue
             if (candidate.accepted && candidate.layoutScore == bestLayoutScore)
                 layoutCandidates.push_back(index);
         }
+        size_t selectedIndex = layoutCandidates.front();
         for (size_t index : layoutCandidates)
         {
-            const auto &candidate = result.candidates[index];
-            if (!result.accepted || candidate.versionEvidenceScore > result.candidates[result.selectedIndex].versionEvidenceScore)
-            {
-                result.accepted = true;
-                result.ambiguous = false;
-                result.layoutAmbiguous = false;
-                result.selectedIndex = index;
-                result.selectionReason = candidate.versionEvidenceScore == 0 ? "layout-score" : "version-evidence-tiebreak";
-                result.versionConfidence = candidate.versionEvidenceScore >= 5 ? "strong-evidence-not-proof" :
-                                           candidate.versionEvidenceScore > 0   ? "medium"
-                                                                                : "layout-only";
-            }
+            if (result.candidates[index].versionEvidenceScore >
+                result.candidates[selectedIndex].versionEvidenceScore)
+                selectedIndex = index;
         }
+        result.accepted = true;
+        result.ambiguous = false;
+        result.layoutAmbiguous = false;
+        result.selectedIndex = selectedIndex;
+        const int32_t selectedVersionScore = result.candidates[selectedIndex].versionEvidenceScore;
+        result.versionConfidence = selectedVersionScore >= 5 ? "strong-evidence-not-proof" : selectedVersionScore > 0 ? "medium"
+                                                                                                                      : "layout-only";
 
         if (layoutCandidates.size() > 1)
         {
@@ -54,7 +53,7 @@ namespace nextdumper::ue
                 maximumVersionScore = std::max(maximumVersionScore, result.candidates[index].versionEvidenceScore);
             }
             result.selectionReason = maximumVersionScore != minimumVersionScore ? "version-evidence-tiebreak"
-                                                                                 : "layout-equivalent-tie";
+                                                                                : "layout-equivalent-tie";
             for (const size_t index : layoutCandidates)
             {
                 if (!schemas[index].HasSameReflectionLayout(schemas[result.selectedIndex]))
@@ -64,6 +63,8 @@ namespace nextdumper::ue
                 }
             }
         }
+        else
+            result.selectionReason = "unique-validated-layout";
 
         if (!result.accepted)
             return result;

@@ -559,6 +559,7 @@ namespace nextdumper::generation
                << "\",\"canonical_profile_id\":\"" << EscapeJson(identity.canonicalProfileId)
                << "\",\"canonical_profile_label\":\"" << EscapeJson(identity.canonicalProfileLabel)
                << "\",\"canonical_version_range\":\"" << EscapeJson(identity.canonicalVersionRange)
+               << "\",\"observed_version\":\"" << EscapeJson(identity.observedVersion)
                << "\",\"selection_reason\":\"" << EscapeJson(identity.selectionReason)
                << "\",\"version_confidence\":\"" << EscapeJson(identity.versionConfidence)
                << "\",\"layout_score\":" << identity.layoutScore

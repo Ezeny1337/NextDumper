@@ -5,7 +5,7 @@ namespace nextdumper::ue
     std::vector<EngineProfile> SchemaCatalog::Profiles()
     {
         std::vector<EngineProfile> result = {
-            {"ue4-uproperty", "UE4 UProperty", "4.23-4.24", ParseEngineVersion("4.24.0"),
+            {"ue4-uproperty", "UE4 UProperty", "4.18-4.24", ParseEngineVersion("4.24.0"),
              EngineFamily::UE4UProperty, FeaturesForLayout(SchemaLayoutVariant::UProperty),
              SchemaLayoutVariant::UProperty},
             {"ue4-fproperty", "UE4 FProperty", "4.25-4.27", ParseEngineVersion("4.25.0"),

@@ -110,6 +110,7 @@ namespace nextdumper::ue
         std::string canonicalProfileId;
         std::string canonicalProfileLabel;
         std::string canonicalVersionRange;
+        std::string observedVersion = "unknown";
         std::string selectionReason = "not-selected";
         std::string versionConfidence = "unknown";
         int32_t layoutScore = 0;

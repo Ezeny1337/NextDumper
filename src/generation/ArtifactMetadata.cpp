@@ -188,7 +188,8 @@ namespace nextdumper::generation::detail
         stream << "{\n";
         stream << "  \"schema_version\": 10,\n";
         stream << "  \"package\": \"" << EscapeJson(packageName) << "\",\n";
-        stream << "  \"engine\": \"" << EscapeJson(context.Schema().identity.canonicalVersionRange.empty() ? context.Schema().validation.familyEvidence : context.Schema().identity.canonicalVersionRange) << "\",\n";
+        stream << "  \"engine\": \"" << EscapeJson(context.Schema().identity.observedVersion) << "\",\n";
+        stream << "  \"engine_version_range\": \"" << EscapeJson(context.Schema().identity.canonicalVersionRange) << "\",\n";
         stream << "  \"profile\": {\"id\":\""
                << EscapeJson(context.Schema().validation.profileId) << "\",\"label\":\""
                << EscapeJson(context.Schema().validation.profileLabel) << "\",\"version_range\":\""
@@ -570,7 +571,8 @@ namespace nextdumper::generation::detail
         stream << "  \"external_runtime\":";
         WriteExternalRuntimeJson(stream, context);
         stream << ",\n";
-        stream << "  \"engine\": \"" << EscapeJson(schema.identity.canonicalVersionRange.empty() ? schema.validation.familyEvidence : schema.identity.canonicalVersionRange) << "\",\n";
+        stream << "  \"engine\": \"" << EscapeJson(schema.identity.observedVersion) << "\",\n";
+        stream << "  \"engine_version_range\": \"" << EscapeJson(schema.identity.canonicalVersionRange) << "\",\n";
         stream << "  \"profile\": {\"id\":\"" << EscapeJson(schema.validation.profileId)
                << "\",\"label\":\"" << EscapeJson(schema.validation.profileLabel)
                << "\",\"version_range\":\"" << EscapeJson(schema.validation.profileVersionRange)
@@ -760,7 +762,7 @@ namespace nextdumper::generation::detail
                              const ReflectionPartition &partition, const GenerationReport &report)
     {
         const auto &validation = context.Schema().validation;
-        WriteReflectionIndexJson(stream, reflection, {context.Schema().identity.canonicalVersionRange.empty() ? validation.familyEvidence : context.Schema().identity.canonicalVersionRange, validation.profileId, validation.profileLabel, validation.profileVersionRange, &context.Schema().identity}, partition, &report.fields);
+        WriteReflectionIndexJson(stream, reflection, {context.Schema().identity.observedVersion, validation.profileId, validation.profileLabel, validation.profileVersionRange, &context.Schema().identity}, partition, &report.fields);
     }
 
     void ReflectionShardJson(std::ostream &stream, const ReflectionIR &reflection,
