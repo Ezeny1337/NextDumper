@@ -19,7 +19,7 @@ NextDumper 会附加到正在运行的 Android 游戏进程，定位 Unreal Engi
 ## 主要功能
 
 - **定位引擎全局变量** —— 找到并验证 `GUObjectArray`、`ObjObjects` 和 `FName` 存储。
-- **确定反射布局** —— 从运行时证据推导 UE 4.23–5.6 及改造构建的 `UObject`、`UStruct`、`FField`/`FProperty`、`UFunction` 和 `UEnum` 偏移。
+- **确定反射布局** —— 从运行时证据推导 UE 4.18–5.6 及改造构建的 `UObject`、`UStruct`、`FField`/`FProperty`、`UFunction` 和 `UEnum` 偏移。
 - **导出完整类型信息** —— 输出类、结构体、属性、函数、枚举、继承关系和字段偏移。
 - **支持符号被剥离的游戏** —— 符号定位不充分时，通过 ARM64 与 ARM32 反汇编补充根地址候选。32 位目标同时覆盖 A32 与 Thumb/Thumb-2 指令编码。
 - **IDA 集成** —— 导入生成的类型，并为已验证的函数入口添加名称和注释。
@@ -61,7 +61,7 @@ flowchart TD
 
 | 布局 | 引擎版本 |
 | --- | --- |
-| `UProperty` | 4.23–4.24 |
+| `UProperty` | 4.18–4.24 |
 | `FProperty` | 4.25–4.27 |
 | 带枚举 flags 的 `FProperty` | 4.26–4.27 |
 | `FField` 显式 owner | 5.0 |
@@ -69,7 +69,7 @@ flowchart TD
 | `FField` tagged owner | 5.3–5.4 |
 | 新版反射布局 | 5.5–5.6 |
 
-`runtime.json` 和 `sdk/EngineLayouts.hpp` 会记录最终选择的布局，`reflection.json` 还会记录兼容的其他 profile 和版本可信度。不同分支或自定义构建可能存在差异；此时诊断报告会指出失败的阶段，而不是直接假定引擎版本。反射记录按包拆分为分片，`reflection.json` 只列出分片清单并保存跨包证据。
+`runtime.json` 和 `sdk/EngineLayouts.hpp` 会记录最终选择的布局族。profile 的版本区间表示兼容范围，不是检测到的引擎版本；除非存在独立的版本证据，否则 `observed_version` 保持 `unknown`。`reflection.json` 还会记录兼容的其他 profile 和版本可信度。不同分支或自定义构建可能存在差异；此时诊断报告会指出失败的阶段，而不是直接假定引擎版本。反射记录按包拆分为分片，`reflection.json` 只列出分片清单并保存跨包证据。
 
 ## 快速开始
 

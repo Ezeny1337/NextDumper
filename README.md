@@ -19,7 +19,7 @@ It does not depend on a fixed offset table for one engine build. Candidate roots
 ## Features
 
 - **Engine globals** — locates and validates `GUObjectArray`, `ObjObjects`, and `FName` storage.
-- **Reflection layout resolution** — determines `UObject`, `UStruct`, `FField`/`FProperty`, `UFunction`, and `UEnum` offsets from runtime evidence for UE 4.23–5.6 and modified builds.
+- **Reflection layout resolution** — determines `UObject`, `UStruct`, `FField`/`FProperty`, `UFunction`, and `UEnum` offsets from runtime evidence for UE 4.18–5.6 and modified builds.
 - **Full type dump** — outputs classes, structs, properties, functions, enums, inheritance, and field offsets.
 - **Stripped binaries** — ARM64 and ARM32 code analysis supplies root candidates when symbol lookup is not enough. On 32-bit targets both A32 and Thumb/Thumb-2 encodings are decoded.
 - **IDA integration** — imports generated types and labels validated function entries with names and comments.
@@ -61,7 +61,7 @@ The reflection layout is detected at runtime, not selected by version number. Th
 
 | Layout | Engine versions |
 | --- | --- |
-| `UProperty` | 4.23–4.24 |
+| `UProperty` | 4.18–4.24 |
 | `FProperty` | 4.25–4.27 |
 | `FProperty` with enum flags | 4.26–4.27 |
 | `FField` explicit owner | 5.0 |
@@ -69,7 +69,7 @@ The reflection layout is detected at runtime, not selected by version number. Th
 | `FField` tagged owner | 5.3–5.4 |
 | Modern reflection | 5.5–5.6 |
 
-`runtime.json` and `sdk/EngineLayouts.hpp` record the selected layout. `reflection.json` also records compatible profiles and the version confidence. Forks and custom builds can differ; the diagnosis report shows which stage failed instead of assuming a specific version. Reflection records are split into per-package shards; `reflection.json` lists them and holds only cross-cutting evidence.
+`runtime.json` and `sdk/EngineLayouts.hpp` record the selected layout family. The profile version range is a compatibility range, not a detected engine version; `observed_version` remains `unknown` unless independent version evidence is available. `reflection.json` also records compatible profiles and the version confidence. Forks and custom builds can differ; the diagnosis report shows which stage failed instead of assuming a specific version. Reflection records are split into per-package shards; `reflection.json` lists them and holds only cross-cutting evidence.
 
 ## Getting started
 
@@ -315,7 +315,7 @@ The output contains no hash of the target binary. Confirm that the file open in 
 | `2` | Invalid command-line arguments. |
 | `3` | Partial reflection capture or SDK output. |
 
-`manifest.json` records `reflection_status` and `sdk_status` separately. Fields emitted as fixed-size opaque storage keep their reflected size and semantics, but their contents are not expanded. Opaque storage alone does not make the SDK partial; omitted fields and layout warnings do.
+`manifest.json` records `reflection_status` and `sdk_status` separately. Fields emitted as fixed-size opaque storage keep their reflected size and semantics, but their contents are not expanded. Opaque storage alone does not make the SDK partial; omitted fields and layout warnings do. `storage_capabilities` in `manifest.json` and `diagnostics.json` reports whether all internals were expanded so a `Complete` SDK is not mistaken for fully decoded container or delegate internals.
 
 `external_runtime` separately records binding and decoding support, decoder provenance, observed name-sample coverage, required root inputs, and unsupported decoder slots. `supported` means the binding's necessary decoders are implemented; consumer initialization and individual field reads must still succeed. Replace the entire generated SDK when updating its binding contract. The current runtime, manifest, and diagnostics JSON schemas are 7, 10, and 12 respectively.
 
