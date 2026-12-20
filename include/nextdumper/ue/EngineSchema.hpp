@@ -43,6 +43,14 @@ namespace nextdumper::ue
         Unknown,
     };
 
+    enum class SchemaCapabilityState
+    {
+        Unknown,
+        Observed,
+        Validated,
+        NotApplicable,
+    };
+
     enum class FieldKind
     {
         Unknown,
@@ -72,6 +80,7 @@ namespace nextdumper::ue
 
     [[nodiscard]] const char *SchemaLayoutVariantName(SchemaLayoutVariant variant);
     [[nodiscard]] const char *EnumTailLayoutName(EnumTailLayout layout);
+    [[nodiscard]] const char *SchemaCapabilityStateName(SchemaCapabilityState state);
 
     enum class VersionEvidenceStrength
     {
@@ -235,7 +244,10 @@ namespace nextdumper::ue
         int32_t childProperties = -1;
         int32_t propertiesSizeOffset = -1;
         int32_t minAlignment = -1;
+        int32_t minAlignmentWidth = 0;
+        SchemaCapabilityState minAlignmentState = SchemaCapabilityState::Unknown;
         int32_t structBaseChain = -1;
+        SchemaCapabilityState structBaseChainState = SchemaCapabilityState::Unknown;
         int32_t tail = -1;
 
         [[nodiscard]] bool operator==(const UStructSchema &other) const = default;

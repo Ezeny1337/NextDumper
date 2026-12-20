@@ -79,6 +79,8 @@ namespace nextdumper::ue::schema_probe
 
         // 源码变体将 int16/int32 的 MinAlignment 置于 PropertiesSize 之后
         // 高位为零的小值无法确立成员宽度
+        bool minAlignmentWidth2Plausible = false;
+        bool minAlignmentWidth4Plausible = false;
         if (!sizeCandidates.empty())
         {
             const int32_t alignmentOffset = sizeCandidates.front().offset + 4;
@@ -121,7 +123,25 @@ namespace nextdumper::ue::schema_probe
                                 std::to_string(static_cast<int>(read.error)) + "/" + std::to_string(read.transferred);
                 }
                 report.evidence.push_back(evidence + " all_plausible=" + std::to_string(allPlausible) +
-                                          " basis=after-validated-properties-size; no-independent-width-proof");
+                                          " basis=after-validated-properties-size");
+                if (width == 2)
+                    minAlignmentWidth2Plausible = allPlausible;
+                else
+                    minAlignmentWidth4Plausible = allPlausible;
+            }
+            if (minAlignmentWidth2Plausible || minAlignmentWidth4Plausible)
+            {
+                schema.ustruct.minAlignment = alignmentOffset;
+                if (minAlignmentWidth2Plausible != minAlignmentWidth4Plausible)
+                {
+                    schema.ustruct.minAlignmentWidth = minAlignmentWidth4Plausible ? 4 : 2;
+                    schema.ustruct.minAlignmentState = SchemaCapabilityState::Validated;
+                }
+                else
+                    schema.ustruct.minAlignmentState = SchemaCapabilityState::Observed;
+                report.evidence.push_back("resolved UStruct::MinAlignment offset=" + std::to_string(alignmentOffset) +
+                                          " state=" + SchemaCapabilityStateName(schema.ustruct.minAlignmentState) +
+                                          " width=" + std::to_string(schema.ustruct.minAlignmentWidth));
             }
         }
 
@@ -140,10 +160,12 @@ namespace nextdumper::ue::schema_probe
         }
 
         // Children/ChildProperties 在下一阶段通过链式语义解析
-        // 对齐候选仅作为证据保留，绝不作为选定的目标 ABI
+        // StructBaseChain 是 4.22+ 的条件基类，没有独立运行时 witness 时保持 Unknown
         schema.ustruct.children = -1;
         schema.ustruct.childProperties = -1;
-        schema.ustruct.minAlignment = -1;
+        schema.ustruct.structBaseChain = -1;
+        schema.ustruct.structBaseChainState = SchemaCapabilityState::Unknown;
+        report.evidence.push_back("UStruct::StructBaseChain remains unknown without an independent runtime witness");
         schema.validation.structs = true;
         report.evidence.push_back(schema.features.useFProperty ? "FProperty struct schema selected" : "UProperty struct schema selected");
         return true;

@@ -88,6 +88,22 @@ namespace nextdumper::ue
         return "unknown";
     }
 
+    const char *SchemaCapabilityStateName(SchemaCapabilityState state)
+    {
+        switch (state)
+        {
+        case SchemaCapabilityState::Unknown:
+            return "unknown";
+        case SchemaCapabilityState::Observed:
+            return "observed";
+        case SchemaCapabilityState::Validated:
+            return "validated";
+        case SchemaCapabilityState::NotApplicable:
+            return "not-applicable";
+        }
+        return "unknown";
+    }
+
     FNamePhysicalLayout GetFNamePhysicalLayout(const FNameSchema &schema)
     {
         return FNamePhysicalLayout{schema.size,

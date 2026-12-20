@@ -1142,7 +1142,8 @@ namespace nextdumper::generation
                    << "\",\"size\":" << type.size << ",\"super\":\"" << Hex(type.superAddress) << "\",\"status\":\""
                    << ir::ParseStatusName(type.status) << '"';
             stream << ",\"min_alignment\":{\"value\":" << type.minAlignment
-                   << ",\"status\":\"" << EscapeJson(type.minAlignmentStatus) << "\",\"width_selected\":false";
+                   << ",\"status\":\"" << EscapeJson(type.minAlignmentStatus)
+                   << "\",\"width_selected\":" << (type.minAlignmentWidthSelected ? "true" : "false");
             if (type.minAlignmentRaw)
                 stream << ",\"raw_4_bytes\":" << *type.minAlignmentRaw;
             stream << '}';

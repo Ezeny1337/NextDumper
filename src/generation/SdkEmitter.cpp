@@ -802,6 +802,9 @@ namespace nextdumper::generation::detail
                << (schema_.fname.displayLayout == ::nextdumper::ue::FNameDisplayLayout::BeforeNumber ? "true" : "false") << ";\n";
         stream << "inline constexpr bool FNameDisplayAfterNumber = "
                << (schema_.fname.displayLayout == ::nextdumper::ue::FNameDisplayLayout::AfterNumber ? "true" : "false") << ";\n\n";
+        stream << "// UStruct MinAlignment state: " << ::nextdumper::ue::SchemaCapabilityStateName(schema_.ustruct.minAlignmentState)
+               << "; width: " << schema_.ustruct.minAlignmentWidth << ".\n";
+        stream << "// UStruct StructBaseChain state: " << ::nextdumper::ue::SchemaCapabilityStateName(schema_.ustruct.structBaseChainState) << ".\n";
 
         writeLayout("FName", {{"Size", schema_.fname.size},
                               {"ComparisonIndex", schema_.fname.comparisonIndex},

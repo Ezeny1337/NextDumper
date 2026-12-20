@@ -381,6 +381,7 @@ namespace nextdumper::ir
         int32_t size = 0;
         int32_t minAlignment = -1;
         std::optional<uint32_t> minAlignmentRaw;
+        bool minAlignmentWidthSelected = false;
         std::string minAlignmentStatus = "not-read";
         std::vector<PropertyIR> properties;
         std::vector<uintptr_t> functionAddresses;

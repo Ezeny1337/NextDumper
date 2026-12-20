@@ -684,7 +684,10 @@ namespace nextdumper::generation::detail
                << ",\"child_properties\":" << schema.ustruct.childProperties
                << ",\"size\":" << schema.ustruct.propertiesSizeOffset
                << ",\"min_alignment\":" << schema.ustruct.minAlignment
+               << ",\"min_alignment_width\":" << schema.ustruct.minAlignmentWidth
+               << ",\"min_alignment_state\":\"" << SchemaCapabilityStateName(schema.ustruct.minAlignmentState) << "\""
                << ",\"struct_base_chain\":" << schema.ustruct.structBaseChain
+               << ",\"struct_base_chain_state\":\"" << SchemaCapabilityStateName(schema.ustruct.structBaseChainState) << "\""
                << ",\"tail\":" << schema.ustruct.tail << "},\n";
         stream << "    \"uclass\": {\"cast_flags\":" << schema.uclass.castFlags
                << ",\"class_default_object\":" << schema.uclass.classDefaultObject

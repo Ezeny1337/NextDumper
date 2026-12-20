@@ -1158,9 +1158,15 @@ namespace nextdumper::reflection
             type.layoutConflicts.push_back("type full name could not be resolved");
         }
         type.size = *size;
-        if (schema_.ustruct.propertiesSizeOffset >= 0 && schema_.ustruct.propertiesSizeOffset <= INT32_MAX - 4)
+        const int32_t minAlignmentOffset =
+            schema_.ustruct.minAlignment >= 0
+                ? schema_.ustruct.minAlignment
+                : (schema_.ustruct.propertiesSizeOffset >= 0 && schema_.ustruct.propertiesSizeOffset <= INT32_MAX - 4
+                       ? schema_.ustruct.propertiesSizeOffset + 4
+                       : -1);
+        if (minAlignmentOffset >= 0)
         {
-            const auto address = Add(object, schema_.ustruct.propertiesSizeOffset + 4);
+            const auto address = Add(object, minAlignmentOffset);
             std::array<uint8_t, 4> bytes{};
             if (address && memory_.IsReadable(*address, bytes.size()) &&
                 memory_.ReadBytes(*address, bytes.data(), bytes.size()).Ok())
@@ -1175,7 +1181,19 @@ namespace nextdumper::reflection
                 // PropertiesSize 可能排除最终对齐填充
                 const auto plausible = [](int32_t value)
                 { return value > 0 && (value & (value - 1)) == 0; };
-                if (plausible(shortValue) && plausible(longValue) && shortValue == longValue)
+                if (schema_.ustruct.minAlignmentWidth == 2 && plausible(shortValue))
+                {
+                    type.minAlignment = shortValue;
+                    type.minAlignmentWidthSelected = true;
+                    type.minAlignmentStatus = "validated-width";
+                }
+                else if (schema_.ustruct.minAlignmentWidth == 4 && plausible(longValue))
+                {
+                    type.minAlignment = longValue;
+                    type.minAlignmentWidthSelected = true;
+                    type.minAlignmentStatus = "validated-width";
+                }
+                else if (plausible(shortValue) && plausible(longValue) && shortValue == longValue)
                 {
                     type.minAlignment = shortValue;
                     type.minAlignmentStatus = "value-consensus-width-unresolved";
