@@ -364,6 +364,8 @@ namespace nextdumper::generation::detail
                << "; compatible engine version range: " << identity.canonicalVersionRange << ".\n";
         stream << "// Observed engine version: " << identity.observedVersion << ".\n";
         stream << "// Runtime layout: " << identity.layoutProfileId << "; layout confidence: validated.\n";
+        stream << "// Core schema evidence complete: " << (identity.coreEvidenceComplete ? "yes" : "no")
+               << "; optional schema coverage complete: " << (identity.optionalCoverageComplete ? "yes" : "no") << ".\n";
         stream << "// Engine-version confidence: " << identity.versionConfidence
                << " (selection: " << identity.selectionReason << ").\n";
         stream << "// Layout-compatible profiles:";

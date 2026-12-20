@@ -109,12 +109,16 @@ namespace nextdumper::ue
         std::string layoutVersionRange;
         std::string canonicalProfileId;
         std::string canonicalProfileLabel;
+        // profile 声明的兼容区间
         std::string canonicalVersionRange;
+        // 只有独立版本证据才能填写该字段；仅验证布局族时保持 unknown
         std::string observedVersion = "unknown";
         std::string selectionReason = "not-selected";
         std::string versionConfidence = "unknown";
         int32_t layoutScore = 0;
         int32_t versionEvidenceScore = 0;
+        bool coreEvidenceComplete = true;
+        bool optionalCoverageComplete = true;
         std::vector<std::string> compatibleProfiles;
         std::vector<VersionEvidence> evidence;
     };

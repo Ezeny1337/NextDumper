@@ -1123,9 +1123,11 @@ namespace nextdumper::app
                     Note(use.reused ? RuntimeLogLevel::Debug : RuntimeLogLevel::Info, prefix + " source_profile=" + stage.sourceProfile +
                                                                                           " reused=" + std::to_string(use.reused) + " resolved=" + std::to_string(stage.resolved) +
                                                                                           " evidence_complete=" + std::to_string(stage.evidenceComplete) +
+                                                                                          " optional_evidence_complete=" + std::to_string(stage.optionalEvidenceComplete) +
+                                                                                          " optional_search_complete=" + std::to_string(stage.optionalSearchComplete) +
                                                                                           " sample_truncated=" + std::to_string(stage.sampleTruncated) +
                                                                                           " budget_exhausted=" + std::to_string(stage.budgetExhausted) +
-                                                                                          " read_failed=" + std::to_string(stage.readFailed) +
+                                                                                          " any_read_failed=" + std::to_string(stage.readFailed) +
                                                                                           " rejected_candidates=" + std::to_string(stage.rejectedCandidates) +
                                                                                           " ambiguous=" + std::to_string(stage.ambiguous) + " search_complete=" + std::to_string(stage.searchComplete) +
                                                                                           " elapsed_ms=" + std::to_string(use.reused ? 0 : stage.elapsedMs) +
@@ -1219,6 +1221,9 @@ namespace nextdumper::app
             schema.identity.versionConfidence = schemaSelection.versionConfidence;
             schema.identity.layoutScore = schemaReport.layoutScore;
             schema.identity.versionEvidenceScore = schemaReport.versionEvidenceScore;
+            schema.identity.coreEvidenceComplete = schemaReport.evidenceComplete;
+            schema.identity.optionalCoverageComplete = schemaReport.optionalEvidenceComplete &&
+                                                       schemaReport.optionalSearchComplete;
             schema.identity.evidence = schemaReport.versionEvidence;
             for (const size_t index : schemaSelection.compatibleIndices)
             {

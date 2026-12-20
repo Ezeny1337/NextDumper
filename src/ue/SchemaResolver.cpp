@@ -213,14 +213,17 @@ namespace nextdumper::ue
                 SchemaProbeSession::Apply(found->output, schema);
                 report.stages.push_back({found->result, true});
                 report.searchComplete = report.searchComplete && found->result->searchComplete;
-                report.evidenceComplete = report.evidenceComplete && found->result->evidenceComplete && !found->result->readFailed;
+                report.evidenceComplete = report.evidenceComplete && found->result->evidenceComplete;
+                report.optionalEvidenceComplete = report.optionalEvidenceComplete && found->result->optionalEvidenceComplete;
+                report.optionalSearchComplete = report.optionalSearchComplete && found->result->optionalSearchComplete;
                 report.sampleTruncated = report.sampleTruncated || found->result->sampleTruncated;
                 report.budgetExhausted = report.budgetExhausted || found->result->budgetExhausted;
                 report.ambiguous = report.ambiguous || found->result->ambiguous;
                 report.rejectedCandidates += found->result->rejectedCandidates;
                 report.probeLimited = report.probeLimited || found->result->sampleTruncated ||
                                       found->result->budgetExhausted || found->result->readFailed ||
-                                      !found->result->evidenceComplete;
+                                      !found->result->evidenceComplete || !found->result->optionalEvidenceComplete ||
+                                      !found->result->optionalSearchComplete;
                 report.versionEvidence.insert(report.versionEvidence.end(), found->versionEvidence.begin(), found->versionEvidence.end());
                 return true;
             }
@@ -235,6 +238,8 @@ namespace nextdumper::ue
                 result->selectedLayout = DescribeStageLayout(stage, schema);
             const bool usesIndex = stage != SchemaProbeStage::UObject;
             result->evidenceComplete = stageReport.evidenceComplete;
+            result->optionalEvidenceComplete = stageReport.optionalEvidenceComplete;
+            result->optionalSearchComplete = stageReport.optionalSearchComplete;
             result->sampleTruncated = stageReport.sampleTruncated || (usesIndex && session_->indexLimited);
             result->budgetExhausted = stageReport.budgetExhausted;
             result->ambiguous = stageReport.ambiguous;
@@ -246,14 +251,23 @@ namespace nextdumper::ue
             result->readsAfter = memory_.Stats();
             result->readFailed = result->readsAfter.failures != result->readsBefore.failures ||
                                  (usesIndex && session_->indexReadFailed) || session_->bootstrap->readFailed;
+            if (stage == SchemaProbeStage::Property && result->readFailed)
+            {
+                result->optionalEvidenceComplete = false;
+                result->optionalSearchComplete = false;
+                result->searchComplete = false;
+            }
             result->evidence = std::move(stageReport.evidence);
             result->failures = std::move(stageReport.failures);
             report.addressSpaceChanged = memory_.AddressSpaceGeneration() != addressSpaceGeneration;
             report.probeLimited = report.probeLimited || stageReport.probeLimited || result->sampleTruncated ||
-                                  result->budgetExhausted || result->readFailed || !result->evidenceComplete;
+                                  result->budgetExhausted || result->readFailed || !result->evidenceComplete ||
+                                  !result->optionalEvidenceComplete || !result->optionalSearchComplete;
             report.sampleTruncated = report.sampleTruncated || result->sampleTruncated;
             report.budgetExhausted = report.budgetExhausted || result->budgetExhausted;
-            report.evidenceComplete = report.evidenceComplete && result->evidenceComplete && !result->readFailed;
+            report.evidenceComplete = report.evidenceComplete && result->evidenceComplete;
+            report.optionalEvidenceComplete = report.optionalEvidenceComplete && result->optionalEvidenceComplete;
+            report.optionalSearchComplete = report.optionalSearchComplete && result->optionalSearchComplete;
             report.ambiguous = report.ambiguous || result->ambiguous;
             report.rejectedCandidates += result->rejectedCandidates;
             report.searchComplete = report.searchComplete && result->searchComplete;

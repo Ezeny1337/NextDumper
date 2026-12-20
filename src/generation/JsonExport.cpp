@@ -562,7 +562,9 @@ namespace nextdumper::generation
                << "\",\"observed_version\":\"" << EscapeJson(identity.observedVersion)
                << "\",\"selection_reason\":\"" << EscapeJson(identity.selectionReason)
                << "\",\"version_confidence\":\"" << EscapeJson(identity.versionConfidence)
-               << "\",\"layout_score\":" << identity.layoutScore
+               << "\",\"core_evidence_complete\":" << (identity.coreEvidenceComplete ? "true" : "false")
+               << ",\"optional_coverage_complete\":" << (identity.optionalCoverageComplete ? "true" : "false")
+               << ",\"layout_score\":" << identity.layoutScore
                << ",\"version_evidence_score\":" << identity.versionEvidenceScore
                << ",\"compatible_profiles\":[";
         for (size_t index = 0; index < identity.compatibleProfiles.size(); ++index)

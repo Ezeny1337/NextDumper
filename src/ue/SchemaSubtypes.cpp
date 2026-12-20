@@ -1260,7 +1260,8 @@ namespace nextdumper::ue::schema_probe
         if (!model.Initialize())
         {
             report.probeLimited = true;
-            report.evidenceComplete = false;
+            report.optionalEvidenceComplete = false;
+            report.optionalSearchComplete = false;
             report.searchComplete = false;
             report.evidence.push_back("property subtype result: reason=object-model-initialization-failed");
             return true;
@@ -1270,6 +1271,7 @@ namespace nextdumper::ue::schema_probe
         {
             report.probeLimited = true;
             report.budgetExhausted = true;
+            report.optionalSearchComplete = false;
             report.searchComplete = false;
             report.evidence.push_back("property subtype result: reason=collection-read-budget-exhausted");
             return true;
@@ -1352,6 +1354,7 @@ namespace nextdumper::ue::schema_probe
         {
             report.probeLimited = true;
             report.budgetExhausted = true;
+            report.optionalSearchComplete = false;
             report.searchComplete = false;
             report.evidence.push_back("property subtype result: reason=tail-read-budget-exhausted");
             return true;
@@ -1434,10 +1437,11 @@ namespace nextdumper::ue::schema_probe
         // 未被观测到的类型保留为 -1，因此数据共享绝不会凭空制造缺失证据
         report.sampleTruncated = samples.collectionLimit || session_.indexLimited;
         report.budgetExhausted = validationLimit;
-        report.evidenceComplete = samples.unreadable == 0 && samples.incompleteChains == 0;
-        report.searchComplete = !report.sampleTruncated && !validationLimit && report.evidenceComplete;
+        report.optionalEvidenceComplete = samples.unreadable == 0 && samples.incompleteChains == 0;
+        report.optionalSearchComplete = !report.sampleTruncated && !validationLimit && report.optionalEvidenceComplete;
+        report.searchComplete = report.optionalSearchComplete;
         report.probeLimited = report.probeLimited || !report.searchComplete;
-        if (report.sampleTruncated && !report.budgetExhausted && report.evidenceComplete &&
+        if (report.sampleTruncated && !report.budgetExhausted && report.optionalEvidenceComplete &&
             schema.optionalPropertySupport.sampleCount == 0 && schema.optionalPropertySupport.selectedOffset < 0)
             schema.optionalPropertySupport.reason = "not-observed-within-sample-budget";
         report.evidence.push_back("property subtype sampling summary: roots=" + std::to_string(samples.roots) +

@@ -74,6 +74,8 @@ namespace nextdumper::ue
         std::string selectedLayout;
         bool resolved = false;
         bool evidenceComplete = true;
+        bool optionalEvidenceComplete = true;
+        bool optionalSearchComplete = true;
         bool sampleTruncated = false;
         bool budgetExhausted = false;
         bool readFailed = false;
@@ -105,6 +107,8 @@ namespace nextdumper::ue
         bool probeLimited = false;
         bool searchComplete = true;
         bool evidenceComplete = true;
+        bool optionalEvidenceComplete = true;
+        bool optionalSearchComplete = true;
         bool sampleTruncated = false;
         bool budgetExhausted = false;
         bool ambiguous = false;
