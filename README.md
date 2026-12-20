@@ -315,7 +315,7 @@ The output contains no hash of the target binary. Confirm that the file open in 
 | `2` | Invalid command-line arguments. |
 | `3` | Partial reflection capture or SDK output. |
 
-`manifest.json` records `reflection_status` and `sdk_status` separately. Fields emitted as fixed-size opaque storage keep their reflected size and semantics, but their contents are not expanded. Opaque storage alone does not make the SDK partial; omitted fields and layout warnings do. `storage_capabilities` in `manifest.json` and `diagnostics.json` reports whether all internals were expanded so a `Complete` SDK is not mistaken for fully decoded container or delegate internals.
+`manifest.json` records `reflection_status` and `sdk_status` separately. Fields emitted as fixed-size opaque storage keep their reflected size and semantics, but their contents are not expanded. Opaque storage alone does not make the SDK partial; omitted fields and layout warnings do. `storage_capabilities` in `manifest.json` and `diagnostics.json` reports whether all internals were expanded.
 
 `external_runtime` separately records binding and decoding support, decoder provenance, observed name-sample coverage, required root inputs, and unsupported decoder slots. `supported` means the binding's necessary decoders are implemented; consumer initialization and individual field reads must still succeed. Replace the entire generated SDK when updating its binding contract. The current runtime, manifest, and diagnostics JSON schemas are 7, 10, and 12 respectively.
 

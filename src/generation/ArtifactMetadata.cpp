@@ -177,6 +177,22 @@ namespace nextdumper::generation::detail
             }
             stream << "]}";
         }
+
+        void WriteStorageCapabilityJson(std::ostream &stream, const GenerationReport &report)
+        {
+            const auto countOf = [&](PropertyStorageKind kind)
+            {
+                const auto found = report.storageKinds.find(kind);
+                return found == report.storageKinds.end() ? size_t{0} : found->second;
+            };
+            const size_t typedOpaque = countOf(PropertyStorageKind::TypedOpaque);
+            const size_t partialContainers = countOf(PropertyStorageKind::PartialContainer);
+            stream << "{\"internals_fully_expanded\":" << (typedOpaque == 0 && partialContainers == 0 ? "true" : "false")
+                   << ",\"opaque_fields\":" << report.opaqueFields
+                   << ",\"typed_opaque_fields\":" << typedOpaque
+                   << ",\"partial_containers\":" << partialContainers
+                   << ",\"runtime_value_evidence_bounded\":true}";
+        }
     } // namespace
 
     void ManifestJson(std::ostream &stream, const RuntimeContext &context, const ReflectionIR &reflection,
@@ -241,7 +257,9 @@ namespace nextdumper::generation::detail
         stream << "    \"omitted_fields\": " << report.omittedFields << ",\n";
         stream << "    \"sdk_layout_warnings\": " << report.layoutWarnings << ",\n";
         stream << "    \"sdk_layout_events\": " << report.layoutEvents << "\n";
-        stream << "  },\n  \"capture\":";
+        stream << "  },\n  \"storage_capabilities\":";
+        WriteStorageCapabilityJson(stream, report);
+        stream << ",\n  \"capture\":";
         WriteCaptureJson(stream, reflection.capture);
         stream << ",\n  \"artifact_sizes\":{";
         bool firstSize = true;
@@ -302,6 +320,8 @@ namespace nextdumper::generation::detail
             stream << '"' << PropertyStorageKindName(kind) << "\":" << count;
         }
         stream << '}';
+        stream << ",\n  \"storage_capabilities\":";
+        WriteStorageCapabilityJson(stream, report);
         stream << ",\n  \"opaque_fields_by_reason\":{";
         bool firstOpaqueReason = true;
         for (const auto &[reason, count] : report.opaqueReasons)
