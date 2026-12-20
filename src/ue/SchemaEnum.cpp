@@ -321,7 +321,7 @@ namespace nextdumper::ue::schema_probe
                             bool validFlags = false;
                             if (flagsAddress)
                             {
-                                const uint32_t allowedFlags = profile_.family == EngineFamily::UE4FProperty ? 0x01u : 0x03u;
+                                const uint32_t allowedFlags = schema.family == EngineFamily::UE4FProperty ? 0x01u : 0x03u;
                                 if (flagsIsByte)
                                 {
                                     uint8_t value = 0;

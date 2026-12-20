@@ -200,9 +200,6 @@ namespace nextdumper::ue::schema_probe
             bool casePreserving = false;
             bool outlineNumber = false;
             FNameDisplayLayout displayLayout = FNameDisplayLayout::None;
-            int32_t validObjects = 0;
-            int32_t sampleHits = 0;
-            int32_t nullHits = 0;
             int32_t comparisonHits = 0;
             int32_t displayHits = 0;
             int32_t displayConsistentHits = 0;
@@ -294,61 +291,16 @@ namespace nextdumper::ue::schema_probe
             }
             return false;
         };
+        const auto hasPositiveDisplayEvidence = [](const FNameLayoutCandidate &candidate)
+        {
+            return candidate.displayConsistentHits > 0 && candidate.displayMismatchHits == 0 &&
+                   candidate.displayNoneHits == 0;
+        };
         for (FNameLayoutCandidate candidate : layoutSeeds)
         {
             if (hasUObjectHint && overlapsKnownField(schema.uobject.name, candidate.size))
                 continue;
-            // 在对象头有界窗口内枚举所有指针对齐槽位，只排除 Name 与 Class 占据的区间
-            std::vector<int32_t> outerOffsets;
-            for (int32_t offset = pointerSize; offset <= 0x80; offset += pointerSize)
-            {
-                if (offset == schema.uobject.classPointer)
-                    continue;
-                if (offset < schema.uobject.name + static_cast<int32_t>(sizeof(int32_t)) &&
-                    schema.uobject.name < offset + pointerSize)
-                    continue;
-                outerOffsets.push_back(offset);
-            }
-            for (const int32_t outerOffset : outerOffsets)
-            {
-                int32_t validObjects = 0;
-                int32_t sampleHits = 0;
-                int32_t nullHits = 0;
-                for (const auto &[index, object] : samples)
-                {
-                    (void)index;
-                    const auto address = Add(object, outerOffset);
-                    if (!address)
-                        continue;
-                    uintptr_t value = 0;
-                    if (!memory_.Read(*address, value))
-                        continue;
-                    value = binding_.decode.objectOuter(value, *address);
-                    if (value == 0)
-                    {
-                        ++nullHits;
-                        continue;
-                    }
-                    // 指针可读只是必要条件，Outer 指向的必须是一个能解出名称的对象
-                    // 否则落在指针数据或高半字上的候选也能满足可读性
-                    if (value != object && IsReadablePointer(memory_, value) &&
-                        ReadObjectName(memory_, binding_, schema, bootstrapNames, value))
-                    {
-                        ++validObjects;
-                        if (sampleObjects.contains(value))
-                            ++sampleHits;
-                    }
-                }
-
-                if (validObjects > candidate.validObjects ||
-                    (validObjects == candidate.validObjects && sampleHits > candidate.sampleHits))
-                {
-                    candidate.validObjects = validObjects;
-                    candidate.sampleHits = sampleHits;
-                    candidate.nullHits = nullHits;
-                }
-            }
-
+            // FName 的物理布局只由其自身字段的证据决定；Outer 搜索依赖最终 FName 宽度，须在选定后执行
             FNameSchema candidateSchema;
             candidateSchema.comparisonIndex = 0;
             candidateSchema.size = candidate.size;
@@ -400,10 +352,10 @@ namespace nextdumper::ue::schema_probe
                         if (displayName && !displayName->empty())
                         {
                             ++candidate.displayHits;
-                            if (asciiEqualIgnoreCase(*displayName, "None"))
-                                ++candidate.displayNoneHits;
-                            else if (comparisonName && asciiEqualIgnoreCase(*displayName, *comparisonName))
+                            if (comparisonName && asciiEqualIgnoreCase(*displayName, *comparisonName))
                                 ++candidate.displayConsistentHits;
+                            else if (asciiEqualIgnoreCase(*displayName, "None"))
+                                ++candidate.displayNoneHits;
                             else
                                 ++candidate.displayMismatchHits;
                         }
@@ -425,7 +377,9 @@ namespace nextdumper::ue::schema_probe
                 }
             }
             candidate.uniqueNames = static_cast<int32_t>(candidateNamesSeen.size());
-            if (candidate.displayMismatchHits > 0)
+            // case-preserving 候选必须从 display 字段得到与 comparison 名称一致的正向证据
+            // 非空即命中的计数不能用于证明布局，否则 Number 等零值字段解出的 None 会成为假阳性
+            if (candidate.casePreserving && !hasPositiveDisplayEvidence(candidate))
                 continue;
             if (candidate.numberIndexHits * 2 > static_cast<int32_t>(samples.size()))
                 continue;
@@ -458,10 +412,8 @@ namespace nextdumper::ue::schema_probe
 
         const auto fnameScore = [](const FNameLayoutCandidate &candidate)
         {
-            return candidate.validObjects * 100 + candidate.sampleHits * 25 +
-                   candidate.comparisonHits * 10 + candidate.uniqueNames * 5 +
-                   candidate.numberReadable * 4 + candidate.displayConsistentHits * 2 +
-                   candidate.displayHits + candidate.nullHits;
+            return candidate.comparisonHits * 10 + candidate.uniqueNames * 5 +
+                   candidate.numberReadable * 4 + candidate.displayConsistentHits * 2;
         };
         const auto betterFNameEvidence = [](const FNameLayoutCandidate &left, const FNameLayoutCandidate &right)
         {
@@ -471,12 +423,6 @@ namespace nextdumper::ue::schema_probe
                 return left.uniqueNames > right.uniqueNames;
             if (left.displayConsistentHits != right.displayConsistentHits)
                 return left.displayConsistentHits > right.displayConsistentHits;
-            if (left.displayMismatchHits != right.displayMismatchHits)
-                return left.displayMismatchHits < right.displayMismatchHits;
-            if (left.displayNoneHits != right.displayNoneHits)
-                return left.displayNoneHits < right.displayNoneHits;
-            if (left.displayHits != right.displayHits)
-                return left.displayHits > right.displayHits;
             if (left.numberReadable != right.numberReadable)
                 return left.numberReadable > right.numberReadable;
             return left.nonZeroNumberHits > right.nonZeroNumberHits;
@@ -488,12 +434,11 @@ namespace nextdumper::ue::schema_probe
                       return leftScore != rightScore ? leftScore > rightScore : betterFNameEvidence(left, right); });
         const auto sameFNameEvidence = [](const FNameLayoutCandidate &left, const FNameLayoutCandidate &right)
         {
-            return left.validObjects == right.validObjects && left.sampleHits == right.sampleHits &&
-                   left.nullHits == right.nullHits && left.comparisonHits == right.comparisonHits &&
+            return left.comparisonHits == right.comparisonHits &&
                    left.displayHits == right.displayHits && left.displayConsistentHits == right.displayConsistentHits &&
                    left.displayMismatchHits == right.displayMismatchHits && left.displayNoneHits == right.displayNoneHits &&
                    left.numberReadable == right.numberReadable && left.nonZeroNumberHits == right.nonZeroNumberHits &&
-                   left.uniqueNames == right.uniqueNames;
+                   left.numberIndexHits == right.numberIndexHits && left.uniqueNames == right.uniqueNames;
         };
         if (fnameCandidates.size() > 1 && sameFNameEvidence(fnameCandidates[0], fnameCandidates[1]))
         {
@@ -528,8 +473,6 @@ namespace nextdumper::ue::schema_probe
                                   " outline_number=" + std::to_string(schema.features.outlineNumberName) +
                                   " display_layout=" +
                                   std::to_string(static_cast<int>(schema.features.fnameDisplayLayout)) +
-                                  " outer_valid=" + std::to_string(selectedFName.validObjects) +
-                                  " outer_samples=" + std::to_string(selectedFName.sampleHits) +
                                   " comparison_hits=" + std::to_string(selectedFName.comparisonHits) +
                                   " display_hits=" + std::to_string(selectedFName.displayHits) +
                                   " display_consistent=" + std::to_string(selectedFName.displayConsistentHits) +

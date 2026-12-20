@@ -12,7 +12,6 @@ namespace nextdumper::ue
         std::string id;
         std::string label;
         std::string versionRange;
-        EngineVersion representativeVersion;
         EngineFamily family = EngineFamily::Unknown;
         EngineFeatures features;
         SchemaLayoutVariant layout = SchemaLayoutVariant::Unknown;
@@ -20,8 +19,8 @@ namespace nextdumper::ue
 
         [[nodiscard]] bool IsValid() const
         {
-            return !id.empty() && !label.empty() && representativeVersion.IsValid() &&
-                   family != EngineFamily::Unknown && layout != SchemaLayoutVariant::Unknown;
+            return !id.empty() && !label.empty() && family != EngineFamily::Unknown &&
+                   layout != SchemaLayoutVariant::Unknown;
         }
     };
 

@@ -11,7 +11,6 @@ namespace nextdumper::ue::schema_probe
     {
         const IMemorySource &memory_;
         const RuntimeBinding &binding_;
-        const EngineProfile &profile_;
         const SchemaProbeNames &names_;
         const uintptr_t moduleBase_;
         const uintptr_t moduleEnd_;
