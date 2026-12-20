@@ -971,11 +971,6 @@ namespace nextdumper::binding
                                 layout.itemStride = chunkShape.stride;
                                 layout.itemIndexOffset = chunkShape.indexOffset;
                                 layout.packedPointers = packed != 0;
-                                // 该候选的五个字段位置由 chunk 表实测前缀数与 item 索引一致性判定，不依赖引擎声明顺序
-                                // 下游探针据此跳过固定字段顺序检查，改走数值校验
-                                // 计数下界判据在采样点全空时无法否决，此时本标志仅表示未发现反证
-                                // 接受与否仍由下游探针的 valid/confidence 门槛决定
-                                layout.chunkFieldsValidated = true;
                                 AddUniqueObjectCandidate(result.Layouts, std::move(layout),
                                                          0.35 + 0.65 * chunkShape.confidence, maxCandidates,
                                                          result.candidateOverflow);
