@@ -5,27 +5,42 @@
 [![Language](https://img.shields.io/badge/language-C%2B%2B20-00599C?logo=cplusplus&logoColor=white)](https://isocpp.org/)
 [![Build system](https://img.shields.io/badge/build-CMake%20%7C%20Ninja-064F8C?logo=cmake&logoColor=white)](https://cmake.org/)
 [![Platform](https://img.shields.io/badge/platform-Android-3DDC84?logo=android&logoColor=white)](https://developer.android.com/)
-[![License](https://img.shields.io/badge/license-MIT-yellow)](https://choosealicense.com/licenses/mit/)
-[![Release](https://img.shields.io/github/v/release/Ezeny1337/NextDumper?label=release&color=green)](https://github.com/Ezeny1337/NextDumper/releases/)
+[![License](https://img.shields.io/badge/license-MIT-green)](https://choosealicense.com/licenses/mit/)
+[![Release](https://img.shields.io/github/v/release/Ezeny1337/NextDumper?label=release&color=blue)](https://github.com/Ezeny1337/NextDumper/releases/)
 
 [English](README.md)
 
-NextDumper 会附加到正在运行的 Android 游戏进程，定位 Unreal Engine 的对象数组和名称池，确定该构建使用的反射布局，并生成只读外部内存访问层、用于 IDA/Ghidra/自研工具分析的 C++ SDK 与 JSON 元数据。
+NextDumper 会附加到运行中的 Android 游戏进程，从实际内存中定位 Unreal Engine 的对象数组、名称存储和反射布局，并导出一套可在外部进程中使用的 C++ SDK 与 JSON 元数据。
 
-它不依赖某一套写死的偏移：所有候选根和布局都从目标进程实时读取，通过引擎不变量校验后才会使用。生成的声明描述目标内存；读取器仅在外部消费者进程中运行。
+NextDumper 不依赖为某个引擎版本写死的偏移表。根地址、容器形态、`FName` 布局和反射结构都由运行时证据确定；没有足够证据时保留 `Unknown`、`Observed`、`Ambiguous` 或 `Partial`，而不是猜测一个可以生成产物的答案。生成的声明描述目标进程的内存布局，读取器只在消费者进程中运行，不会注入或链接进游戏。
 
 > **ABI 必须与目标进程一致。** 64 位游戏使用 `arm64-v8a` 版本，32 位 ARM 游戏使用 `armeabi-v7a` 版本。
 
-## 主要功能
+## 能做什么
 
-- **定位引擎全局变量** —— 找到并验证 `GUObjectArray`、`ObjObjects` 和 `FName` 存储。
-- **确定反射布局** —— 从运行时证据推导 UE 4.18–5.6 及改造构建的 `UObject`、`UStruct`、`FField`/`FProperty`、`UFunction` 和 `UEnum` 偏移。
-- **导出完整类型信息** —— 输出类、结构体、属性、函数、枚举、继承关系和字段偏移。
-- **支持符号被剥离的游戏** —— 符号定位不充分时，通过 ARM64 与 ARM32 反汇编补充根地址候选。32 位目标同时覆盖 A32 与 Thumb/Thumb-2 指令编码。
-- **IDA 集成** —— 导入生成的类型，并为已验证的函数入口添加名称和注释。
-- **分片输出** —— 反射数据与 SDK 头文件按 UE 包切分。
-- **拒绝无效数据** —— 未通过校验的候选和布局不会写入输出。
-- **控制读取量** —— 对象数组、容器和可选运行时采样都有明确上限。
+- **定位对象与名称存储**：验证 `GUObjectArray`、`ObjObjects` 以及旧式 Array 名称表或 FName Pool；支持 fixed 与 chunked 对象容器，并区分普通符号路径与代码分析路径。
+- **确定反射布局**：面向 UE 4.18–5.6 的 `UProperty`、`FProperty`、`FField`、`UStruct`、`UFunction`、`UEnum` 等结构族，通过运行时语义探测确定字段偏移和能力状态。
+- **导出类型信息**：输出类、结构体、属性、函数、枚举、继承关系、字段偏移及函数入口 RVA，并按 UE 包拆分。
+- **生成外部内存访问层**：`sdk/` 不只是静态布局描述，还包含由调用方提供读内存回调、可在消费者进程中直接使用的只读 C++17 读取运行时。
+- **符号不足时的分析路径**：符号定位不充分时，用 ARM32/AArch64 反汇编补充根地址候选；32 位目标同时覆盖 A32 与 Thumb/Thumb-2。
+- **有界读取与可诊断输出**：所有候选、采样和容器遍历都有预算；失败或证据不完整会体现在日志、诊断和产物状态中。
+- **IDA 集成**：把反射类型导入 IDA，并为已验证的函数入口添加名称和注释。
+
+## 外部内存访问层
+
+生成目录里的 `sdk/Types/`、`sdk/Enums.hpp` 和 `sdk/Functions/` 是布局与反射描述；真正的对象查询、字段定位和值读取由 `sdk/Remote/` 中的头文件实现，并通过 `sdk/SDK.hpp`（或只包含读取器时使用 `sdk/Remote.hpp`）暴露。
+
+这层运行时完全位于消费者进程中：
+
+- 生成头文件兼容 C++17，无需链接 NextDumper，也没有第三方依赖；
+- 消费者提供 `ReadMemoryCallback`（返回实际读取字节数，失败返回负值）、目标模块基址和可选的单次传输上限；
+- 通过 `NextDumper::CreateRuntime(...)` 创建运行时，调用 `Initialize(moduleName)` 验证当前模块和绑定后再使用对象/字段视图；
+- 可通过 `FindType` / `FindField` 查询反射描述，通过 `FindFirstObjectOfType`、`FindObjectsOfType` 等接口按类型或名称查找对象；增量扫描可使用 `ReadObject`、`ResolveObjectType`、`MatchType` 和 `Describe`；
+- 字段读取通过生成描述完成，返回明确的 `ReadStatus`，不会把读取失败、权限不足或不支持的布局当作成功的零值。
+
+运行时使用生成目标宽度的 `NextDumper::TargetAddress`，它不是消费者进程的本地指针，也不保证 native C++ ABI 兼容。请始终通过反射字段和读取接口访问目标内存，而不是依赖 `sizeof`、`offsetof` 或直接解引用。绑定契约变化时应整套替换生成的 `sdk/` 目录。
+
+完整回调契约、支持的字段/容器类型、初始化流程和会话生命周期见 [外部 SDK 使用文档](docs/external-sdk.md)。
 
 ## 工作原理
 
@@ -33,33 +48,30 @@ NextDumper 会附加到正在运行的 Android 游戏进程，定位 Unreal Engi
 flowchart TD
     A[目标进程] --> B[内存访问]
     B --> C[模块发现]
-    C --> D[游戏 profile 选择]
-    D --> E[从 ELF 符号定位根]
-    E -->|绑定失败| E2[从代码分析定位根]
-    E --> F[绑定校验]
-    E2 --> F
-    F --> G[确定反射布局]
-    G --> H[反射采集]
-    H --> I[对象槽 serial 分析]
-    I --> J[只读运行时采样]
-    J --> K[SDK 与 JSON 输出]
+    C --> D[游戏 profile 匹配]
+    D --> E[ELF 符号定位根地址]
+    E -->|绑定失败| F[代码分析定位根地址]
+    E --> G[绑定校验]
+    F --> G
+    G --> H[运行时反射布局解析]
+    H --> I[反射采集]
+    I --> J[对象槽 serial 分析]
+    J --> K[只读运行时采样]
+    K --> L[SDK、JSON 与诊断输出]
 ```
 
-1. 附加到目标进程，找到 Unreal 模块（`libUnreal.so` 或 `libUE4.so`）。
-2. 如果包名和模块匹配已编译的 profile，则选用该 profile。
-3. 从 ELF 符号和 profile 收集对象数组与名称池的根地址候选。符号缺失或校验不通过时，对模块映像做代码分析以恢复根地址。
-4. 按预期布局验证对象数组和名称池。
-5. 确定 UE 反射布局，选取运行时证据支持的一种。
-6. 读取反射出的类型、属性、函数和枚举。
-7. 通过非空引用交叉验证对象槽的 serial 偏移。
-8. 以只读方式采样少量运行时值。
-9. 写入 SDK 和 JSON 文件。
+1. 找到目标进程中的 Unreal 模块（例如 `libUE4.so` 或 `libUnreal.so`）。
+2. 匹配可选的编译期游戏 profile；没有匹配时使用自动发现和默认解码。
+3. 从符号和 profile 收集对象数组、名称存储的根地址候选。符号不足或候选未通过时，转而分析模块映像中的代码读取链。
+4. 根据对象存储、名称存储、容器字段关系和跨对象名称关联验证根与布局；有歧义或读取不完整时拒绝绑定或保留未决状态。
+5. 在不依赖游戏版本号的条件下，以运行时证据解析 `UObject`、`UStruct`、`FField`/`FProperty`、`UFunction` 和 `UEnum` 布局。
+6. 采集反射类型、属性、函数和枚举，生成只读外部访问层、按包拆分的 SDK 头文件和完整 JSON 元数据。
 
-### 引擎版本覆盖
+### 引擎覆盖与证据边界
 
-反射布局在运行时检测，而不是按版本号直接选择。内置的布局版本如下：
+反射布局按运行时证据选择，内置的结构族覆盖：
 
-| 布局 | 引擎版本 |
+| 布局 | 兼容版本范围 |
 | --- | --- |
 | `UProperty` | 4.18–4.24 |
 | `FProperty` | 4.25–4.27 |
@@ -69,158 +81,119 @@ flowchart TD
 | `FField` tagged owner | 5.3–5.4 |
 | 新版反射布局 | 5.5–5.6 |
 
-`runtime.json` 和 `sdk/EngineLayouts.hpp` 会记录最终选择的布局族。profile 的版本区间表示兼容范围，不是检测到的引擎版本；除非存在独立的版本证据，否则 `observed_version` 保持 `unknown`。`reflection.json` 还会记录兼容的其他 profile 和版本可信度。不同分支或自定义构建可能存在差异；此时诊断报告会指出失败的阶段，而不是直接假定引擎版本。反射记录按包拆分为分片，`reflection.json` 只列出分片清单并保存跨包证据。
+版本范围是**兼容范围**，不是检测出的精确版本。`runtime.json`、`manifest.json` 和 `sdk/EngineLayouts.hpp` 会记录本次实际验证出的布局族；没有独立版本证据时 `observed_version` 保持 `unknown`，选择原因和置信度也会一并导出。不同分支、定制构建和 Shipping 配置可能存在差异，诊断报告会指出失败的阶段，而不是把未验证的假设写进结果。
 
 ## 快速开始
 
-### 环境要求
-
-- Android SDK，包含 `android-29` 或兼容平台。
-- Android NDK r26 或更高版本，CI 使用 `26.3.11579264`。
-- CMake `3.22.1` 和 Ninja。
-- 可构建 Android `arm64-v8a` 和 `armeabi-v7a` 的主机环境。
-- 读取目标进程内存和写入输出目录的权限。
-
-### 构建脚本
-
-`build.sh` 可快速配置 Android 工具链。
-
-| 模式 | 配置 | 用途 |
-| --- | --- | --- |
-| `debug`（默认） | Debug、`-O0`、默认调试信息、启用断言、不剥离符号 | 开发和调试 |
-| `release` | Release、`-O2`、ThinLTO、启用断言、剥离符号 | 性能优先的发布版本 |
-
-运行前将 `ANDROID_NDK_HOME`（或 `ANDROID_NDK_ROOT`）指向 NDK r26 或更高版本。如果只设置了 `ANDROID_SDK_ROOT`，脚本会自动选择已安装的最新 NDK。
+需要 Android SDK（平台 `android-29` 或兼容版本）、NDK r26 及以上、CMake 3.22.1 和 Ninja，以及在设备上读取目标进程内存、写入输出目录的权限。
 
 ```bash
-chmod +x build.sh
+export ANDROID_NDK_HOME=/path/to/android-ndk
 
-# debug 版本，默认 arm64-v8a
+# 默认构建 debug / arm64-v8a
 ./build.sh
 
-# 性能优化的 release 版本
-./build.sh --mode release --abi arm64-v8a
-
-# armeabi-v7a 性能优化的 release 版本
+# 构建 release 版 armeabi-v7a
 ./build.sh --mode release --abi armeabi-v7a --jobs 4
 ```
 
-可执行文件默认位于 `build/android-<abi>-<mode>/NextDumper`。使用 `--build-dir` 修改构建目录，或使用 `--no-strip` 保留 release 版本的符号。
-
-### 直接使用 CMake
-
-下面的配置与 GitHub Actions 工作流一致：
-
-```bash
-cmake -S . -B build/android-arm64-v8a-release -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI=arm64-v8a \
-  -DANDROID_PLATFORM=android-29 \
-  -DCMAKE_BUILD_TYPE=Release
-
-cmake --build build/android-arm64-v8a-release --parallel
-```
-
-可执行文件位于 `build/android-arm64-v8a-release/NextDumper`。CMake 默认使用 `Debug`，仅支持 `Debug` 和 `Release`。Release 自动启用 `-O2`、ThinLTO 和链接时符号剥离；设置 `-DNEXTDUMPER_STRIP_RELEASE=OFF` 可保留符号，但不会额外生成 Release 调试信息。
+`release` 会启用 `-O2`、ThinLTO 和链接期剥离。其他选项（`--build-dir`、`--no-strip`、`--help`）由构建脚本提供；构建产物位于 `build/android-<abi>-<mode>/NextDumper`。
 
 ### 运行
 
-```text
-NextDumper -o <输出目录> -p <包名> [options]
+```bash
+./NextDumper -o <输出目录> -p <包名> [options]
 ```
 
-先启动游戏，再在设备上运行 NextDumper。工具需要读取目标进程内存和写入输出目录的权限，不会绕过平台安全限制。
+先启动游戏，再在设备上运行 NextDumper。工具只通过合法的读取权限访问目标进程，不绕过平台安全限制。
 
 | 参数 | 说明 |
 | --- | --- |
-| `-o`、`--output <dir>` | 保存日志和生成文件的可写目录。必填。 |
-| `-p`、`--package <name>` | 目标进程的包名。必填。 |
-| `--memory-log` | 额外写入 `NextDumper_*.memory.jsonl`，记录内存读取耗时。默认关闭。 |
-| `-h`、`--help` | 显示命令行帮助。 |
+| `-o`、`--output <dir>` | 日志和生成输出的可写目录，必填 |
+| `-p`、`--package <name>` | 目标进程包名，必填 |
+| `--force-analysis` | 丢弃符号定位得到的根，强制通过代码分析恢复根地址 |
+| `--memory-log` | 额外写入 `NextDumper_*.memory.jsonl`，记录内存读取耗时 |
+| `-h`、`--help` | 显示命令行帮助 |
 
-```bash
-./NextDumper \
-  --output /storage/emulated/0/NextDumper-output \
-  --package com.example.game
-```
-
-## 输出文件
+## 输出
 
 一次成功运行会生成以包名和时间戳命名的目录：
 
 ```text
-<输出目录>/com_example_game_20261021163000/
-├── manifest.json           # 产物清单与状态
-├── runtime.json            # 模块、绑定与已解析偏移
-├── diagnostics.json        # 反射与生成诊断
-├── reflection.json         # 索引，不含类型/函数/枚举记录
-├── reflection/             # 每个 UE 包一个分片
-│   ├── Engine.json
-│   └── <Package>.json
-└── sdk/                    # C++ 声明和外部读取器
-    ├── SDK.hpp             # 聚合头，只需包含此文件
-    ├── BasicTypes.hpp
-    ├── EngineLayouts.hpp
-    ├── Remote.hpp
-    ├── Remote/
-    │   ├── Memory.hpp
-    │   ├── NameTextCodec.hpp
-    │   ├── DecodeDescriptor.hpp
-    │   ├── Metadata.hpp
-    │   ├── Views.hpp
-    │   ├── Runtime.hpp
-    │   └── detail/          # 运行时 inline 实现头文件
-    ├── Binding.hpp
+<输出目录>/com_example_game_20261220163000/
+├── manifest.json           # 产物清单、状态、统计和存储能力摘要
+├── runtime.json            # 运行时模块、绑定、布局与身份快照
+├── diagnostics.json        # 反射、生成和兼容性诊断
+├── reflection.json         # 反射分片索引
+├── reflection/<Package>.json  # 按 UE 包拆分的反射记录
+└── sdk/
+    ├── SDK.hpp             # 聚合入口：布局声明 + 外部内存读取层
+    ├── Remote.hpp          # 只包含外部内存读取器的入口
+    ├── Remote/             # 读取器实现（回调、视图、字段、名称、容器）
+    ├── Types/              # 反射出的类和结构体
+    ├── Functions/          # 函数入口 RVA 与参数布局
     ├── Enums.hpp
-    ├── Types.hpp           # 包含全部 Types/<Package>.hpp
-    ├── Metadata.hpp
-    ├── Types/              # 每个 UE 包一个分片
-    │   └── <Package>.hpp
-    ├── Functions.hpp       # 包含全部 Functions/<Package>.hpp
-    └── Functions/          # 每个 UE 包一个分片
-        └── <Package>.hpp
+    ├── EngineLayouts.hpp   # 运行时布局偏移和布局标记
+    ├── Binding.hpp         # 已验证绑定与解码描述
+    └── Metadata.hpp        # 运行时类型/枚举描述
 ```
 
-每个分片自成一体：它包含所继承或按值内嵌的类型所在分片，其余引用使用前置声明。分片可以单独包含；`Types.hpp` 与 `Functions.hpp` 用于一次性引入全部内容。
-
-输出目录下还会写入会话日志和诊断报告：
-
-```text
-<输出目录>/NextDumper_20261021163000.log
-<输出目录>/NextDumper_20261021163000.diagnosis.json
-```
+`Types/` 与 `Functions/` 的每个分片都包含自身需要的依赖，既可单独包含，也可通过 `Types.hpp`、`Functions.hpp` 一次引入全部内容。更完整的文件说明见下表：
 
 | 文件 | 内容 |
 | --- | --- |
-| `sdk/SDK.hpp` | 聚合头文件；包含布局声明和外部内存读取器。 |
-| `sdk/BasicTypes.hpp` | SDK 基础类型、定长不透明存储包装和容器布局描述。 |
-| `sdk/EngineLayouts.hpp` | 所选 Unreal 反射结构的运行时偏移；`-1` 表示该偏移未解析。 |
-| `sdk/Remote.hpp` | 外部内存读取器的稳定聚合头文件。 |
-| `sdk/Remote/` | 按读取接口、反射元数据、远程视图和运行时行为组织的 C++ 头文件。 |
-| `sdk/Binding.hpp` | 已验证的目标布局、可重定位模块根和解码规则描述。 |
-| `sdk/Metadata.hpp` | 运行时读取器使用的类型与枚举描述。 |
-| `sdk/Types.hpp` | 包含全部 `sdk/Types/<Package>.hpp`；用于一次性引入所有反射类与结构体。 |
-| `sdk/Types/<Package>.hpp` | 单个 Unreal 包反射出的类和结构体，包含名称、继承关系和字段偏移。 |
-| `sdk/Enums.hpp` | 反射出的枚举声明和值。 |
-| `sdk/Functions.hpp` | 包含全部 `sdk/Functions/<Package>.hpp`。 |
-| `sdk/Functions/<Package>.hpp` | 单个 Unreal 包的反射函数执行入口 RVA 和参数布局。 |
-| `reflection.json` | 反射分片的索引：状态、profile、统计、采集证据、生成信息和少量运行时采样；不包含类型、函数或枚举记录。 |
-| `reflection/<Package>.json` | 每个 Unreal 包一个分片，包含该包的类型、函数、枚举及字段存储描述；分片文件名列在 `reflection.json` 的 `shards` 中。 |
-| `manifest.json` | 输出状态、解析统计和构建信息（commit、版本、工作区状态）。 |
-| `diagnostics.json` | 反射与生成诊断、计数，以及对共用采样数据的引用。 |
-| `runtime.json` | 用于检查和诊断的运行时模块、绑定及反射布局快照；其中绝对地址仅对采集时的进程会话有效。 |
+| `sdk/SDK.hpp` | C++ SDK 聚合入口，包含布局声明和外部内存访问层 |
+| `sdk/Remote.hpp`、`sdk/Remote/` | 外部读取器聚合入口和实现，供消费者进程直接使用 |
+| `sdk/BasicTypes.hpp` | SDK 基础类型、定长 opaque 存储包装和容器布局描述 |
+| `sdk/EngineLayouts.hpp` | 本次选定的 Unreal 反射结构偏移；`-1` 表示未解析 |
+| `sdk/Types/<Package>.hpp` | 单个包的类、结构体、继承关系和字段偏移 |
+| `sdk/Functions/<Package>.hpp` | 单个包的反射函数入口 RVA 和参数布局 |
+| `sdk/Binding.hpp` | 已验证的对象/名称根 RVA、容器布局和名称解码描述 |
+| `sdk/Metadata.hpp` | 外部读取器使用的类型与枚举描述 |
+| `reflection/<Package>.json` | 类型、属性、函数、枚举及字段存储证据的完整分片 |
+| `reflection.json` | 分片索引、采集证据、生成信息和有界运行时采样 |
+| `manifest.json` | 输出状态、解析统计、构建来源与存储能力摘要 |
+| `diagnostics.json` | 反射与生成诊断、计数和省略样本说明 |
+| `runtime.json` | 模块、绑定和反射布局快照；其中绝对地址仅在本次采集会话有效 |
 
-头文件使用 `NextDumper` 命名空间。读取器通过调用方提供的回调读取目标进程地址；生成的 C++ 声明仍然只是布局描述，不是 native ABI 对象。回调契约、支持的数据类型和会话生命周期见[外部 SDK 使用文档](docs/external-sdk.md)。
+日志和单独诊断报告写入同一输出目录：
 
-增量扫描可用 `ReadObject`、`ResolveObjectType` 和带状态的 `MatchType` 先筛选类型，再对候选执行 `Describe`；采样预算和扫描游标由消费者管理。对象查询默认包含 CDO、archetype，需要时显式过滤 flags。
+```text
+<输出目录>/NextDumper_20261220163000.log
+<输出目录>/NextDumper_20261220163000.diagnosis.json
+```
 
-时间戳在会话启动时按本地时间生成。反射或 SDK 生成不完整时，目录名会带 `.partial`，例如 `com_example_game.partial_20261021163000/`。
+时间戳使用会话启动时的本地时间。若反射或 SDK 生成不完整，输出目录名会带有 `.partial`。
+
+## 诊断与产物状态
+
+`manifest.json` 分别记录 `reflection_status`、`sdk_status` 和总体状态。`Complete` 表示反射采集与 SDK 输出所需的文件均已写入，不代表每个容器的内部值都已展开：
+
+- `schema_identity` 区分本次验证出的运行时布局与 profile 的兼容版本范围；没有独立证据时 `observed_version=unknown`。`core_evidence_complete` 与 `optional_coverage_complete` 分别记录核心 schema 和可选 subtype/尾部覆盖情况。
+- `storage_capabilities` 统计 `opaque_fields`、`typed_opaque_fields`、`partial_containers` 和 `internals_fully_expanded`。定长 opaque 字段会保留反射得到的大小和语义，但不会展开内部内容；这本身不会让 SDK 变成 Partial，遗漏字段和布局警告才会。
+- `external_runtime` 记录外部访问层的绑定、解码算法来源、名称样本覆盖、需要的根输入和未支持的解码位置。`supported` 只表示绑定所需解码已实现，消费者仍需检查 `Initialize` 与每次读取的状态。
+- `object_identity` 记录对象槽 serial 布局的证据。证据不足时普通对象仍可读，但非空弱引用和委托目标解析会返回 `Unsupported`，而不是伪造身份保护。
+
+| 状态 | 含义 |
+| --- | --- |
+| `Complete` | 反射采集和 SDK 输出完整，所有必需文件均已写入 |
+| `Partial` | 反射采集或 SDK 输出有遗漏，目录名包含 `.partial` |
+| `Failed` | 绑定、布局识别、反射或文件写入失败，输出可能缺失 |
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 输出完整，或显示 `--help` |
+| `1` | 运行时失败或某阶段未完成 |
+| `2` | 命令行参数无效 |
+| `3` | 反射采集或 SDK 输出不完整 |
+
+每次运行还会尝试写入 `NextDumper_<时间戳>.diagnosis.json`。其中的 `session_status` 表示流程进行到哪一步，`compatibility_status` 给出兼容性结论；没有 profile 时根绑定失败会报告为 `ROOT_BINDING_NOT_VALIDATED`，这只表示根、布局或解码未通过校验，不代表检测到了加密。完整状态值和排查规则见诊断 JSON 及其 `findings[]`。
 
 ## 游戏 profile
 
-自动发现会根据目标进程验证根地址、布局和已实现的名称算法（`Identity`、`ByteXor`、`LengthSchedule`）。编译期 profile 注册表默认为空；profile 用于补充自动发现尚未覆盖的目标知识，提供的候选仍需通过运行时校验。
+自动发现会根据目标验证根地址、布局和已实现的名称算法（`Identity`、`ByteXor`、`LengthSchedule`）。编译期 profile 注册表默认为空；profile 只用于补充自动发现尚未覆盖的目标知识，提供的候选仍需通过运行时校验。
 
-需要添加已验证的适配时，实现 `include/nextdumper/compat/GameProfile.hpp` 中的 `IGameProfile`，并在 `src/compat/GameProfiles.cpp` 中注册实例。以下示例为匹配的目标显式选择一种内置名称算法：
+需要添加适配时，实现 `include/nextdumper/compat/GameProfile.hpp` 中的 `IGameProfile` 并在 `src/compat/GameProfiles.cpp` 注册：
 
 ```cpp
 class ExampleGameProfile final : public nextdumper::compat::IGameProfile
@@ -246,108 +219,42 @@ public:
 };
 ```
 
-将类加入 `CreateGameProfiles()`。如果实现需要独立的 `.cpp` 文件，请同时把它加入 `CMakeLists.txt`。
-
 | 接口 | 作用 | 仍需通过的校验 |
 | --- | --- | --- |
-| `Matches()` | 匹配包名、ABI 和模块 | 必须唯一；多个匹配时会改用默认解码。 |
-| `LocateRoots()` | 补充对象数组或名称池的根地址候选 | 候选仍需通过布局和取值校验。 |
-| `LayoutHints()` | 覆盖对象数组或名称池的布局 | 只替代该容器的自动发现，运行时检查不变。 |
-| `MakeDecodePlan()` | 配置指针、计数、索引、`FName`、header 和名称文本解码器 | 解码结果仍需通过索引、名称和布局校验。 |
+| `Matches()` | 匹配包名、ABI 和模块 | 必须唯一；多个匹配时改用默认解码 |
+| `LocateRoots()` | 补充对象数组或名称存储的根候选 | 仍需通过布局和取值校验 |
+| `LayoutHints()` | 覆盖一个对象或名称容器的布局 | 只替代该容器的自动发现，运行时检查不变 |
+| `MakeDecodePlan()` | 配置指针、计数、索引、`FName`、header 和名称文本解码器 | 解码结果仍需通过索引、名称和布局校验 |
 
-`Matches()` 应尽量同时检查包名、目标 ABI 和模块名。模块标识来自已映射的段，不是内容哈希，因此包名匹配不能证明目标二进制与逆向样本完全相同。profile 回调只能通过只读的 `IMemorySource` 读取数据；解码配置会随本次会话一直保留，不要捕获短生命周期对象。
-
-只选择有当前目标构建证据支持的算法。内置算法和参数会导出到 SDK；尚未实现的算法应通过 `Custom(callback)` 显式提供，例如指针解码使用 `DecodePlan::PointerDecoder::Custom(callback)`。必要位置仍依赖自定义回调时，外部 SDK 会拒绝初始化，直到具备可导出的实现。NamePool 名称解码不会解密编码坐标等业务字段。
-
-## 兼容性诊断
-
-每次运行都会尝试写入 `NextDumper_<时间戳>.diagnosis.json`，即使流程在绑定或布局识别前就结束。报告包含包名、模块名、架构和指针宽度，并把运行结果与兼容性结论分开：
-
-- `session_status` —— 运行进行到哪一步。
-- `compatibility_status` —— 兼容性结论。
-- `profile_status` —— profile 是否被选中、启用并通过验证。
-- `findings[]` —— 每项包含稳定的 `domain`、`code`、`stage`、`confidence`、`summary` 和 `next_action` 字段。
-
-| `compatibility_status` | 含义 |
-| --- | --- |
-| `not-evaluated` | 在检查兼容性之前已停止。 |
-| `baseline-compatible` | 自动发现和默认解码完整走完。 |
-| `profile-selected` | 已匹配 profile，但还没有最终结论。 |
-| `profile-validated` | 所选 profile 完整走完全流程。 |
-| `profile-validation-failed` | 所选 profile 未通过某个校验阶段。 |
-| `needs-investigation` | 自动路径在绑定、布局识别或反射阶段失败。 |
-| `inconclusive` | 采集不完整、profile 匹配有歧义，或地址空间不稳定。 |
-
-诊断项遵循以下规则：
-
-- 进程、内存访问、模块和输出失败记录为 `runtime` 问题。
-- 没有 profile 时，根绑定失败记录为 `ROOT_BINDING_NOT_VALIDATED`。这只表示根、布局或解码未通过校验，不代表检测到加密。
-- 已选 profile 未通过校验时记录为 `profile-validation-failed`，并给出失败阶段和排查建议。
-- 自动路径完整通过时为 `baseline-compatible`；profile 路径完整通过时为 `profile-validated`。
-- 解码器异常会单独记录。绑定阶段会改用默认解码重试；后续阶段则停止，不写入基于失败解码器的结果。
-
-报告给出的是可复核的排查方向，不会推导厂商算法，也不会把普通的布局差异判定为加密。
+只选择有当前目标构建证据支持的算法。内置算法和参数会导出到 SDK；尚未实现的算法可通过 `Custom(callback)` 显式提供，例如 `DecodePlan::PointerDecoder::Custom(callback)`。必要位置仍依赖自定义回调时，外部 SDK 会拒绝初始化，直到具备可导出的实现。`Matches()` 应尽量同时检查包名、ABI 和模块名；模块标识来自已映射的段而非内容哈希，包名匹配不能证明目标二进制与逆向样本完全相同。profile 回调只能通过只读的 `IMemorySource` 读取数据，解码配置会随会话保留，不要捕获短生命周期对象。
 
 ## IDA 导入
 
-在 IDA 中运行 `tools/ida/nextdumper_import.py`，选择 NextDumper 的输出目录。导入器会：
+在 IDA 中运行 `tools/ida/nextdumper_import.py` 并选择 NextDumper 输出目录。导入器会写入 `NextDumper_IDA_types.h`，把反射出的字节布局类型导入 IDA 本地类型库，并为已验证的执行入口 RVA（以及 RVA 落在已加载镜像可执行段内的原生函数候选）添加名称和注释。
 
-- 在所选目录中写入 `NextDumper_IDA_types.h`；
-- 把反射出的字节布局类型导入 IDA 本地类型库；
-- 为已验证的执行入口 RVA，以及 RVA 落在已加载镜像可执行段内的原生函数候选，添加名称和注释。
-
-它不会把运行时堆地址写入静态镜像，也不会自动创建函数。超出 32 位 C 枚举范围的枚举值会保留在反射分片中，不写入生成的 IDA 头文件。导入器还会检查输出文件的架构和位数是否与当前 IDA 数据库一致。
-
-输出中不包含目标二进制的内容哈希。使用 RVA 标注前，请确认 IDA 打开的文件与本次采集的镜像一致。
-
-## 输出状态与退出码
-
-| 状态 | 含义 |
-| --- | --- |
-| `Complete` | 反射采集和 SDK 输出完整，所有必需文件均已写入。 |
-| `Partial` | 反射采集或 SDK 输出有遗漏，输出目录名包含 `.partial`。 |
-| `Failed` | 绑定、布局识别、反射或文件写入失败，输出可能缺失。 |
-
-| 退出码 | 含义 |
-| --- | --- |
-| `0` | 输出完整，或显示 `--help`。 |
-| `1` | 运行时失败或阶段未完成。 |
-| `2` | 命令行参数无效。 |
-| `3` | 反射采集或 SDK 输出不完整。 |
-
-`manifest.json` 分别记录 `reflection_status` 和 `sdk_status`。以固定大小不透明存储输出的字段会保留反射得到的大小和语义，但不会展开内部内容。不透明存储本身不会让 SDK 变成部分完成；遗漏字段和布局警告才会。`manifest.json` 和 `diagnostics.json` 中的 `storage_capabilities` 会报告内部内容是否全部展开。
-
-`external_runtime` 独立记录绑定与解码支持、算法来源、已观察的名称样本覆盖、需要提供的根地址，以及尚未支持的解码位置。`supported` 表示绑定所需的解码已实现，消费者仍需检查初始化和各次字段读取结果。
-
-其中 `object_identity` 单独记录 serial 布局依据。反射后的有界分析会用非空引用中的索引和 serial 交叉验证对象槽，并重新读取确认唯一偏移；候选和失败原因会随产物导出。证据不足时普通对象仍可读，但不提供 serial 身份保护，非空弱引用和委托目标的解析返回 `Unsupported`。
-
-绑定契约更新时，应整套替换生成 SDK。当前 `runtime.json`、`manifest.json`、`diagnostics.json` 的 schema 分别为 **7、10、12**。
-
-JSON 文件保留完整字段元数据。日志保留诊断摘要、有限的样本和异常，并记录省略的样本数量及对应 JSON 记录的位置。
+导入器不会把运行时堆地址写进静态镜像，也不会自动创建函数。超出 32 位 C 枚举范围的枚举值会保留在反射分片中，不写入生成的 IDA 头文件。输出不包含目标二进制的内容哈希；使用 RVA 标注前，请确认 IDA 打开的文件与本次采集的镜像一致。
 
 ## 已知限制
 
-- 生成的读取器在外部消费者进程中只读目标地址，不会调用游戏函数。不保证 native C++ ABI 兼容；请使用反射偏移，而不是 `sizeof` 和 `offsetof`。
-- 执行入口 RVA 不一定对应原始 C++ 业务逻辑。
-- 运行时读取不是原子快照。`scan_complete` 只表示对象槽位枚举完成，不代表所有字段和值都已采集。
-- 可选的运行时采样有数量限制，并会独立校验。读不到值不会降低 SDK 完整性，也不代表具备 native ABI 兼容性。
-- FText 采样描述的是外层存储，不是任意显示字符串。
-- `SparseDelegates` 检查需要已定位的存储根和兼容的布局候选；部分容器元素布局和远程对象解析可能仍未验证。平台专用布局尚未验证的冻结 MemoryImage 元素暂不支持读取。
-- 引擎覆盖范围不保证适配所有分支或自定义构建，请用诊断报告定位失败阶段。
-- 输出中没有二进制哈希；用于 IDA 分析的文件必须与采集时的镜像一致。
+- 生成的读取器在消费者进程中只读目标地址，不会调用游戏函数。它不保证 native C++ ABI 兼容，请使用反射偏移和外部读取接口，而不是 `sizeof`、`offsetof` 或直接解引用。
+- 反射布局的版本范围是兼容区间；未单独验证的版本、分支、ABI 或 `--force-analysis` 路径不能仅凭其他样本的成功推断。使用诊断报告定位失败阶段。
+- 容器、`FText`、委托和部分对象引用可能以确定大小的 opaque/partial 存储表示。内部展开属于后续可选能力，不是当前布局发现和 SDK 生成的前置条件；产物会通过 `storage_capabilities` 如实报告覆盖范围。
+- 运行时读取不是原子快照；`scan_complete` 只覆盖对象槽枚举。可选运行时采样有预算限制，读不到值不降低 SDK 完整性，也不代表具备 native ABI 兼容性。
+- 对象槽 serial 身份需要足够的弱引用交叉证据；证据不足时依赖 serial 的解析会返回 `Unsupported`。部分容器元素布局和远程对象解析也可能尚未验证。
+- 执行入口 RVA 不一定对应原始 C++ 业务逻辑；运行时读取、权限和进程稳定性由消费者自行保证。
 
 ## 反馈问题
 
-遇到可复现的目标识别、绑定、布局、反射或输出问题时，请提交 [Issue](https://github.com/Ezeny1337/NextDumper/issues)，并尽量附上：
+遇到可复现的绑定、布局、反射、外部读取或输出问题时，请提交 [Issue](https://github.com/Ezeny1337/NextDumper/issues)，并尽量附上：
 
 1. 使用的 commit 或 release。
 2. Android 版本、设备 ABI，以及已知的目标 Unreal Engine 版本。
-3. 执行的命令；必要时请先隐藏包名或其他敏感值。
-4. 相关的带时间戳 `NextDumper_*.log` 日志片段。
-5. 可提供时附上 `manifest.json`、`diagnostics.json` 和 `runtime.json`。
-6. 简短的问题复现步骤和预期结果。
+3. 实际命令和失败阶段。
+4. 相关的 `NextDumper_*.log` 片段。
+5. 可提供时的 `manifest.json`、`diagnostics.json` 和 `runtime.json`。
+6. 简短复现步骤和预期结果。
 
-上传日志或输出前，请移除凭据、私有二进制、专有资源以及任何未经授权不得分享的信息。较大的反射分片可以单独作为附件，也可以只保留包含问题类型的那个分片。
+上传前请移除凭据、私有二进制、专有资源以及任何无权分享的信息。
 
 ## 免责声明
 
