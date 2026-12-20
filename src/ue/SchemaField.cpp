@@ -1,7 +1,9 @@
 #include "ProbeContext.hpp"
 #include "nextdumper/common/Hex.hpp"
 
+#include <algorithm>
 #include <array>
+#include <vector>
 
 namespace nextdumper::ue::schema_probe
 {
@@ -27,7 +29,7 @@ namespace nextdumper::ue::schema_probe
                 size_t readablePointerCandidates = 0;
                 size_t namedCandidates = 0;
                 std::string candidateNames;
-                int32_t selectedOffset = -1;
+                std::vector<int32_t> candidateOffsets;
                 for (int32_t offset = 0x20; offset <= 0x100; offset += 4)
                 {
                     uintptr_t field = 0;
@@ -46,26 +48,85 @@ namespace nextdumper::ue::schema_probe
                                                   " head=" + ::nextdumper::common::Hex(field) + " name=" + *fieldName);
                         if (candidateNames.empty())
                             candidateNames = " offset=" + std::to_string(offset) + " name=" + *fieldName;
-                        if (selectedOffset < 0)
-                            selectedOffset = offset;
+                        candidateOffsets.push_back(offset);
                     }
                 }
-                if (selectedOffset < 0)
+                if (candidateOffsets.empty())
+                {
                     report.evidence.push_back("UProperty Children probe failed; readable_pointer_candidates=" +
                                               std::to_string(readablePointerCandidates) +
                                               " named_candidates=" + std::to_string(namedCandidates) +
                                               " first_candidate=" + (candidateNames.empty() ? "none" : candidateNames));
-                else
-                    report.evidence.push_back("UProperty Children probe candidate; readable_pointer_candidates=" +
-                                              std::to_string(readablePointerCandidates) +
-                                              " named_candidates=" + std::to_string(namedCandidates) +
-                                              " selected_candidate=" + std::to_string(selectedOffset) +
-                                              " first_candidate=" + candidateNames);
-                if (selectedOffset >= 0)
-                    return selectedOffset;
-                if (selectedOffset < 0)
                     report.evidence.push_back("UProperty Children probe failed; no named candidate selected");
-                return std::nullopt;
+                    return std::nullopt;
+                }
+
+                std::vector<int32_t> preferred;
+                for (const int32_t offset : candidateOffsets)
+                {
+                    if ((schema.ustruct.superStruct < 0 || offset > schema.ustruct.superStruct) &&
+                        (schema.ustruct.propertiesSizeOffset < 0 || offset < schema.ustruct.propertiesSizeOffset))
+                        preferred.push_back(offset);
+                }
+                int32_t selectedOffset = preferred.size() == 1 ? preferred.front() : -1;
+                if (selectedOffset < 0)
+                {
+                    std::vector<uintptr_t> owners;
+                    for (const uintptr_t owner : {*guid, *color, FindObjectByName(schema, names_.vectorStruct).value_or(0)})
+                    {
+                        if (owner != 0 && std::find(owners.begin(), owners.end(), owner) == owners.end())
+                            owners.push_back(owner);
+                    }
+                    struct OwnerMatch
+                    {
+                        int32_t offset = -1;
+                        size_t matched = 0;
+                    };
+                    std::vector<OwnerMatch> matches;
+                    for (const int32_t offset : candidateOffsets)
+                    {
+                        OwnerMatch match;
+                        match.offset = offset;
+                        for (const uintptr_t owner : owners)
+                        {
+                            uintptr_t field = 0;
+                            const auto address = Add(owner, offset);
+                            if (!address || !memory_.Read(*address, field) || field == 0)
+                                continue;
+                            const auto fieldName = readObjectName(field);
+                            if (!fieldName || (*fieldName != "A" && *fieldName != "B" &&
+                                               *fieldName != "C" && *fieldName != "D" && *fieldName != "R"))
+                                continue;
+                            if (schema.uobject.outer >= 0)
+                            {
+                                const auto outerAddress = Add(field, schema.uobject.outer);
+                                uintptr_t rawOuter = 0;
+                                if (!outerAddress || !memory_.Read(*outerAddress, rawOuter) ||
+                                    binding_.decode.objectOuter(rawOuter, *outerAddress) != owner)
+                                    continue;
+                            }
+                            ++match.matched;
+                        }
+                        matches.push_back(match);
+                    }
+                    std::sort(matches.begin(), matches.end(), [](const OwnerMatch &left, const OwnerMatch &right)
+                              { return left.matched > right.matched; });
+                    if (!matches.empty() && matches.front().matched >= 2 &&
+                        (matches.size() == 1 || matches.front().matched > matches[1].matched))
+                        selectedOffset = matches.front().offset;
+                }
+                report.evidence.push_back("UProperty Children probe candidate; readable_pointer_candidates=" +
+                                          std::to_string(readablePointerCandidates) +
+                                          " named_candidates=" + std::to_string(namedCandidates) +
+                                          " selected_candidate=" + std::to_string(selectedOffset) +
+                                          " first_candidate=" + candidateNames);
+                if (selectedOffset < 0)
+                {
+                    report.ambiguous = true;
+                    report.failures.push_back("UProperty Children bootstrap candidates are ambiguous");
+                    return std::nullopt;
+                }
+                return selectedOffset;
             };
 
             const auto children = findChildren(*guid);
