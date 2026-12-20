@@ -1444,14 +1444,19 @@ namespace nextdumper::binding
                 continue;
 
             std::vector<int32_t> stringOffsets;
-            for (int32_t offset = 0; offset <= 0x20 - 4; offset += 2)
+            for (int32_t offset = 0; offset <= 0x80; offset += 2)
             {
-                std::array<uint8_t, 4> text{};
+                std::array<uint8_t, 5> text{};
                 const auto stringAddress = Add(entry, static_cast<uintptr_t>(offset));
                 if (stringAddress && memory_.ReadBytes(*stringAddress, text.data(), text.size()).Ok() &&
-                    decode.nameText(text, *stringAddress, false) &&
-                    std::memcmp(text.data(), "None", 4) == 0)
-                    stringOffsets.push_back(offset);
+                    text[4] == 0)
+                {
+                    std::array<uint8_t, 4> name{};
+                    std::copy_n(text.begin(), name.size(), name.begin());
+                    if (decode.nameText(name, *stringAddress, false) &&
+                        std::memcmp(name.data(), "None", name.size()) == 0)
+                        stringOffsets.push_back(offset);
+                }
             }
             if (stringOffsets.empty())
                 continue;

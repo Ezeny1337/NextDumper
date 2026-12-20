@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,8 @@ namespace nextdumper::binding
     private:
         [[nodiscard]] bool ReadString(uintptr_t address, int32_t length, bool wide,
                                       const DecodePlan &decode, std::string &out) const;
+        [[nodiscard]] std::optional<std::string> ReadTerminatedString(uintptr_t address, bool wide,
+                                                                      const DecodePlan &decode) const;
         [[nodiscard]] bool ReadEntry(uintptr_t entry,
                                      const NameContainerLayout &layout,
                                      const DecodePlan &decode,

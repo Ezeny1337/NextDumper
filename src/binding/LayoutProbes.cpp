@@ -373,6 +373,99 @@ namespace nextdumper::binding
         return true;
     }
 
+    std::optional<std::string> NameLayoutProbe::ReadTerminatedString(uintptr_t address, bool wide,
+                                                                     const DecodePlan &decode) const
+    {
+        constexpr size_t maxCharacters = 1024;
+        constexpr size_t windowCharacters = 64;
+        const size_t width = wide ? sizeof(char16_t) : sizeof(uint8_t);
+        const uint64_t generation = memory_.AddressSpaceGeneration();
+        if (address == 0)
+            return std::nullopt;
+        std::vector<uint8_t> raw;
+        raw.reserve(maxCharacters * width);
+        size_t charactersRead = 0;
+        while (charactersRead < maxCharacters)
+        {
+            size_t characters = std::min(windowCharacters, maxCharacters - charactersRead);
+            std::vector<uint8_t> window;
+            while (characters != 0)
+            {
+                const auto windowAddress = Add(address, static_cast<uintptr_t>(charactersRead * width));
+                if (!windowAddress)
+                    return std::nullopt;
+                const size_t byteCount = characters * width;
+                if (!memory_.IsReadable(*windowAddress, byteCount))
+                {
+                    characters /= 2;
+                    continue;
+                }
+                window.resize(byteCount);
+                if (memory_.AddressSpaceGeneration() != generation ||
+                    !memory_.ReadFreshBytes(*windowAddress, window.data(), window.size()).Ok())
+                    return std::nullopt;
+                break;
+            }
+            if (characters == 0)
+                return std::nullopt;
+            raw.insert(raw.end(), window.begin(), window.end());
+            charactersRead += characters;
+            size_t terminatedBytes = 0;
+            if (!wide)
+            {
+                const auto end = std::find(raw.begin(), raw.end(), uint8_t{0});
+                if (end != raw.end())
+                    terminatedBytes = static_cast<size_t>(end - raw.begin()) + 1;
+            }
+            else
+            {
+                for (size_t offset = 0; offset + width <= raw.size(); offset += width)
+                {
+                    bool zero = true;
+                    for (size_t byte = 0; byte < width; ++byte)
+                        zero = zero && raw[offset + byte] == 0;
+                    if (zero)
+                    {
+                        terminatedBytes = offset + width;
+                        break;
+                    }
+                }
+            }
+            if (terminatedBytes == 0)
+                continue;
+            if (memory_.AddressSpaceGeneration() != generation)
+                return std::nullopt;
+            std::vector<uint8_t> stable(terminatedBytes);
+            std::memcpy(stable.data(), raw.data(), stable.size());
+            if (!memory_.ReadFreshBytes(address, stable.data(), stable.size()).Ok() ||
+                !std::equal(stable.begin(), stable.end(), raw.begin()) ||
+                memory_.AddressSpaceGeneration() != generation)
+                return std::nullopt;
+            const size_t textBytes = terminatedBytes - width;
+            if (textBytes == 0)
+                return std::nullopt;
+            std::vector<uint8_t> decoded(textBytes);
+            std::memcpy(decoded.data(), raw.data(), decoded.size());
+            if (!decode.nameText(decoded, address, wide))
+                return std::nullopt;
+            if (!wide)
+                return std::string(decoded.begin(), decoded.end());
+            std::string text;
+            text.reserve(decoded.size() / width);
+            for (size_t offset = 0; offset + sizeof(char16_t) <= decoded.size(); offset += sizeof(char16_t))
+            {
+                char16_t character = 0;
+                std::memcpy(&character, decoded.data() + offset, sizeof(character));
+                if (character < 0x80)
+                    text.push_back(static_cast<char>(character));
+                else
+                    text.push_back('?');
+            }
+            return text;
+        }
+        return std::nullopt;
+    }
+
     bool NameLayoutProbe::ReadEntry(uintptr_t entry,
                                     const NameContainerLayout &layout,
                                     const DecodePlan &decode,
@@ -390,7 +483,11 @@ namespace nextdumper::binding
             if (!indexAddress || !stringAddress || !memory_.Read(*indexAddress, rawIndex))
                 return false;
             const uint32_t index = decode.nameEntryIndex(rawIndex, *indexAddress);
-            return ReadString(*stringAddress, 4, (index & 1u) != 0, decode, out);
+            const auto text = ReadTerminatedString(*stringAddress, (index & 1u) != 0, decode);
+            if (!text)
+                return false;
+            out = *text;
+            return true;
         }
 
         const auto headerAddress = Add(entry, static_cast<uintptr_t>(layout.pool.entryHeaderOffset));
