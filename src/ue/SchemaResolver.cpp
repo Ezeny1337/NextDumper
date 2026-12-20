@@ -8,6 +8,22 @@ namespace nextdumper::ue
 {
     namespace
     {
+        EngineProfile NeutralObjectDiscoveryProfile()
+        {
+            EngineProfile profile;
+            profile.id = "runtime-neutral";
+            profile.label = "Runtime object discovery";
+            profile.versionRange = "unknown";
+            profile.representativeVersion = ParseEngineVersion("4.18.0");
+            profile.family = EngineFamily::UE4UProperty;
+            profile.layout = SchemaLayoutVariant::UProperty;
+            profile.features = SchemaCatalog::FeaturesForLayout(SchemaLayoutVariant::UProperty);
+            profile.features.casePreservingName = false;
+            profile.features.outlineNumberName = false;
+            profile.features.fnameDisplayLayout = FNameDisplayLayout::None;
+            return profile;
+        }
+
         std::string DescribeStageLayout(SchemaProbeStage stage, const EngineSchema &s)
         {
             switch (stage)
@@ -71,10 +87,13 @@ namespace nextdumper::ue
     {
         const uint64_t generation = memory.AddressSpaceGeneration();
         const SchemaProbeNames names;
-        const auto profile = SchemaCatalog::Profiles().front();
+        const EngineProfile profile = NeutralObjectDiscoveryProfile();
         const auto session = CreateSchemaProbeSession(memory, binding, names);
         const schema_probe::SchemaProbeContext probe{memory, binding, profile, names, 0, 0, session->bootstrap, *session};
         EngineSchema schema;
+        schema.family = profile.family;
+        schema.layout = profile.layout;
+        schema.profileFeatures = profile.features;
         schema.features = profile.features;
         const uint64_t discoveryFailuresBefore = memory.Stats().failures;
         const bool resolved = probe.ResolveUObjectSchema(schema, report);
@@ -294,6 +313,9 @@ namespace nextdumper::ue
                                   r.evidence.push_back("reused binding-validated UObject/FName physical layout; rediscovery=0");
                                   return true;
                               }
+                              schema.features.casePreservingName = false;
+                              schema.features.outlineNumberName = false;
+                              schema.features.fnameDisplayLayout = FNameDisplayLayout::None;
                               return probe.ResolveUObjectSchema(schema, r) && probe.ValidateUObjectSchema(schema, r); }))
             return report;
         if (!resolveStage(SchemaProbeStage::Struct, [&](auto &r)
