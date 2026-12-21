@@ -103,8 +103,12 @@ namespace nextdumper::app
     {
         std::ostringstream stream;
         stream << "{\n"
-               << "  \"schema_version\": 1,\n"
+               << "  \"schema_version\": 2,\n"
                << "  \"session_status\": \"" << EscapeJson(sessionStatus) << "\",\n"
+               << "  \"run_id\": \"" << EscapeJson(runId) << "\",\n"
+               << "  \"force_analysis_requested\": " << (forceAnalysisRequested ? "true" : "false") << ",\n"
+               << "  \"object_root_source\": \"" << EscapeJson(objectRootSource) << "\",\n"
+               << "  \"name_root_source\": \"" << EscapeJson(nameRootSource) << "\",\n"
                << "  \"compatibility_status\": \"" << CompatibilityStatusName(status) << "\",\n"
                << "  \"stage\": \"" << EscapeJson(stage) << "\",\n"
                << "  \"package\": \"" << EscapeJson(packageName) << "\",\n"

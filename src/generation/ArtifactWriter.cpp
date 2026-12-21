@@ -78,6 +78,13 @@ namespace nextdumper::generation
             return result;
         }
 
+        ArtifactProvenance provenance = provenance_;
+        if (provenance.runId.empty())
+        {
+            provenance.runId = std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + "-" +
+                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        }
+
         std::error_code error;
         std::filesystem::create_directories(outputRoot_, error);
         if (error)
@@ -146,7 +153,12 @@ namespace nextdumper::generation
             }
             std::error_code sizeError;
             const uintmax_t size = std::filesystem::file_size(path, sizeError);
-            fileSizes.emplace(relativeName, sizeError ? 0 : size);
+            if (sizeError)
+            {
+                result.error = "output file size could not be determined: " + relativeName;
+                return false;
+            }
+            fileSizes.emplace(relativeName, size);
             ++result.filesWritten;
             return true;
         };
@@ -234,17 +246,13 @@ namespace nextdumper::generation
         report.LogOmitted();
         result.generationDiagnostics = report.Summaries();
         const std::string artifactStem = packageStem + (status == ParseStatus::Partial ? ".partial" : "") +
-                                         (provenance_.runTimestamp.empty() ? std::string{} : "_" + provenance_.runTimestamp);
+                                         (provenance.runTimestamp.empty() ? std::string{} : "_" + provenance.runTimestamp) +
+                                         "_" + SanitizeIdentifier(provenance.runId, "run");
         const std::filesystem::path finalPath = outputRoot_ / artifactStem;
         if (std::filesystem::exists(finalPath, error))
         {
-            // 目标目录已有相同 SDK 时先整体删除，随后由临时目录 rename 重建
-            std::filesystem::remove_all(finalPath, error);
-            if (error)
-            {
-                result.error = "existing output directory removal failed: " + error.message();
-                return result;
-            }
+            result.error = "output directory already exists; refusing to replace it";
+            return result;
         }
         if (error)
         {
@@ -258,12 +266,12 @@ namespace nextdumper::generation
             !writeFile("runtime.json", [&](std::ostream &stream)
                        { detail::RuntimeJson(stream, context_); }) ||
             !writeFile("manifest.json", [&](std::ostream &stream)
-                       { detail::ManifestJson(stream, context_, reflection_, packageName_, provenance_, report, status, fileSizes); }))
+                       { detail::ManifestJson(stream, context_, reflection_, packageName_, provenance, report, status, fileSizes); }))
             return result;
         std::filesystem::rename(transaction.path, finalPath, error);
         if (error)
         {
-            result.error = "output directory commit failed";
+            result.error = "output directory commit failed: " + error.message();
             return result;
         }
         transaction.committed = true;

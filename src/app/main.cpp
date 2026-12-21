@@ -63,6 +63,12 @@ try
                 return 2;
             }
             config.outputRoot = argv[index];
+            if (config.outputRoot.empty())
+            {
+                std::fprintf(stderr, "Error: %s requires a non-empty directory\n", arg.c_str());
+                PrintUsage(argv[0]);
+                return 2;
+            }
             hasOutput = true;
             continue;
         }
@@ -76,6 +82,12 @@ try
                 return 2;
             }
             config.packageName = argv[index];
+            if (config.packageName.empty())
+            {
+                std::fprintf(stderr, "Error: %s requires a non-empty package name\n", arg.c_str());
+                PrintUsage(argv[0]);
+                return 2;
+            }
             hasPackage = true;
             continue;
         }

@@ -232,7 +232,9 @@ namespace nextdumper::app
         if (logPath_.empty())
         {
             const std::string suffix = RunTimestamp();
-            const std::string fileName = "NextDumper" + (suffix.empty() ? std::string{} : "_" + suffix) + ".log";
+            const std::string runId = provenance_.runId.empty() ? std::string{} : "_" + provenance_.runId;
+            const std::string fileName = "NextDumper" + (suffix.empty() ? std::string{} : "_" + suffix) +
+                                         runId + ".log";
             logPath_ = (std::filesystem::path(config_.outputRoot) / fileName).string();
         }
         return logPath_;
@@ -506,11 +508,14 @@ namespace nextdumper::app
         provenance_.producerCommit = kProducerCommit;
         provenance_.producerVersion = kProducerVersion;
         provenance_.producerWorktree = kProducerWorktreeAtConfigure;
+        provenance_.forceAnalysisRequested = config_.forceAnalysis;
         provenance_.runId = std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                std::chrono::system_clock::now().time_since_epoch())
                                                .count()) +
                             "-" +
                             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        diagnosis_.runId = provenance_.runId;
+        diagnosis_.forceAnalysisRequested = config_.forceAnalysis;
         context_ = RuntimeContext(memory_);
         profiles_.clear();
         started_ = std::chrono::steady_clock::now();
@@ -1061,6 +1066,8 @@ namespace nextdumper::app
             return RuntimeSessionStatus::Failed;
         }
         context_.CommitBinding(*binding);
+        diagnosis_.objectRootSource = context_.Binding().objectRoot.source;
+        diagnosis_.nameRootSource = context_.Binding().nameRoot.source;
         Note(RuntimeLogLevel::Info, "Runtime binding validated");
         Note(RuntimeLogLevel::Info, "binding_roots_validated object_source=" + context_.Binding().objectRoot.source +
                                         " name_source=" + context_.Binding().nameRoot.source);

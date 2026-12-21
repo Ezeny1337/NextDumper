@@ -25,6 +25,7 @@ namespace nextdumper::generation
         std::string producerWorktree = "unknown";
         int32_t targetPid = -1;
         uint64_t addressSpaceGeneration = 0;
+        bool forceAnalysisRequested = false;
     };
 
     struct ArtifactResult

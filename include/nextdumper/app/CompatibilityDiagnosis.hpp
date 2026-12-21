@@ -52,6 +52,10 @@ namespace nextdumper::app
         std::string profileStatus = "not-evaluated";
         std::vector<DiagnosisFinding> findings;
         size_t omittedFindings = 0;
+        std::string runId;
+        bool forceAnalysisRequested = false;
+        std::string objectRootSource = "unresolved";
+        std::string nameRootSource = "unresolved";
 
         void Add(DiagnosisFinding finding);
         [[nodiscard]] std::string ToJson() const;

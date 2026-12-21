@@ -202,7 +202,7 @@ namespace nextdumper::generation::detail
     {
         const ReflectionStats &stats = reflection.stats;
         stream << "{\n";
-        stream << "  \"schema_version\": 10,\n";
+        stream << "  \"schema_version\": 11,\n";
         stream << "  \"package\": \"" << EscapeJson(packageName) << "\",\n";
         stream << "  \"engine\": \"" << EscapeJson(context.Schema().identity.observedVersion) << "\",\n";
         stream << "  \"engine_version_range\": \"" << EscapeJson(context.Schema().identity.canonicalVersionRange) << "\",\n";
@@ -226,6 +226,9 @@ namespace nextdumper::generation::detail
                << "\",\"producer_worktree_at_configure\":\"" << EscapeJson(provenance.producerWorktree) << '"'
                << ",\"producer_identity_source\":\"cmake-configure\""
                << ",\"run_id\":\"" << EscapeJson(provenance.runId) << "\",\"target_pid\":" << provenance.targetPid
+               << ",\"force_analysis_requested\":" << (provenance.forceAnalysisRequested ? "true" : "false")
+               << ",\"object_root_source\":\"" << EscapeJson(context.Binding().objectRoot.source)
+               << "\",\"name_root_source\":\"" << EscapeJson(context.Binding().nameRoot.source) << "\""
                << ",\"run_timestamp\":\"" << EscapeJson(provenance.runTimestamp) << "\""
                << ",\"address_space_generation\":" << provenance.addressSpaceGeneration
                << ",\"architecture\":\"" << module::ModuleArchitectureName(context.Module().architecture)
