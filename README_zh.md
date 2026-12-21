@@ -117,10 +117,10 @@ export ANDROID_NDK_HOME=/path/to/android-ndk
 
 ## 输出
 
-一次成功运行会生成以包名和时间戳命名的目录：
+一次成功运行会生成以包名、会话时间戳和唯一 run ID 命名的目录：
 
 ```text
-<输出目录>/com_example_game_20261220163000/
+<输出目录>/com_example_game_20261220163000_<run-id>/
 ├── manifest.json           # 产物清单、状态、统计和存储能力摘要
 ├── runtime.json            # 运行时模块、绑定、布局与身份快照
 ├── diagnostics.json        # 反射、生成和兼容性诊断
@@ -159,8 +159,8 @@ export ANDROID_NDK_HOME=/path/to/android-ndk
 日志和单独诊断报告写入同一输出目录：
 
 ```text
-<输出目录>/NextDumper_20261220163000.log
-<输出目录>/NextDumper_20261220163000.diagnosis.json
+<输出目录>/NextDumper_20261220163000_<run-id>.log
+<输出目录>/NextDumper_20261220163000_<run-id>.diagnosis.json
 ```
 
 时间戳使用会话启动时的本地时间。若反射或 SDK 生成不完整，输出目录名会带有 `.partial`。

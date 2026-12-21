@@ -117,10 +117,10 @@ Start the game before running NextDumper on the device. The tool uses ordinary r
 
 ## Output
 
-A successful run creates a directory named after the package and session timestamp:
+A successful run creates a directory named after the package, session timestamp, and unique run ID:
 
 ```text
-<output-dir>/com_example_game_20261220163000/
+<output-dir>/com_example_game_20261220163000_<run-id>/
 ├── manifest.json           # inventory, status, statistics, storage capabilities
 ├── runtime.json            # module, binding, layout, and identity snapshot
 ├── diagnostics.json        # reflection, generation, and compatibility diagnostics
@@ -159,8 +159,8 @@ Each `Types/` and `Functions/` shard includes the dependencies it needs and can 
 The session log and standalone diagnosis report are written to the same output directory:
 
 ```text
-<output-dir>/NextDumper_20261220163000.log
-<output-dir>/NextDumper_20261220163000.diagnosis.json
+<output-dir>/NextDumper_20261220163000_<run-id>.log
+<output-dir>/NextDumper_20261220163000_<run-id>.diagnosis.json
 ```
 
 The timestamp uses local time when the session starts. Incomplete reflection or SDK generation adds `.partial` to the directory name.
