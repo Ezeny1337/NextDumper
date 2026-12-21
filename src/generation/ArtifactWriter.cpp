@@ -1,6 +1,7 @@
 #include "nextdumper/generation/ArtifactWriter.hpp"
 #include "ArtifactMetadata.hpp"
 #include "SdkEmitter.hpp"
+#include "nextdumper/common/Sha256.hpp"
 
 #include <algorithm>
 #include <array>
@@ -81,8 +82,10 @@ namespace nextdumper::generation
         ArtifactProvenance provenance = provenance_;
         if (provenance.runId.empty())
         {
-            provenance.runId = std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + "-" +
-                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            const std::string seed = "nextdumper-artifact-run-v2\n" +
+                                     std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + "\n" +
+                                     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            provenance.runId = ::nextdumper::common::Sha256Hex(seed);
         }
 
         std::error_code error;
@@ -247,7 +250,7 @@ namespace nextdumper::generation
         result.generationDiagnostics = report.Summaries();
         const std::string artifactStem = packageStem + (status == ParseStatus::Partial ? ".partial" : "") +
                                          (provenance.runTimestamp.empty() ? std::string{} : "_" + provenance.runTimestamp) +
-                                         "_" + SanitizeIdentifier(provenance.runId, "run");
+                                         "_" + ::nextdumper::common::Sha256Prefix(provenance.runId);
         const std::filesystem::path finalPath = outputRoot_ / artifactStem;
         if (std::filesystem::exists(finalPath, error))
         {

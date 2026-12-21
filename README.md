@@ -163,7 +163,7 @@ The session log and standalone diagnosis report are written to the same output d
 <output-dir>/NextDumper_20261220163000_<run-id>.diagnosis.json
 ```
 
-The timestamp uses local time when the session starts. Incomplete reflection or SDK generation adds `.partial` to the directory name.
+Incomplete reflection or SDK generation adds `.partial` to the directory name.
 
 ## Diagnostics and artifact status
 

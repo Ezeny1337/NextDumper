@@ -21,6 +21,7 @@
 #include "nextdumper/binding/BindingBuilder.hpp"
 #include "nextdumper/binding/GlobalLocator.hpp"
 #include "nextdumper/common/Hex.hpp"
+#include "nextdumper/common/Sha256.hpp"
 #include "nextdumper/compat/GameProfile.hpp"
 #include "nextdumper/memory/ReadDiagnostics.hpp"
 #include "nextdumper/memory/RemoteMemorySource.hpp"
@@ -210,6 +211,25 @@ namespace nextdumper::app
             return buffer;
         }
 
+        std::string CreateRunId(const RuntimeSessionConfig &config, std::string_view producerCommit,
+                                std::string_view producerVersion, std::string_view producerWorktree)
+        {
+            std::ostringstream seed;
+            seed << "nextdumper-run-v2\n"
+                 << producerCommit << '\n'
+                 << producerVersion << '\n'
+                 << producerWorktree << '\n'
+                 << config.packageName << '\n'
+                 << config.outputRoot << '\n'
+                 << config.enableMemoryLog << '\n'
+                 << config.forceAnalysis << '\n';
+            for (const std::string &moduleName : config.moduleNames)
+                seed << moduleName << '\n';
+            seed << std::chrono::system_clock::now().time_since_epoch().count() << '\n'
+                 << std::chrono::steady_clock::now().time_since_epoch().count();
+            return ::nextdumper::common::Sha256Hex(seed.str());
+        }
+
     } // namespace
 
     RuntimeSession::RuntimeSession(RuntimeSessionConfig config) : config_(std::move(config))
@@ -232,7 +252,9 @@ namespace nextdumper::app
         if (logPath_.empty())
         {
             const std::string suffix = RunTimestamp();
-            const std::string runId = provenance_.runId.empty() ? std::string{} : "_" + provenance_.runId;
+            const std::string runId = provenance_.runId.empty()
+                                          ? std::string{}
+                                          : "_" + ::nextdumper::common::Sha256Prefix(provenance_.runId);
             const std::string fileName = "NextDumper" + (suffix.empty() ? std::string{} : "_" + suffix) +
                                          runId + ".log";
             logPath_ = (std::filesystem::path(config_.outputRoot) / fileName).string();
@@ -509,11 +531,8 @@ namespace nextdumper::app
         provenance_.producerVersion = kProducerVersion;
         provenance_.producerWorktree = kProducerWorktreeAtConfigure;
         provenance_.forceAnalysisRequested = config_.forceAnalysis;
-        provenance_.runId = std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                               std::chrono::system_clock::now().time_since_epoch())
-                                               .count()) +
-                            "-" +
-                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        provenance_.runId = CreateRunId(config_, provenance_.producerCommit, provenance_.producerVersion,
+                                        provenance_.producerWorktree);
         diagnosis_.runId = provenance_.runId;
         diagnosis_.forceAnalysisRequested = config_.forceAnalysis;
         context_ = RuntimeContext(memory_);
@@ -546,7 +565,8 @@ namespace nextdumper::app
             if (config_.enableMemoryLog)
             {
                 memoryPerformancePath_ = (std::filesystem::path(config_.outputRoot) /
-                                          ("NextDumper_" + provenance_.runTimestamp + "_" + provenance_.runId + ".memory.jsonl"))
+                                          ("NextDumper_" + provenance_.runTimestamp + "_" +
+                                           ::nextdumper::common::Sha256Prefix(provenance_.runId) + ".memory.jsonl"))
                                              .string();
                 if (!memoryLog_.Open(memoryPerformancePath_, provenance_, started_))
                 {

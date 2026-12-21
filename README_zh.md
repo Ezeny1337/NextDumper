@@ -163,7 +163,7 @@ export ANDROID_NDK_HOME=/path/to/android-ndk
 <输出目录>/NextDumper_20261220163000_<run-id>.diagnosis.json
 ```
 
-时间戳使用会话启动时的本地时间。若反射或 SDK 生成不完整，输出目录名会带有 `.partial`。
+若反射或 SDK 生成不完整，输出目录名会带有 `.partial`。
 
 ## 诊断与产物状态
 

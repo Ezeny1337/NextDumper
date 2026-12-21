@@ -131,6 +131,7 @@ add_library(nextdumper_core STATIC
     src/binding/LayoutProbes.cpp
     src/binding/RuntimeBinding.cpp
     src/compat/GameProfiles.cpp
+    src/common/Sha256.cpp
     src/generation/ArtifactWriter.cpp
     src/generation/ArtifactMetadata.cpp
     src/generation/GenerationReport.cpp
