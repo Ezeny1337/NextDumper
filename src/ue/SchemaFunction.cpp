@@ -8,6 +8,7 @@
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace nextdumper::ue::schema_probe
 {
@@ -323,9 +324,16 @@ namespace nextdumper::ue::schema_probe
             bool shapeMatches = false;
             bool returnMatches = false;
         };
+        struct HeaderFieldOffsets
+        {
+            int32_t count = 4;
+            int32_t size = 6;
+            int32_t returnOffset = 8;
+        };
         struct FunctionCandidate
         {
             int32_t offset = -1;
+            HeaderFieldOffsets fields;
             size_t headerReadable = 0;
             size_t headerReadFailures = 0;
             size_t flagHits = 0;
@@ -395,13 +403,6 @@ namespace nextdumper::ue::schema_probe
         };
         // 原始 UE 的 UFunction 是 FunctionFlags 紧跟 uint8 NumParms、uint16 ParmsSize、uint16 ReturnValueOffset
         // 厂商可能把这几个字段整体搬走，因此把字段相对 flags 的偏移参数化，失败时用参数语义重新定位后再评一次
-        struct HeaderFieldOffsets
-        {
-            int32_t count = 4;
-            int32_t size = 6;
-            int32_t returnOffset = 8;
-        };
-        HeaderFieldOffsets resolvedFields;
         // 用参数语义定位 NumParms / ParmsSize / ReturnValueOffset 相对 flags 的偏移
         // 判据全部来自已独立验证的 summary：count 与 paramEnd 必须同时命中
         // returnOffset 必须与读值一致（无返回值时为 MAX_uint16）
@@ -448,14 +449,24 @@ namespace nextdumper::ue::schema_probe
             }
             if (constraints == 0)
                 return std::nullopt;
+            const auto overlaps = [](int32_t left, int32_t leftSize, int32_t right, int32_t rightSize)
+            {
+                const int64_t leftEnd = static_cast<int64_t>(left) + leftSize;
+                const int64_t rightEnd = static_cast<int64_t>(right) + rightSize;
+                return static_cast<int64_t>(left) < rightEnd && static_cast<int64_t>(right) < leftEnd;
+            };
             // 先在二维网格上解 count/size，再对唯一解单独求 return 位置
             size_t bestPairMatches = 0;
-            int32_t bestCountDelta = 0;
-            int32_t bestSizeDelta = 0;
+            std::vector<std::pair<int32_t, int32_t>> bestPairDeltas;
             for (int32_t countDelta = -kLookBack; countDelta < kLookAhead; ++countDelta)
             {
                 for (int32_t sizeDelta = -kLookBack; sizeDelta + 1 < kLookAhead; ++sizeDelta)
                 {
+                    const int32_t countOffset = offset + countDelta;
+                    const int32_t sizeOffset = offset + sizeDelta;
+                    if (overlaps(offset, 4, countOffset, 1) || overlaps(offset, 4, sizeOffset, 2) ||
+                        overlaps(countOffset, 1, sizeOffset, 2))
+                        continue;
                     const int32_t countAt = countDelta + kLookBack;
                     const int32_t sizeAt = sizeDelta + kLookBack;
                     size_t matches = 0;
@@ -473,18 +484,26 @@ namespace nextdumper::ue::schema_probe
                     if (matches > bestPairMatches)
                     {
                         bestPairMatches = matches;
-                        bestCountDelta = countDelta;
-                        bestSizeDelta = sizeDelta;
+                        bestPairDeltas.clear();
+                        bestPairDeltas.emplace_back(countDelta, sizeDelta);
                     }
+                    else if (matches == bestPairMatches && matches != 0)
+                        bestPairDeltas.emplace_back(countDelta, sizeDelta);
                 }
             }
-            // 只接受覆盖全部约束的解，避免被零值样本的退化解骗过
-            if (bestPairMatches != constraints)
+            // 只接受覆盖全部约束的唯一解，避免退化样本或同分布局决定字段身份
+            if (bestPairMatches != constraints || bestPairDeltas.size() != 1)
                 return std::nullopt;
             size_t bestReturnMatches = 0;
-            int32_t bestReturnDelta = 8;
+            std::vector<int32_t> bestReturnDeltas;
             for (int32_t returnDelta = -kLookBack; returnDelta + 1 < kLookAhead; ++returnDelta)
             {
+                const int32_t returnOffset = offset + returnDelta;
+                const int32_t countOffset = offset + bestPairDeltas.front().first;
+                const int32_t sizeOffset = offset + bestPairDeltas.front().second;
+                if (overlaps(offset, 4, returnOffset, 2) ||
+                    overlaps(countOffset, 1, returnOffset, 2) || overlaps(sizeOffset, 2, returnOffset, 2))
+                    continue;
                 const int32_t returnAt = returnDelta + kLookBack;
                 size_t matches = 0;
                 for (const Window &window : windows)
@@ -503,21 +522,25 @@ namespace nextdumper::ue::schema_probe
                 if (matches > bestReturnMatches)
                 {
                     bestReturnMatches = matches;
-                    bestReturnDelta = returnDelta;
+                    bestReturnDeltas.clear();
+                    bestReturnDeltas.push_back(returnDelta);
                 }
+                else if (matches == bestReturnMatches && matches != 0)
+                    bestReturnDeltas.push_back(returnDelta);
             }
-            if (bestReturnMatches != constraints)
+            if (bestReturnMatches != constraints || bestReturnDeltas.size() != 1)
                 return std::nullopt;
             HeaderFieldOffsets fields;
-            fields.count = bestCountDelta;
-            fields.size = bestSizeDelta;
-            fields.returnOffset = bestReturnDelta;
+            fields.count = bestPairDeltas.front().first;
+            fields.size = bestPairDeltas.front().second;
+            fields.returnOffset = bestReturnDeltas.front();
             return fields;
         };
         const auto scoreCandidate = [&](int32_t offset, const HeaderFieldOffsets &fields)
         {
             FunctionCandidate candidate;
             candidate.offset = offset;
+            candidate.fields = fields;
             candidate.observations.resize(functions.size());
             for (size_t index = 0; index < functions.size(); ++index)
             {
@@ -684,7 +707,6 @@ namespace nextdumper::ue::schema_probe
                     if (isHardValidHeaderCandidate(rescored))
                     {
                         candidate = rescored;
-                        resolvedFields = *relocation;
                         if (best.offset < 0 || betterHeaderCandidate(candidate, best))
                         {
                             best = candidate;
@@ -1226,9 +1248,9 @@ namespace nextdumper::ue::schema_probe
             return false;
         }
         schema.ufunction.functionFlags = best.offset;
-        schema.ufunction.numParams = best.offset + resolvedFields.count;
-        schema.ufunction.paramSize = best.offset + resolvedFields.size;
-        schema.ufunction.returnValueOffset = best.offset + resolvedFields.returnOffset;
+        schema.ufunction.numParams = best.offset + best.fields.count;
+        schema.ufunction.paramSize = best.offset + best.fields.size;
+        schema.ufunction.returnValueOffset = best.offset + best.fields.returnOffset;
         report.evidence.push_back("resolved UFunction::FunctionFlags, NumParms and ParmsSize from multiple samples;" + candidateSummary);
 
         struct NativeCandidate

@@ -273,6 +273,7 @@ namespace nextdumper::binding
         struct NameCandidates
         {
             uintptr_t root;
+            std::string source;
             std::vector<std::pair<NameContainerLayout, double>> layouts;
             std::vector<LayoutProbeReport> reports;
             bool searchIncomplete = false;
@@ -285,6 +286,7 @@ namespace nextdumper::binding
                 progress("binding: probing name root=" + Hex(nameRoot));
             NameCandidates group;
             group.root = nameRoot;
+            group.source = resolvedNameRoot.source;
             const bool suppliedLayout = hints.names && appliesTo(hints.nameRoot, nameRoot);
             if (suppliedLayout)
                 group.layouts = {{*hints.names, 1.0}};
@@ -467,7 +469,7 @@ namespace nextdumper::binding
                         binding.objectRoot = LocatedAddress{objectRoot.address, AddressMeaning::ResolvedValue, 90,
                                                             ValidatedRootSource(objectRoot.source), objectRoot.target};
                         binding.nameRoot = LocatedAddress{nameRoot, AddressMeaning::ResolvedValue, 90,
-                                                          ValidatedRootSource(resolvedNameRoot.source)};
+                                                          ValidatedRootSource(group.source)};
                         binding.objects = objectLayout;
                         binding.names = nameLayout;
                         binding.decode = decode;

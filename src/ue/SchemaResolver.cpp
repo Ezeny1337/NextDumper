@@ -249,6 +249,14 @@ namespace nextdumper::ue
             result->readsAfter = memory_.Stats();
             result->readFailed = result->readsAfter.failures != result->readsBefore.failures ||
                                  (usesIndex && session_->indexReadFailed) || session_->bootstrap->readFailed;
+            const bool requiredIndexIncomplete = usesIndex &&
+                                                 (session_->indexLimited || session_->indexReadFailed ||
+                                                  session_->bootstrap->readFailed);
+            const bool requiredSearchIncomplete = stage != SchemaProbeStage::Property &&
+                                                  (stageReport.sampleTruncated || stageReport.budgetExhausted ||
+                                                   !stageReport.searchComplete);
+            result->evidenceComplete = result->evidenceComplete && !requiredIndexIncomplete &&
+                                       !requiredSearchIncomplete;
             if (stage == SchemaProbeStage::Property && result->readFailed)
             {
                 result->optionalEvidenceComplete = false;
@@ -274,11 +282,10 @@ namespace nextdumper::ue
             report.versionEvidence.insert(report.versionEvidence.end(), stageReport.versionEvidence.begin(), stageReport.versionEvidence.end());
             if (report.addressSpaceChanged)
                 report.failures.push_back("remote address-space generation changed during schema stage=" + report.failureStage);
-            // 只有完整且成功读取的证据才可以被共享
-            // 候选方案预检阶段的拒绝操作不会引发读取失败判定，但真正的证据读取失败仍构成硬性门禁
+            // 只有核心证据完整且读取成功的 stage 才能跨 profile 复用
             if (result->CanReuse() && !report.addressSpaceChanged)
                 session_->entries.push_back({input, SchemaProbeSession::Result(stage, schema), result, std::move(stageReport.versionEvidence)});
-            return result->resolved && !report.addressSpaceChanged;
+            return result->resolved && result->evidenceComplete && !result->ambiguous && !report.addressSpaceChanged;
         };
         if (!resolveStage(SchemaProbeStage::UObject, [&](auto &r)
                           {
@@ -326,6 +333,11 @@ namespace nextdumper::ue
             report.addressSpaceChanged = true;
             report.failureStage = "address-space-generation";
             report.failures.push_back("remote address-space generation changed during schema resolution");
+            return report;
+        }
+        if (!report.evidenceComplete || report.ambiguous)
+        {
+            report.failures.push_back("schema core evidence is incomplete or ambiguous");
             return report;
         }
         if (!schema.validation.properties || !schema.validation.functions || !schema.validation.enums)
