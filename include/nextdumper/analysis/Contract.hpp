@@ -146,7 +146,7 @@ namespace nextdumper::analysis
         int32_t ObjectsOffset = 0;
         int32_t MaxElementsOffset = -1;
         int32_t NumElementsOffset = -1;
-        // 只有 chunked 容器才有这两个字段；fixed 容器（4.19 及更早）没有它们
+        // 只有 chunked 容器才有这两个字段，fixed 容器（4.19 及更早）没有
         int32_t MaxChunksOffset = -1;
         int32_t NumChunksOffset = -1;
         int32_t ElementsPerChunk = 0;
@@ -228,6 +228,8 @@ namespace nextdumper::analysis
     {
         uintptr_t Root = 0;
         ContractState State = ContractState::Observed;
+        // 当前候选自身的证据完整时，即使全局搜索未完成也允许独立进入 binding proposal
+        bool PublicationSafe = false;
         ObjectArrayFields ObjectArray;
         ObjectArrayObservation Observation;
         std::vector<EvidenceStep> Evidence;
@@ -244,6 +246,8 @@ namespace nextdumper::analysis
     {
         uintptr_t ObjectRoot = 0;
         ContractState State = ContractState::Observed;
+        // 与对应 object contract 配套的局部结构证据是否完整
+        bool PublicationSafe = false;
         UObjectLayoutFields UObject;
         FNameLayoutContract FName;
         std::vector<EvidenceStep> Evidence;
