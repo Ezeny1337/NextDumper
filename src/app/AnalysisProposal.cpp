@@ -16,6 +16,7 @@ namespace nextdumper::app
         using ::nextdumper::analysis::NamePoolFields;
         using ::nextdumper::analysis::NameStoreFamily;
         using ::nextdumper::analysis::NameTextFamilyName;
+        using ::nextdumper::analysis::ObjectArrayContract;
         using ::nextdumper::binding::DecodePlan;
         using ::nextdumper::binding::NameContainerKind;
         using ::nextdumper::binding::NameContainerLayout;
@@ -184,69 +185,81 @@ namespace nextdumper::app
 
     std::optional<ObjectBindingProposal> MakeObjectBindingProposal(const AnalysisResult &result)
     {
-        if (result.AddressSpaceChanged || result.ObjectStatus != AnalysisStatus::Validated)
+        if (result.AddressSpaceChanged || result.ObjectStatus == AnalysisStatus::Ambiguous)
             return std::nullopt;
+        const ObjectArrayContract *selectedContract = nullptr;
         for (size_t index = 0; index < result.ObjectArrays.size(); ++index)
         {
             const auto &contract = result.ObjectArrays[index];
-            if (contract.State != ContractState::Validated || !contract.ObjectArray.Complete())
+            if (!contract.PublicationSafe || !contract.ObjectArray.Complete())
                 continue;
-            const auto &fields = contract.ObjectArray;
-            ObjectBindingProposal proposal;
-            proposal.root = contract.Root;
-            proposal.contractIndex = index;
-            if (fields.Fixed)
-            {
-                proposal.layout.kind = ::nextdumper::binding::ObjectContainerKind::Fixed;
-                proposal.layout.objectsOffset = fields.ObjectsOffset;
-                proposal.layout.numElementsOffset = fields.NumElementsOffset;
-                proposal.layout.maxElementsOffset = fields.MaxElementsOffset;
-                proposal.layout.itemObjectOffset = fields.ItemObjectOffset;
-                proposal.layout.itemStride = fields.ItemStride;
-                proposal.layout.itemIndexOffset = fields.ItemIndexOffset;
-                proposal.layout.packedPointers = fields.PackedPointers;
-            }
-            else
-            {
-                proposal.layout.kind = ::nextdumper::binding::ObjectContainerKind::Chunked;
-                proposal.layout.objectsOffset = fields.ObjectsOffset;
-                proposal.layout.maxElementsOffset = fields.MaxElementsOffset;
-                proposal.layout.numElementsOffset = fields.NumElementsOffset;
-                proposal.layout.maxChunksOffset = fields.MaxChunksOffset;
-                proposal.layout.numChunksOffset = fields.NumChunksOffset;
-                proposal.layout.elementsPerChunk = fields.ElementsPerChunk;
-                proposal.layout.itemObjectOffset = fields.ItemObjectOffset;
-                proposal.layout.itemStride = fields.ItemStride;
-                proposal.layout.itemIndexOffset = fields.ItemIndexOffset;
-                proposal.layout.packedPointers = fields.PackedPointers;
-            }
-            proposal.layout.chunkFieldsValidated = true;
-            if (!proposal.IsValid())
+            if (selectedContract &&
+                (selectedContract->Root != contract.Root || selectedContract->ObjectArray != contract.ObjectArray))
+                return std::nullopt;
+            if (selectedContract)
                 continue;
-            proposal.evidence = "object_root=" + common::Hex(contract.Root) +
-                                " object_count=" + std::to_string(contract.Observation.Count) +
-                                " object_item_stride=" + std::to_string(fields.ItemStride);
-            return proposal;
+            selectedContract = &contract;
         }
-        return std::nullopt;
+        if (!selectedContract)
+            return std::nullopt;
+
+        const auto &contract = *selectedContract;
+        const size_t index = static_cast<size_t>(selectedContract - result.ObjectArrays.data());
+        const auto &fields = contract.ObjectArray;
+        ObjectBindingProposal proposal;
+        proposal.root = contract.Root;
+        proposal.contractIndex = index;
+        if (fields.Fixed)
+        {
+            proposal.layout.kind = ::nextdumper::binding::ObjectContainerKind::Fixed;
+            proposal.layout.objectsOffset = fields.ObjectsOffset;
+            proposal.layout.numElementsOffset = fields.NumElementsOffset;
+            proposal.layout.maxElementsOffset = fields.MaxElementsOffset;
+            proposal.layout.itemObjectOffset = fields.ItemObjectOffset;
+            proposal.layout.itemStride = fields.ItemStride;
+            proposal.layout.itemIndexOffset = fields.ItemIndexOffset;
+            proposal.layout.packedPointers = fields.PackedPointers;
+        }
+        else
+        {
+            proposal.layout.kind = ::nextdumper::binding::ObjectContainerKind::Chunked;
+            proposal.layout.objectsOffset = fields.ObjectsOffset;
+            proposal.layout.maxElementsOffset = fields.MaxElementsOffset;
+            proposal.layout.numElementsOffset = fields.NumElementsOffset;
+            proposal.layout.maxChunksOffset = fields.MaxChunksOffset;
+            proposal.layout.numChunksOffset = fields.NumChunksOffset;
+            proposal.layout.elementsPerChunk = fields.ElementsPerChunk;
+            proposal.layout.itemObjectOffset = fields.ItemObjectOffset;
+            proposal.layout.itemStride = fields.ItemStride;
+            proposal.layout.itemIndexOffset = fields.ItemIndexOffset;
+            proposal.layout.packedPointers = fields.PackedPointers;
+        }
+        proposal.layout.chunkFieldsValidated = true;
+        if (!proposal.IsValid())
+            return std::nullopt;
+        proposal.evidence = "object_root=" + common::Hex(contract.Root) +
+                            " object_count=" + std::to_string(contract.Observation.Count) +
+                            " object_item_stride=" + std::to_string(fields.ItemStride) +
+                            " publication_safe=1";
+        return proposal;
     }
 
     std::optional<UObjectBindingProposal> MakeUObjectBindingProposal(const AnalysisResult &result,
                                                                      uintptr_t objectRoot)
     {
-        if (objectRoot == 0 || result.AddressSpaceChanged || result.ObjectStatus != AnalysisStatus::Validated ||
-            result.NameStatus != AnalysisStatus::Validated || result.UObjectStatus != AnalysisStatus::Validated)
+        if (objectRoot == 0 || result.AddressSpaceChanged || result.ObjectStatus == AnalysisStatus::Ambiguous ||
+            result.NameStatus != AnalysisStatus::Validated || result.UObjectStatus == AnalysisStatus::Ambiguous)
             return std::nullopt;
         const bool objectValidated = std::any_of(result.ObjectArrays.begin(), result.ObjectArrays.end(),
                                                  [objectRoot](const auto &contract)
                                                  { return contract.Root == objectRoot &&
-                                                          contract.State == ContractState::Validated &&
+                                                          contract.PublicationSafe &&
                                                           contract.ObjectArray.Complete(); });
         if (!objectValidated)
             return std::nullopt;
         for (const auto &contract : result.UObjectLayouts)
         {
-            if (contract.ObjectRoot != objectRoot || contract.State != ContractState::Validated ||
+            if (contract.ObjectRoot != objectRoot || !contract.PublicationSafe ||
                 !contract.UObject.Complete())
                 continue;
             UObjectBindingProposal proposal;

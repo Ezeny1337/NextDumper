@@ -2570,6 +2570,7 @@ namespace nextdumper::analysis
             ObjectArrayContract contract;
             contract.Root = selected.Header.Root;
             contract.State = onlyObserved ? ContractState::Observed : ContractState::Validated;
+            contract.PublicationSafe = selected.Validated;
             ObjectArrayFields &fields = contract.ObjectArray;
             fields.ObjectsOffset = selected.Header.ObjectsOffset;
             fields.MaxElementsOffset = selected.Header.MaxElementsOffset;
@@ -2615,6 +2616,8 @@ namespace nextdumper::analysis
             if (result.Contracts[calibration.ContractIndex].State != ContractState::Validated &&
                 uobject.State == ContractState::Validated)
                 uobject.State = ContractState::Observed;
+            uobject.PublicationSafe = result.Contracts[calibration.ContractIndex].PublicationSafe &&
+                                      uobject.State == ContractState::Validated;
             result.UObjectLayouts[calibration.ContractIndex] = std::move(uobject);
             if (result.Seeds.size() < options.MaxSeeds)
                 result.Seeds.push_back(std::move(seed));
