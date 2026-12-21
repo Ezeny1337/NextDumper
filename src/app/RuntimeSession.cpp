@@ -926,7 +926,7 @@ namespace nextdumper::app
                                                                   analysisResult->ObjectArrays.end(),
                                                                   [](const auto &contract)
                                                                   { return contract.PublicationSafe; });
-                Note("analysis_object_proposal status=unavailable object_status=" +
+                Note(std::string("analysis_object_proposal status=unavailable object_status=") +
                      ::nextdumper::analysis::AnalysisStatusName(analysisResult->ObjectStatus) +
                      " publication_safe_objects=" + std::to_string(publicationSafeObjects));
             }
