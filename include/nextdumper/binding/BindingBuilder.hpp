@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "nextdumper/binding/LayoutDiscovery.hpp"
@@ -32,9 +33,16 @@ namespace nextdumper::binding
             uintptr_t address = 0;
             RootTarget target = RootTarget::Unknown;
             int depth = 0;
+            std::string source;
         };
 
-        [[nodiscard]] std::vector<uintptr_t> ResolveRoots(const std::vector<LocatedAddress> &candidates) const;
+        struct ResolvedNameRoot
+        {
+            uintptr_t address = 0;
+            std::string source;
+        };
+
+        [[nodiscard]] std::vector<ResolvedNameRoot> ResolveRoots(const std::vector<LocatedAddress> &candidates) const;
         [[nodiscard]] std::vector<ResolvedObjectRoot> ResolveObjectRoots(
             const std::vector<LocatedAddress> &candidates) const;
 

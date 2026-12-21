@@ -11,6 +11,20 @@ namespace nextdumper::binding
     {
         using ::nextdumper::common::Hex;
 
+        void MergeSource(std::string &target, const std::string &source)
+        {
+            const std::string value = source.empty() ? "unspecified" : source;
+            if (target.empty())
+                target = value;
+            else if (target != value && target.find(value) == std::string::npos)
+                target += "+" + value;
+        }
+
+        std::string ValidatedRootSource(const std::string &source)
+        {
+            return (source.empty() ? "unspecified" : source) + "+runtime-probe";
+        }
+
         const char *RootTargetName(RootTarget target)
         {
             switch (target)
@@ -79,19 +93,27 @@ namespace nextdumper::binding
         }
     } // namespace
 
-    std::vector<uintptr_t> BindingBuilder::ResolveRoots(const std::vector<LocatedAddress> &candidates) const
+    std::vector<BindingBuilder::ResolvedNameRoot> BindingBuilder::ResolveRoots(
+        const std::vector<LocatedAddress> &candidates) const
     {
-        std::vector<uintptr_t> roots;
+        std::vector<ResolvedNameRoot> roots;
         for (const LocatedAddress &candidate : candidates)
         {
             if (candidate.address == 0)
                 continue;
 
-            auto add = [&roots](uintptr_t address)
+            auto add = [&roots, &candidate](uintptr_t address)
             {
-                if (address == 0 || std::find(roots.begin(), roots.end(), address) != roots.end())
+                if (address == 0)
                     return;
-                roots.push_back(address);
+                const auto found = std::find_if(roots.begin(), roots.end(), [address](const ResolvedNameRoot &root)
+                                                { return root.address == address; });
+                if (found != roots.end())
+                {
+                    MergeSource(found->source, candidate.source);
+                    return;
+                }
+                roots.push_back({address, candidate.source});
             };
 
             if (candidate.meaning == AddressMeaning::Direct || candidate.meaning == AddressMeaning::ResolvedValue)
@@ -112,7 +134,7 @@ namespace nextdumper::binding
     {
         constexpr int kMaxPointerDepth = 3;
         std::vector<ResolvedObjectRoot> roots;
-        const auto add = [&roots](uintptr_t address, RootTarget target, int depth)
+        const auto add = [&roots](uintptr_t address, RootTarget target, int depth, const std::string &source)
         {
             if (address == 0 || depth > kMaxPointerDepth)
                 return;
@@ -124,9 +146,10 @@ namespace nextdumper::binding
                     root.target = target;
                 if (depth < root.depth)
                     root.depth = depth;
+                MergeSource(root.source, source);
                 return;
             }
-            roots.push_back({address, target, depth});
+            roots.push_back({address, target, depth, source});
         };
 
         for (const LocatedAddress &candidate : candidates)
@@ -134,12 +157,12 @@ namespace nextdumper::binding
             if (candidate.address == 0)
                 continue;
             if (candidate.meaning == AddressMeaning::Direct || candidate.meaning == AddressMeaning::ResolvedValue)
-                add(candidate.address, candidate.target, 0);
+                add(candidate.address, candidate.target, 0, candidate.source);
             if (candidate.meaning == AddressMeaning::PointerSlot || candidate.meaning == AddressMeaning::Direct)
             {
                 uintptr_t value = 0;
                 if (memory_.Read(candidate.address, value))
-                    add(value, candidate.target, 1);
+                    add(value, candidate.target, 1, candidate.source);
             }
         }
 
@@ -152,7 +175,7 @@ namespace nextdumper::binding
             if (!memory_.Read(roots[index].address, value) || value == 0 ||
                 !memory_.IsReadable(value, sizeof(uintptr_t)))
                 continue;
-            add(value, roots[index].target, roots[index].depth + 1);
+            add(value, roots[index].target, roots[index].depth + 1, roots[index].source);
         }
         return roots;
     }
@@ -255,8 +278,9 @@ namespace nextdumper::binding
             bool searchIncomplete = false;
         };
         std::vector<NameCandidates> discoveredNames;
-        for (uintptr_t nameRoot : nameRoots)
+        for (const ResolvedNameRoot &resolvedNameRoot : nameRoots)
         {
+            const uintptr_t nameRoot = resolvedNameRoot.address;
             if (progress)
                 progress("binding: probing name root=" + Hex(nameRoot));
             NameCandidates group;
@@ -440,8 +464,10 @@ namespace nextdumper::binding
                             continue;
 
                         RuntimeBinding binding;
-                        binding.objectRoot = LocatedAddress{objectRoot.address, AddressMeaning::ResolvedValue, 90, "runtime-probe", objectRoot.target};
-                        binding.nameRoot = LocatedAddress{nameRoot, AddressMeaning::ResolvedValue, 90, "runtime-probe"};
+                        binding.objectRoot = LocatedAddress{objectRoot.address, AddressMeaning::ResolvedValue, 90,
+                                                            ValidatedRootSource(objectRoot.source), objectRoot.target};
+                        binding.nameRoot = LocatedAddress{nameRoot, AddressMeaning::ResolvedValue, 90,
+                                                          ValidatedRootSource(resolvedNameRoot.source)};
                         binding.objects = objectLayout;
                         binding.names = nameLayout;
                         binding.decode = decode;

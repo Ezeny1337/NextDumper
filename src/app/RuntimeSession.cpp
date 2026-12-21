@@ -783,8 +783,19 @@ namespace nextdumper::app
         diagnosis_.stage = "binding";
         BeginMemoryStage("binding");
         profileExecutionState->stage = "binding";
-        auto binding = builder.Build(candidates, decode, bindingProgress, layoutHints);
-        finishStage("symbol-binding");
+        std::optional<::nextdumper::binding::RuntimeBinding> binding;
+        if (config_.forceAnalysis)
+        {
+            // 强制分析只允许分析提案提供根，profile 解码器仍可独立提供解码规则
+            Note(RuntimeLogLevel::Warning,
+                 "force_analysis enabled=1 symbol_and_profile_roots=discarded before binding");
+            candidates = {};
+        }
+        else
+        {
+            binding = builder.Build(candidates, decode, bindingProgress, layoutHints);
+            finishStage("symbol-binding");
+        }
         const auto discardFailedProfileDecoders = [&]()
         {
             if (!profileHooksValid || !profileExecutionState->failed)
@@ -798,7 +809,7 @@ namespace nextdumper::app
                             "Fix the failing profile decoder; the run will retry this binding with identity decoding.");
             return true;
         };
-        if (discardFailedProfileDecoders())
+        if (!config_.forceAnalysis && discardFailedProfileDecoders())
             binding = builder.Build(candidates, decode, bindingProgress, layoutHints);
 
         std::optional<::nextdumper::analysis::AnalysisResult> analysisResult;
@@ -856,18 +867,12 @@ namespace nextdumper::app
                                 " code=" + diagnostic.Code + " message=" + diagnostic.Message);
             }
         };
-        if (config_.forceAnalysis && binding)
-        {
-            Note("locator_path source=analysis reason=forced-by-option");
-            Note(RuntimeLogLevel::Warning,
-                 "force_analysis enabled=1 symbol_binding=discarded; subsequent evidence comes from code analysis");
-            binding.reset();
-            candidates = BindingCandidates{};
-        }
         if (!binding)
         {
             // 符号定位不足时改由分析契约提供根候选
-            if (!config_.forceAnalysis)
+            if (config_.forceAnalysis)
+                Note("locator_path source=analysis reason=forced-by-option");
+            else
                 Note("locator_path source=analysis reason=symbol-binding-incomplete");
             runAnalysisProbe();
             profileExecutionState->stage = "binding";
@@ -956,7 +961,8 @@ namespace nextdumper::app
 
             if (nameProposal || objectProposal)
             {
-                ::nextdumper::binding::BindingLayoutHints proposalHints = layoutHints;
+                ::nextdumper::binding::BindingLayoutHints proposalHints =
+                    config_.forceAnalysis ? ::nextdumper::binding::BindingLayoutHints{} : layoutHints;
                 if (nameProposal)
                     applyNameProposal(proposalHints, *nameProposal);
                 if (objectProposal)
@@ -978,10 +984,12 @@ namespace nextdumper::app
                      " name_candidates=" + std::to_string(candidates.nameRoots.size()));
                 if (binding)
                 {
-                    Note("binding_assessment source=analysis objects=" +
+                    Note("binding_assessment objects=" +
                          std::to_string(binding->report.objectContainerValidated) +
                          " names=" + std::to_string(binding->report.nameContainerValidated) +
-                         " semantics=" + std::to_string(binding->report.semanticValidationPassed));
+                         " semantics=" + std::to_string(binding->report.semanticValidationPassed) +
+                         " object_root_source=" + binding->objectRoot.source +
+                         " name_root_source=" + binding->nameRoot.source);
                 }
             }
             if (!binding)
@@ -991,7 +999,8 @@ namespace nextdumper::app
                     std::optional<NameBindingProposal> fallbackName;
                     if (nameProposal && analysisResult)
                         fallbackName = MakeNameBindingProposal(*analysisResult, decode);
-                    ::nextdumper::binding::BindingLayoutHints fallbackHints = layoutHints;
+                    ::nextdumper::binding::BindingLayoutHints fallbackHints =
+                        config_.forceAnalysis ? ::nextdumper::binding::BindingLayoutHints{} : layoutHints;
                     if (fallbackName)
                     {
                         applyNameProposal(fallbackHints, *fallbackName);
@@ -1053,6 +1062,8 @@ namespace nextdumper::app
         }
         context_.CommitBinding(*binding);
         Note(RuntimeLogLevel::Info, "Runtime binding validated");
+        Note(RuntimeLogLevel::Info, "binding_roots_validated object_source=" + context_.Binding().objectRoot.source +
+                                        " name_source=" + context_.Binding().nameRoot.source);
         const auto decodeDescriptor = context_.Binding().decode.Describe();
         const bool namePool = context_.Binding().names.kind == binding::NameContainerKind::Pool;
         const bool chunkedObjects = context_.Binding().objects.kind == binding::ObjectContainerKind::Chunked;
