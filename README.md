@@ -63,7 +63,7 @@ flowchart TD
 1. Locate the Unreal module in the target process, such as `libUE4.so` or `libUnreal.so`.
 2. Match an optional compiled game profile; otherwise use automatic discovery and default decoding.
 3. Collect object-array and name-store root candidates from symbols and the profile. When symbols are missing or candidates fail validation, recover roots by following read chains in the module's code.
-4. Validate roots and layouts using object storage, name storage, container field relationships, and cross-object name association. Ambiguous candidates or incomplete reads reject binding or remain incomplete.
+4. Validate roots and layouts using object storage, name storage, container field relationships, and cross-object name association.
 5. Resolve `UObject`, `UStruct`, `FField`/`FProperty`, `UFunction`, and `UEnum` layouts from runtime evidence instead of selecting by version number.
 6. Capture reflected types, properties, functions, and enums, then emit the read-only external layer, per-package SDK headers, and complete JSON metadata.
 

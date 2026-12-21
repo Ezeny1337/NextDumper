@@ -689,6 +689,7 @@ namespace nextdumper::analysis
                          " outer=" + std::to_string(contract.UObject.Outer) +
                          " structural_complete=" + std::to_string(contract.UObject.StructuralComplete()) +
                          " complete=" + std::to_string(contract.UObject.Complete()) +
+                         " publication_safe=" + std::to_string(contract.PublicationSafe) +
                          " fname_status=" + ContractStateName(contract.FName.State) +
                          " state=" + ContractStateName(contract.State)});
             }
@@ -712,6 +713,7 @@ namespace nextdumper::analysis
                          std::to_string(fields.MaxChunksOffset) + "/" +
                          std::to_string(fields.NumChunksOffset) +
                          " objects_offset=" + std::to_string(fields.ObjectsOffset) +
+                         " publication_safe=" + std::to_string(contract.PublicationSafe) +
                          " state=" + ContractStateName(contract.State)});
             }
             for (const ObjectSeedEvidence &seed : objectScan.Seeds)

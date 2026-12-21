@@ -853,6 +853,12 @@ namespace nextdumper::app
             const auto validated = std::count_if(result.NameValidations.begin(), result.NameValidations.end(),
                                                  [](const auto &validation)
                                                  { return validation.IsValidated(); });
+            const auto publicationSafeObjects = std::count_if(result.ObjectArrays.begin(), result.ObjectArrays.end(),
+                                                              [](const auto &contract)
+                                                              { return contract.PublicationSafe; });
+            const auto publicationSafeUObjects = std::count_if(result.UObjectLayouts.begin(), result.UObjectLayouts.end(),
+                                                               [](const auto &contract)
+                                                               { return contract.PublicationSafe; });
 
             const auto &coverage = result.Coverage;
             Note(RuntimeLogLevel::Info,
@@ -860,6 +866,8 @@ namespace nextdumper::app
                      " reason=" + result.Reason +
                      " contracts=" + std::to_string(result.NameStores.size() + result.ObjectArrays.size() + result.UObjectLayouts.size()) +
                      " validated=" + std::to_string(validated) +
+                     " publication_safe_objects=" + std::to_string(publicationSafeObjects) +
+                     " publication_safe_uobjects=" + std::to_string(publicationSafeUObjects) +
                      " name_status=" + ::nextdumper::analysis::AnalysisStatusName(result.NameStatus) +
                      " object_status=" + ::nextdumper::analysis::AnalysisStatusName(result.ObjectStatus) +
                      " uobject_status=" + ::nextdumper::analysis::AnalysisStatusName(result.UObjectStatus) +
@@ -911,6 +919,16 @@ namespace nextdumper::app
                 objectProposal = MakeObjectBindingProposal(*analysisResult);
                 if (objectProposal)
                     uobjectProposal = MakeUObjectBindingProposal(*analysisResult, objectProposal->root);
+            }
+            if (!objectProposal && analysisResult)
+            {
+                const auto publicationSafeObjects = std::count_if(analysisResult->ObjectArrays.begin(),
+                                                                  analysisResult->ObjectArrays.end(),
+                                                                  [](const auto &contract)
+                                                                  { return contract.PublicationSafe; });
+                Note("analysis_object_proposal status=unavailable object_status=" +
+                     ::nextdumper::analysis::AnalysisStatusName(analysisResult->ObjectStatus) +
+                     " publication_safe_objects=" + std::to_string(publicationSafeObjects));
             }
             if (!nameProposal && !objectProposal && analysisResult)
             {
