@@ -868,6 +868,8 @@ namespace nextdumper::ue::schema_probe
             {
                 for (const FlagsCandidate &candidate : candidates)
                 {
+                    if (candidate.overlapsKnown)
+                        continue;
                     if (static_cast<int32_t>(candidate.hits) > bestFlagsHits)
                     {
                         bestFlagsHits = static_cast<int32_t>(candidate.hits);
@@ -894,6 +896,8 @@ namespace nextdumper::ue::schema_probe
             }
             for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t)); offset <= 0x40; offset += 4)
             {
+                if (overlapsKnownField(offset, static_cast<int32_t>(sizeof(int32_t))))
+                    continue;
                 int32_t hits = 0;
                 for (uintptr_t object : flagObjects)
                 {
