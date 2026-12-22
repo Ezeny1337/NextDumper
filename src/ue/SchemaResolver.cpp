@@ -167,6 +167,8 @@ namespace nextdumper::ue
         schema.layout = profile_.layout;
         schema.profileFeatures = profile_.features;
         schema.features = profile_.features;
+        // 名称存储族由已验证 binding 提供；profile 只描述候选布局的兼容范围
+        schema.features.useNamePool = binding_.names.kind == ::nextdumper::binding::NameContainerKind::Pool;
         const schema_probe::SchemaProbeContext probe{memory_, binding_, names_,
                                                      moduleBase_, moduleEnd_, session_->bootstrap, *session_};
         report.evidence.push_back("engine structure profile=" + profile_.id +
@@ -360,12 +362,6 @@ namespace nextdumper::ue
             if (schema.features.enumHasPackage && schema.uenum.enumPackage >= 0)
                 report.layoutScore += 5;
 
-            if (schema.optionalPropertySupport.sampleCount != 0)
-            {
-                const bool optionalEraProfile = profile_.optionalPropertyAvailable;
-                if (optionalEraProfile)
-                    report.versionEvidenceScore += 5;
-            }
             for (const auto &evidence : report.versionEvidence)
             {
                 if (evidence.kind == "f-field-owner-encoding")

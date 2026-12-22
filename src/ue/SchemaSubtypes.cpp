@@ -974,6 +974,7 @@ namespace nextdumper::ue::schema_probe
             support.presentInProfile = schema.layout == SchemaLayoutVariant::FFieldTagged ||
                                        schema.layout == SchemaLayoutVariant::FFieldTaggedModern;
             support.sampleCount = samples.size();
+            support.independentOwnerCount = 0;
             support.source = "property-tail-complete-size";
             support.selectedOffset = -1;
             support.confidence = "none";
@@ -1078,7 +1079,10 @@ namespace nextdumper::ue::schema_probe
                 const bool budgetExhausted = budget.exhausted || probeMemory.Exhausted();
                 const bool valid = matches != 0 && nulls == 0 && mismatches == 0 && unreadable == 0 && !budgetExhausted;
                 if (valid)
+                {
                     accepted.push_back(offset);
+                    support.independentOwnerCount = std::max(support.independentOwnerCount, owners.size());
+                }
                 const std::string rejection = valid ? "none" : budgetExhausted ? "read-budget-exhausted"
                                                            : tails.empty()     ? "unresolved-property-tail"
                                                            : samples.empty()   ? "missing-optional-property-sample"
@@ -1111,11 +1115,12 @@ namespace nextdumper::ue::schema_probe
                                       " selected_offset=" + std::to_string(support.selectedOffset) +
                                       " confidence=" + support.confidence + " source=" + support.source +
                                       " reason=" + support.reason);
-            if (support.presentInProfile && support.sampleCount != 0)
+            if (support.selectedOffset >= 0 && support.confidence == "validated" && accepted.size() == 1 &&
+                support.independentOwnerCount >= 2)
                 report.versionEvidence.push_back({"optional-property-capability",
                                                   "sample_count=" + std::to_string(support.sampleCount) +
                                                       " selected_offset=" + std::to_string(support.selectedOffset),
-                                                  VersionEvidenceStrength::Strong,
+                                                  VersionEvidenceStrength::Medium,
                                                   "OptionalProperty child field validated from the property tail"});
         }
         void ResolveSpec(ObjectModelReader &model, const EngineSchema &schema, Budget &budget,

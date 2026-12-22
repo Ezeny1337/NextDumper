@@ -349,6 +349,7 @@ namespace nextdumper::ue
     {
         bool presentInProfile = false;
         size_t sampleCount = 0;
+        size_t independentOwnerCount = 0;
         int32_t selectedOffset = -1;
         std::string confidence = "none";
         std::string source = "none";
