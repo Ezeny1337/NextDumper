@@ -326,6 +326,8 @@ namespace NextDumper
                         if (!binding_.decoding.nameText.Apply(decoded.data(), decoded.size(), decoded.size(), false))
                             return ReadStatus::Unsupported;
                         result.assign(decoded.begin(), decoded.end());
+                        if (result.empty() || !::nextdumper::decoding::IsPrintableUtf8(result))
+                            return ReadStatus::InvalidHeader;
                         return ReadStatus::Ok;
                     }
                 }
@@ -361,6 +363,8 @@ namespace NextDumper
                                 return ReadStatus::InvalidHeader;
                             AppendUtf8(result, codePoint);
                         }
+                        if (result.empty() || !::nextdumper::decoding::IsPrintableUtf8(result))
+                            return ReadStatus::InvalidHeader;
                         return ReadStatus::Ok;
                     }
                 }
@@ -387,7 +391,11 @@ namespace NextDumper
             if (!binding_.decoding.nameText.Apply(bytes.data(), bytes.size(), chars, false))
                 return ReadStatus::Unsupported;
             const auto end = std::find(bytes.begin(), bytes.end(), std::uint8_t{0});
-            result.assign(bytes.begin(), end);
+            if (end != bytes.end())
+                return ReadStatus::InvalidHeader;
+            result.assign(bytes.begin(), bytes.end());
+            if (result.empty() || !::nextdumper::decoding::IsPrintableUtf8(result))
+                return ReadStatus::InvalidHeader;
             return ReadStatus::Ok;
         }
         std::vector<char16_t> text(chars);
@@ -412,6 +420,8 @@ namespace NextDumper
                 return ReadStatus::InvalidHeader;
             AppendUtf8(result, codePoint);
         }
+        if (result.empty() || !::nextdumper::decoding::IsPrintableUtf8(result))
+            return ReadStatus::InvalidHeader;
         return ReadStatus::Ok;
     }
 

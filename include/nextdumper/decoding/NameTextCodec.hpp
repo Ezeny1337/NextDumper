@@ -169,6 +169,8 @@ namespace nextdumper::decoding
 
     [[nodiscard]] inline bool IsPrintableUtf8(std::string_view text)
     {
+        if (text.empty())
+            return false;
         for (std::size_t offset = 0; offset < text.size();)
         {
             const auto first = static_cast<std::uint8_t>(text[offset]);

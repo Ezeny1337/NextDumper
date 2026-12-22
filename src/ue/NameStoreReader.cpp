@@ -184,11 +184,10 @@ namespace nextdumper::ue
             return std::nullopt;
         if (!decode_.nameText(bytes, address, false))
             return std::nullopt;
-        size_t end = 0;
-        while (end < bytes.size() && bytes[end] != 0)
-            ++end;
-        const std::string result(reinterpret_cast<const char *>(bytes.data()), end);
-        if (!decoding::IsPrintableUtf8(result))
+        if (std::find(bytes.begin(), bytes.end(), uint8_t{0}) != bytes.end())
+            return std::nullopt;
+        const std::string result(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+        if (result.empty() || !decoding::IsPrintableUtf8(result))
             return std::nullopt;
         return result;
     }
@@ -203,7 +202,8 @@ namespace nextdumper::ue
         if (!decode_.nameText(bytes, address, true))
             return std::nullopt;
         std::string result;
-        if (!decoding::DecodeUtf16LeToUtf8(bytes.data(), bytes.size(), result))
+        if (!decoding::DecodeUtf16LeToUtf8(bytes.data(), bytes.size(), result) ||
+            !decoding::IsPrintableUtf8(result))
             return std::nullopt;
         return result;
     }
@@ -298,7 +298,8 @@ namespace nextdumper::ue
                         if (!decode_.nameText(decoded, address, true))
                             return std::nullopt;
                         std::string result;
-                        if (!decoding::DecodeUtf16LeToUtf8(decoded.data(), decoded.size(), result))
+                        if (!decoding::DecodeUtf16LeToUtf8(decoded.data(), decoded.size(), result) ||
+                            !decoding::IsPrintableUtf8(result))
                             return std::nullopt;
                         return result;
                     }

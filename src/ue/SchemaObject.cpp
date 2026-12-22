@@ -112,13 +112,21 @@ namespace nextdumper::ue::schema_probe
         int32_t bestKnownHits = 0;
         int32_t bestUniqueHits = 0;
         std::vector<std::string> bestNameSamples;
-        for (int32_t offset = 0; offset <= 0x70; offset += 4)
+        const int32_t firstNameOffset = hasUObjectHint ? uobjectHint->name : 0;
+        const int32_t lastNameOffset = hasUObjectHint ? uobjectHint->name : 0x70;
+        if (firstNameOffset < 0 || firstNameOffset % 4 != 0)
+        {
+            report.failures.push_back("UObject::Name hint is not a non-negative aligned field offset");
+            return false;
+        }
+        for (int32_t offset = firstNameOffset; offset <= lastNameOffset; offset += 4)
         {
             // FName 在 UE5 的 outline-number 配置下可以只有一个 4 字节的 ComparisonIndex
             // 因此候选必须按 uint32 对齐扫描，完整的 Name/Outer/内存关系验证负责排除半字段误报
 
             int32_t hits = 0;
             int32_t knownHits = 0;
+            int32_t indexAliasHits = 0;
             std::unordered_set<std::string> uniqueNames;
             std::vector<std::string> candidateSamples;
             for (const auto &[index, object] : samples)
@@ -132,6 +140,8 @@ namespace nextdumper::ue::schema_probe
                 if (name && !name->empty())
                 {
                     ++hits;
+                    if (rawNameIndex == index)
+                        ++indexAliasHits;
                     uniqueNames.insert(*name);
                     for (const char *known : knownNames)
                     {
@@ -160,7 +170,15 @@ namespace nextdumper::ue::schema_probe
                                           " hits=" + std::to_string(hits) +
                                           " unique_names=" + std::to_string(uniqueHits) +
                                           " known_names=" + std::to_string(knownHits) +
+                                          " index_aliases=" + std::to_string(indexAliasHits) +
                                           " score=" + std::to_string(score));
+            }
+            if (hits >= 8 && indexAliasHits * 10 >= hits * 9)
+            {
+                report.evidence.push_back("UObject::Name candidate rejected; index aliases dominate offset=" +
+                                          std::to_string(offset) + " aliases=" + std::to_string(indexAliasHits) +
+                                          " valid_names=" + std::to_string(hits));
+                continue;
             }
             if (score > bestNameScore)
             {
@@ -186,8 +204,6 @@ namespace nextdumper::ue::schema_probe
                                       " known_names=" + std::to_string(bestKnownHits));
             return false;
         }
-        if (hasUObjectHint)
-            bestNameOffset = uobjectHint->name;
         schema.uobject.name = bestNameOffset;
         report.evidence.push_back("UObject::Name offset=" + std::to_string(bestNameOffset) +
                                   " valid_names=" + std::to_string(bestNameHits) +
@@ -333,8 +349,6 @@ namespace nextdumper::ue::schema_probe
                 if (!memory_.Read(*address, rawComparisonIndex))
                     continue;
                 rawComparisonIndex = binding_.decode.nameIndex(rawComparisonIndex, *address);
-                if (rawComparisonIndex == index)
-                    ++candidate.nameIndexAliasHits;
                 const auto comparisonName = candidateNames.ReadName(rawComparisonIndex);
                 std::optional<uint32_t> comparisonNumber;
                 if (candidate.outlineNumber)
@@ -344,6 +358,8 @@ namespace nextdumper::ue::schema_probe
                 if (comparisonName && !comparisonName->empty())
                 {
                     ++candidate.comparisonHits;
+                    if (rawComparisonIndex == index)
+                        ++candidate.nameIndexAliasHits;
                     candidateNamesSeen.insert(*comparisonName);
                 }
 
@@ -402,7 +418,7 @@ namespace nextdumper::ue::schema_probe
                 continue;
             if (candidate.numberIndexHits * 2 > static_cast<int32_t>(samples.size()))
                 continue;
-            if (candidate.comparisonHits >= 8 && candidate.nameIndexAliasHits * 2 >= candidate.comparisonHits)
+            if (candidate.comparisonHits >= 8 && candidate.nameIndexAliasHits * 10 >= candidate.comparisonHits * 9)
             {
                 report.evidence.push_back("UObject::Name candidate rejected; name_index_matches_internal_index=" +
                                           std::to_string(candidate.nameIndexAliasHits) +
