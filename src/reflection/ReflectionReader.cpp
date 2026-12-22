@@ -31,6 +31,17 @@ namespace nextdumper::reflection
             return base + static_cast<uintptr_t>(offset);
         }
 
+        bool ObjectIdentity(const ::nextdumper::ue::ObjectModelReader &model, uintptr_t address)
+        {
+            if (address == 0)
+                return false;
+            const auto index = model.InternalIndex(address);
+            if (!index || *index < 0 || *index >= model.Count())
+                return false;
+            const auto object = model.Objects().ReadObject(*index);
+            return object.IsValid() && object.address == address;
+        }
+
     } // namespace
 
     ReflectionReader::ReflectionReader(IMemorySource &memory,
@@ -380,6 +391,15 @@ namespace nextdumper::reflection
                 RecordPropertyDetail(*child, property, "nested-owner-mismatch");
                 return {};
             }
+            const auto childOuter = !schema_.features.useFProperty ? objects_.Outer(address) : std::optional<uintptr_t>{};
+            if (!schema_.features.useFProperty &&
+                (!ObjectIdentity(objects_, address) || !childOuter || *childOuter != metadata.address))
+            {
+                ++stats.failures;
+                property.diagnostics.push_back("nested UProperty outer mismatch: address=" + Hex(address));
+                RecordPropertyDetail(*child, property, "nested-outer-mismatch");
+                return {};
+            }
             return std::make_shared<TypeReferenceIR>(ReadTypeReference(*child, property, stats, path, depth + 1, remaining));
         };
         const auto objectMatches = [&](uintptr_t address, ::nextdumper::ue::DefinitionKind expected)
@@ -394,15 +414,29 @@ namespace nextdumper::reflection
         bool enclosingContainer = false;
         switch (result.kind)
         {
-        case PropertyKind::Object:
         case PropertyKind::Class:
+        {
+            const auto propertyClassKind = objects_.DefinitionKindForClass(result.secondaryObject);
+            semanticMatch = objectMatches(result.referencedObject, ::nextdumper::ue::DefinitionKind::Class) &&
+                            objectMatches(result.secondaryObject, ::nextdumper::ue::DefinitionKind::Class) &&
+                            propertyClassKind && *propertyClassKind == ::nextdumper::ue::DefinitionKind::Class;
+            break;
+        }
+        case PropertyKind::Object:
         case PropertyKind::SoftObject:
-        case PropertyKind::SoftClass:
         case PropertyKind::WeakObject:
         case PropertyKind::LazyObject:
         case PropertyKind::Interface:
             semanticMatch = objectMatches(result.referencedObject, ::nextdumper::ue::DefinitionKind::Class);
             break;
+        case PropertyKind::SoftClass:
+        {
+            const auto propertyClassKind = objects_.DefinitionKindForClass(result.secondaryObject);
+            semanticMatch = objectMatches(result.referencedObject, ::nextdumper::ue::DefinitionKind::Class) &&
+                            objectMatches(result.secondaryObject, ::nextdumper::ue::DefinitionKind::Class) &&
+                            propertyClassKind && *propertyClassKind == ::nextdumper::ue::DefinitionKind::Class;
+            break;
+        }
         case PropertyKind::Struct:
             semanticMatch = objectMatches(result.referencedObject, ::nextdumper::ue::DefinitionKind::Struct);
             break;

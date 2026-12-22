@@ -978,9 +978,9 @@ namespace nextdumper::ue::schema_probe
             support.source = "property-tail-complete-size";
             support.selectedOffset = -1;
             support.confidence = "none";
-            support.reason = !support.presentInProfile ? "engine-family-has-no-optional-property-sample" : samples.empty() ? "no-optional-property-sample"
-                                                                                                       : tails.empty()     ? "unresolved-property-tail"
-                                                                                                                           : "no-consensus";
+            support.reason = samples.empty() ? "no-optional-property-sample"
+                             : tails.empty() ? "unresolved-property-tail"
+                                             : "no-consensus";
 
             std::set<int32_t> offsets;
             for (const auto &tail : tails)
@@ -988,14 +988,7 @@ namespace nextdumper::ue::schema_probe
                 if (tail.completeSize >= 0)
                     offsets.insert(tail.completeSize);
             }
-            if (!support.presentInProfile)
-            {
-                support.source = "none";
-                report.evidence.push_back("optional_property_support: present_in_profile=0 sample_count=0 selected_offset=-1 confidence=none source=none reason=engine-family-has-no-optional-property-sample");
-                return;
-            }
-
-            std::vector<int32_t> accepted;
+            std::vector<std::pair<int32_t, size_t>> accepted;
             for (const auto offset : offsets)
             {
                 size_t matches = 0;
@@ -1079,10 +1072,7 @@ namespace nextdumper::ue::schema_probe
                 const bool budgetExhausted = budget.exhausted || probeMemory.Exhausted();
                 const bool valid = matches != 0 && nulls == 0 && mismatches == 0 && unreadable == 0 && !budgetExhausted;
                 if (valid)
-                {
-                    accepted.push_back(offset);
-                    support.independentOwnerCount = std::max(support.independentOwnerCount, owners.size());
-                }
+                    accepted.emplace_back(offset, owners.size());
                 const std::string rejection = valid ? "none" : budgetExhausted ? "read-budget-exhausted"
                                                            : tails.empty()     ? "unresolved-property-tail"
                                                            : samples.empty()   ? "missing-optional-property-sample"
@@ -1101,27 +1091,16 @@ namespace nextdumper::ue::schema_probe
 
             if (accepted.size() == 1 && !budget.exhausted && !probeMemory.Exhausted())
             {
-                output.*(spec.member) = accepted.front();
-                support.selectedOffset = accepted.front();
-                support.confidence = samples.size() == 1 ? "limited" : "validated";
-                support.reason = samples.size() == 1 ? "validated-single-sample" : "validated";
+                output.*(spec.member) = accepted.front().first;
+                support.selectedOffset = accepted.front().first;
+                support.independentOwnerCount = accepted.front().second;
+                support.confidence = samples.size() == 1 || support.independentOwnerCount < 2 ? "limited" : "validated";
+                support.reason = support.confidence == "limited" ? "validated-with-limited-independent-owners" : "validated";
             }
             else if (accepted.size() > 1)
                 support.reason = "ambiguous-candidates";
             else if (budget.exhausted || probeMemory.Exhausted())
                 support.reason = "read-budget-exhausted";
-            report.evidence.push_back("optional_property_support: present_in_profile=" + std::to_string(support.presentInProfile) +
-                                      " sample_count=" + std::to_string(support.sampleCount) +
-                                      " selected_offset=" + std::to_string(support.selectedOffset) +
-                                      " confidence=" + support.confidence + " source=" + support.source +
-                                      " reason=" + support.reason);
-            if (support.selectedOffset >= 0 && support.confidence == "validated" && accepted.size() == 1 &&
-                support.independentOwnerCount >= 2)
-                report.versionEvidence.push_back({"optional-property-capability",
-                                                  "sample_count=" + std::to_string(support.sampleCount) +
-                                                      " selected_offset=" + std::to_string(support.selectedOffset),
-                                                  VersionEvidenceStrength::Medium,
-                                                  "OptionalProperty child field validated from the property tail"});
         }
         void ResolveSpec(ObjectModelReader &model, const EngineSchema &schema, Budget &budget,
                          const SubtypeSpec &spec, const std::vector<PropertyTailCandidate> &tails,
@@ -1259,26 +1238,46 @@ namespace nextdumper::ue::schema_probe
         schema.property.subtypeStart = -1;
         schema.features.propertyTailLayout = PropertyTailLayout::Unknown;
         schema.optionalPropertySupport = {};
+        schema.optionalPropertySupport.presentInProfile = schema.layout == SchemaLayoutVariant::FFieldTagged ||
+                                                          schema.layout == SchemaLayoutVariant::FFieldTaggedModern;
+        schema.optionalPropertySupport.source = "property-tail-complete-size";
+        schema.optionalPropertySupport.reason = "not-probed";
+        const auto logOptionalSupport = [&]()
+        {
+            report.evidence.push_back("optional_property_support: present_in_profile=" +
+                                      std::to_string(schema.optionalPropertySupport.presentInProfile) +
+                                      " sample_count=" + std::to_string(schema.optionalPropertySupport.sampleCount) +
+                                      " independent_owners=" + std::to_string(schema.optionalPropertySupport.independentOwnerCount) +
+                                      " selected_offset=" + std::to_string(schema.optionalPropertySupport.selectedOffset) +
+                                      " confidence=" + schema.optionalPropertySupport.confidence +
+                                      " source=" + schema.optionalPropertySupport.source +
+                                      " reason=" + schema.optionalPropertySupport.reason);
+        };
         schema.propertyTail = {};
         ProbeMemory probeMemory(memory_);
         ObjectModelReader model(probeMemory, binding_, schema);
         if (!model.Initialize())
         {
+            schema.optionalPropertySupport.reason = "object-model-initialization-failed";
             report.probeLimited = true;
             report.optionalEvidenceComplete = false;
             report.optionalSearchComplete = false;
             report.searchComplete = false;
             report.evidence.push_back("property subtype result: reason=object-model-initialization-failed");
+            logOptionalSupport();
             return true;
         }
         auto samples = CollectSamples(model, probeMemory, schema, session_, report);
         if (probeMemory.Exhausted())
         {
+            schema.optionalPropertySupport.sampleCount = samples.byPayload[Payload::Optional].size();
+            schema.optionalPropertySupport.reason = "collection-read-budget-exhausted";
             report.probeLimited = true;
             report.budgetExhausted = true;
             report.optionalSearchComplete = false;
             report.searchComplete = false;
             report.evidence.push_back("property subtype result: reason=collection-read-budget-exhausted");
+            logOptionalSupport();
             return true;
         }
         probeMemory.ResetBudget(kMaxReads);
@@ -1362,6 +1361,9 @@ namespace nextdumper::ue::schema_probe
             report.optionalSearchComplete = false;
             report.searchComplete = false;
             report.evidence.push_back("property subtype result: reason=tail-read-budget-exhausted");
+            schema.optionalPropertySupport.sampleCount = samples.byPayload[Payload::Optional].size();
+            schema.optionalPropertySupport.reason = "tail-read-budget-exhausted";
+            logOptionalSupport();
             return true;
         }
         // 多个候选同时通过多数判据时不取交集，也不按取值投票
@@ -1449,6 +1451,7 @@ namespace nextdumper::ue::schema_probe
         if (report.sampleTruncated && !report.budgetExhausted && report.optionalEvidenceComplete &&
             schema.optionalPropertySupport.sampleCount == 0 && schema.optionalPropertySupport.selectedOffset < 0)
             schema.optionalPropertySupport.reason = "not-observed-within-sample-budget";
+        logOptionalSupport();
         report.evidence.push_back("property subtype sampling summary: roots=" + std::to_string(samples.roots) +
                                   " unique_properties=" + std::to_string(samples.visited.size()) +
                                   " unreadable=" + std::to_string(samples.unreadable) +

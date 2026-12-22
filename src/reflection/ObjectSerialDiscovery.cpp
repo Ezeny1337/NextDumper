@@ -28,6 +28,7 @@ namespace nextdumper::reflection
             int32_t ownerIndex = -1;
             uintptr_t ownerClass = 0;
             uintptr_t expectedType = 0;
+            uintptr_t expectedRepresentedType = 0;
         };
 
         class Discovery
@@ -150,8 +151,12 @@ namespace nextdumper::reflection
                     const auto target = objects_.Objects().ReadObject(pair[0]);
                     const auto targetIndex = target.IsValid() ? objects_.InternalIndex(target.address) : std::nullopt;
                     const auto targetClass = target.IsValid() ? objects_.Class(target.address) : std::nullopt;
+                    const auto *representedType = target.IsValid() ? fields_.Type(target.address) : nullptr;
                     if (!target.IsValid() || !targetIndex || *targetIndex != pair[0] || !targetClass ||
                         !HasExpectedType(*targetClass, sample.expectedType) ||
+                        (sample.expectedRepresentedType != 0 &&
+                         (!representedType || representedType->kind != ir::TypeKind::Class ||
+                          !HasExpectedType(target.address, sample.expectedRepresentedType))) ||
                         (sample.observation.target && target.address != sample.observation.target) ||
                         target.readAddress < static_cast<uintptr_t>(binding_.objects.itemObjectOffset))
                     {
@@ -189,6 +194,12 @@ namespace nextdumper::reflection
             {
                 const auto &type = field.property->type;
                 const auto &layout = type.valueStorage;
+                if (type.kind == ir::PropertyKind::SoftClass &&
+                    (type.referencedObject == 0 || type.secondaryObject == 0))
+                {
+                    ++result_.skipped["soft-class-constraints-unresolved"];
+                    return;
+                }
                 if (!layout || layout->size != type.elementSize || Offset(*layout, "RemoteObjectId") >= 0)
                 {
                     ++result_.skipped["reference-layout-unsupported"];
@@ -210,9 +221,15 @@ namespace nextdumper::reflection
                 ReferenceSample sample;
                 sample.ownerIndex = index;
                 sample.ownerClass = classAddress;
-                sample.expectedType = type.kind == ir::PropertyKind::Delegate || type.kind == ir::PropertyKind::SoftClass
-                                          ? 0
-                                          : type.referencedObject;
+                if (type.kind == ir::PropertyKind::Delegate)
+                    sample.expectedType = 0;
+                else if (type.kind == ir::PropertyKind::SoftClass)
+                {
+                    sample.expectedType = type.secondaryObject;
+                    sample.expectedRepresentedType = type.referencedObject;
+                }
+                else
+                    sample.expectedType = type.referencedObject;
                 sample.observation.owner = object;
                 sample.observation.reference = *pairAddress;
                 sample.observation.path = field.path;

@@ -168,12 +168,16 @@ namespace nextdumper::ue::schema_probe
             std::vector<uintptr_t> chain;
         };
         std::vector<BaseChainSample> chainSamples;
+        const uint64_t baseChainGeneration = memory_.AddressSpaceGeneration();
         std::unordered_set<uintptr_t> uniqueStructs;
         for (const std::string &name : {names_.structClass, names_.classClass, std::string("ScriptStruct"),
                                         names_.guidStruct, names_.colorStruct, names_.vectorStruct})
         {
             const auto object = FindObjectByName(schema, name);
             if (!object || !uniqueStructs.insert(*object).second)
+                continue;
+            const auto objectClass = model.ClassName(*object);
+            if (!objectClass || (*objectClass != "Class" && *objectClass != "ScriptStruct"))
                 continue;
             BaseChainSample sample;
             sample.address = *object;
@@ -257,7 +261,6 @@ namespace nextdumper::ue::schema_probe
             }
         }
 
-        const uint64_t baseChainGeneration = memory_.AddressSpaceGeneration();
         std::vector<std::pair<int32_t, std::set<size_t>>> matchingOffsets;
         const int32_t pointerWidth = static_cast<int32_t>(sizeof(uintptr_t));
         const int32_t beginOffset = schema.uobject.outer >= 0 && schema.uobject.outer <= INT32_MAX - pointerWidth
@@ -329,12 +332,15 @@ namespace nextdumper::ue::schema_probe
             for (const size_t sampleIndex : matches)
                 depths.insert(chainSamples[sampleIndex].chain.size());
             schema.ustruct.structBaseChain = offset;
-            schema.ustruct.structBaseChainState = matches.size() >= 2 && depths.size() >= 2
+            schema.ustruct.structBaseChainState = matches.size() >= 2 && depths.size() >= 2 &&
+                                                          !session_.indexLimited && !session_.indexReadFailed
                                                       ? SchemaCapabilityState::Validated
                                                       : SchemaCapabilityState::Observed;
             report.evidence.push_back("UStruct::StructBaseChain candidate offset=" + std::to_string(offset) +
                                       " matching_owners=" + std::to_string(matches.size()) +
                                       " distinct_depths=" + std::to_string(depths.size()) +
+                                      " object_index_limited=" + std::to_string(session_.indexLimited) +
+                                      " object_index_read_failed=" + std::to_string(session_.indexReadFailed) +
                                       " state=" + SchemaCapabilityStateName(schema.ustruct.structBaseChainState));
         }
         else

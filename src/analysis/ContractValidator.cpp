@@ -985,6 +985,20 @@ namespace nextdumper::analysis
                 Fail(validation, "sample-consistency");
                 return false;
             }
+            const bool codeWidthWitness = std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
+                                                      [&](const EvidenceStep &step)
+                                                      {
+                                                          return step.Kind == EvidenceKind::WidthTest && step.Site != 0 &&
+                                                                 step.Value == fields.WideMask;
+                                                      });
+            if (validation.NarrowSamples == 0 || (validation.WideSamples == 0 && !codeWidthWitness))
+            {
+                Fail(validation, "name-width-evidence-incomplete",
+                     "narrow_samples=" + std::to_string(validation.NarrowSamples) +
+                         " wide_samples=" + std::to_string(validation.WideSamples) +
+                         " code_width_witness=" + std::to_string(codeWidthWitness));
+                return false;
+            }
             validation.DecoderValidated = true;
             return true;
         }

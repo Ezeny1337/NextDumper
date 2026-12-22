@@ -115,7 +115,9 @@ namespace NextDumper
     {
         PropertyKind kind = PropertyKind::Unknown;
         const char *reflectedClass = "";
+        // Class/SoftClass 的 referencedType 表示 MetaClass
         const char *referencedType = "";
+        // Class/SoftClass 的 secondaryType 表示 PropertyClass
         const char *secondaryType = "";
         std::int32_t elementSize = 0;
         std::int32_t arrayDim = 0;

@@ -114,6 +114,8 @@ SDK 在完整读取名称字节后执行解码，再转换字符并缓存结果�
 
 `FindFirstUClassObject("World")` 查找名为 `World` 的 UClass 元对象，包括蓝图生成类等 UClass 派生元类。生成 SDK 需要包含 `Class /Script/CoreUObject.Class` 的类型描述。此接口查找类的反射对象，不查找该类的实例。
 
+`ClassProperty` 的反射描述区分两个约束：`referencedType` 是 MetaClass（字段所表示的类必须继承它），`secondaryType` 是 PropertyClass（字段值本身的 UClass 对象必须符合它）。生成字段的目标指针类型按 PropertyClass 描述；读取为 `RemoteObjectView` 时，还会验证该 UClass 对象表示的类满足 MetaClass。缺少任一类型描述或继承链不完整时，只保留原始 `ObjectReference` 地址，typed view 不会通过。`ClassPtrProperty` 的句柄编码尚未验证，仍按 opaque storage 返回；`SoftClassProperty` 仍读取软引用路径，不会伪装成已解析的 UClass 对象。
+
 对象查询扫描原始 UObject 数组，不会默认排除 Class Default Object（CDO）、archetype 或其他对象模板，也不保证对象当前可用于游戏逻辑。
 
 - `FindFirstObjectOfType(classFullName)` 返回扫描顺序中的第一个类型匹配项。

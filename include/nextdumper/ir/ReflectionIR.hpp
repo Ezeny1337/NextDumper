@@ -228,7 +228,9 @@ namespace nextdumper::ir
         PropertyKind kind = PropertyKind::Unknown;
         DelegateStorageKind delegateStorage = DelegateStorageKind::None;
         std::string reflectedClass;
+        // Class/SoftClass：被表示类型必须继承的 MetaClass
         uintptr_t referencedObject = 0;
+        // Class/SoftClass：字段值本身允许的 PropertyClass 对象类型
         uintptr_t secondaryObject = 0;
         int32_t elementSize = 0;
         bool detailsResolved = false;

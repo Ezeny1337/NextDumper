@@ -228,8 +228,10 @@ namespace NextDumper
             return names.blocksOffset >= 0 && names.blocksBit > 0 && names.blocksBit <= 24 &&
                    (names.entryStride == 2 || names.entryStride == 4) && names.entryHeaderOffset >= 0 &&
                    names.entryHeaderOffset <= 64 && names.poolStringOffset >= names.entryHeaderOffset + 2 &&
-                   names.poolStringOffset <= 128 && names.entryLengthShift >= 0 &&
-                   names.entryLengthShift < 16 && names.entryWideMask != 0;
+                   names.poolStringOffset <= 128 && names.entryLengthShift >= 1 &&
+                   names.entryLengthShift < 16 && names.entryWideMask != 0 &&
+                   (names.entryWideMask & static_cast<std::uint16_t>(names.entryWideMask - 1)) == 0 &&
+                   names.entryWideMask < (std::uint32_t{1} << names.entryLengthShift);
         if (names.kind != NameStoreKind::Array)
             return false;
         return names.chunksOffset >= 0 && names.elementsPerChunk > 0 && names.entryIndexOffset >= 0 &&

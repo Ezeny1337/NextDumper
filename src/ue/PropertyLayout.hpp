@@ -124,6 +124,8 @@ namespace nextdumper::ue::schema_probe
     {
         const int32_t pointerAlignment = static_cast<int32_t>(alignof(uintptr_t));
         const int32_t pointer = static_cast<int32_t>(sizeof(uintptr_t));
+        if (payload == Payload::Optional)
+            return tail.completeSize >= 0 ? std::vector<int32_t>{tail.completeSize} : std::vector<int32_t>{};
         const int32_t first = *AlignMember(tail.dataEnd, pointerAlignment);
         const int32_t last = first + kMaxPayloadWindow;
         std::set<int32_t> offsets;
@@ -144,8 +146,6 @@ namespace nextdumper::ue::schema_probe
                     offsets.insert(recorded);
             }
         }
-        if (payload == Payload::Optional)
-            offsets.insert(tail.completeSize);
         return {offsets.begin(), offsets.end()};
     }
 } // namespace nextdumper::ue::schema_probe

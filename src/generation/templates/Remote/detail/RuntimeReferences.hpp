@@ -26,11 +26,64 @@ namespace NextDumper
             if (ReadObjectHandle(objectAddress, handle))
             {
                 const TypeDescriptor *type = nullptr;
-                if (ReadObjectType(handle.address, type) == ReadStatus::Ok &&
-                    (Empty(typeName) || IsTypeA(type, typeName)))
-                    reference.object = RemoteObjectView{this, handle, type};
+                if (ReadObjectType(handle.address, type) == ReadStatus::Ok && !Empty(typeName))
+                {
+                    bool matches = false;
+                    if (MatchType(type, typeName, matches) == ReadStatus::Ok && matches)
+                        reference.object = RemoteObjectView{this, handle, type};
+                }
             }
         }
+        return {ReadStatus::Ok, std::move(reference)};
+    }
+
+    [[nodiscard]] inline ValueReadResult RemoteRuntime::ReadClassReference(TargetAddress address,
+                                                                           const char *metaClassName,
+                                                                           const char *propertyClassName)
+    {
+        TargetAddress objectAddress = 0;
+        const ReadStatus status = ReadPointer(address, objectAddress);
+        if (status != ReadStatus::Ok)
+            return {status, {}};
+        ObjectReference reference{objectAddress, propertyClassName ? propertyClassName : "", std::nullopt};
+        if (!objectAddress)
+            return {ReadStatus::Ok, std::move(reference)};
+        if (Empty(propertyClassName) || Empty(metaClassName))
+            return {ReadStatus::Ok, std::move(reference)};
+        constexpr std::string_view uclassName = "Class /Script/CoreUObject.Class";
+        const TypeDescriptor *propertyClassType = FindType(propertyClassName);
+        const TypeDescriptor *metaClassType = FindType(metaClassName);
+        const TypeDescriptor *uclassType = FindType(uclassName);
+        if (!propertyClassType || propertyClassType->kind != TypeKind::Class ||
+            !metaClassType || metaClassType->kind != TypeKind::Class ||
+            !uclassType || uclassType->kind != TypeKind::Class)
+            return {ReadStatus::Ok, std::move(reference)};
+        bool propertyConstraintIsUClass = false;
+        const ReadStatus propertyClassStatus = MatchType(propertyClassType, uclassName, propertyConstraintIsUClass);
+        if (propertyClassStatus != ReadStatus::Ok || !propertyConstraintIsUClass)
+            return {ReadStatus::Ok, std::move(reference)};
+        ObjectHandle handle;
+        if (!ReadObjectHandle(objectAddress, handle))
+            return {ReadStatus::Ok, std::move(reference)};
+        const TypeDescriptor *dynamicType = nullptr;
+        if (ReadObjectType(handle.address, dynamicType) != ReadStatus::Ok || !dynamicType)
+            return {ReadStatus::Ok, std::move(reference)};
+        bool propertyMatches = false;
+        ReadStatus matchStatus = MatchType(dynamicType, propertyClassType->fullName, propertyMatches);
+        if (matchStatus != ReadStatus::Ok || !propertyMatches)
+            return {ReadStatus::Ok, std::move(reference)};
+        std::string representedFullName;
+        matchStatus = ReadFullName(handle.address, representedFullName);
+        if (matchStatus != ReadStatus::Ok)
+            return {ReadStatus::Ok, std::move(reference)};
+        const TypeDescriptor *representedType = FindType(representedFullName);
+        if (!representedType || representedType->kind != TypeKind::Class)
+            return {ReadStatus::Ok, std::move(reference)};
+        bool metaMatches = false;
+        matchStatus = MatchType(representedType, metaClassType->fullName, metaMatches);
+        if (matchStatus != ReadStatus::Ok || !metaMatches)
+            return {ReadStatus::Ok, std::move(reference)};
+        reference.object = RemoteObjectView{this, handle, dynamicType};
         return {ReadStatus::Ok, std::move(reference)};
     }
 

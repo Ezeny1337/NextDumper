@@ -21,11 +21,6 @@ namespace nextdumper::ue
             {"ue5-modern", "UE5 modern reflection", "5.5-5.6", EngineFamily::UE5FProperty,
              FeaturesForLayout(SchemaLayoutVariant::FFieldTaggedModern), SchemaLayoutVariant::FFieldTaggedModern},
         };
-        for (auto &profile : result)
-        {
-            profile.optionalPropertyAvailable = profile.layout == SchemaLayoutVariant::FFieldTagged ||
-                                                profile.layout == SchemaLayoutVariant::FFieldTaggedModern;
-        }
         return result;
     }
 

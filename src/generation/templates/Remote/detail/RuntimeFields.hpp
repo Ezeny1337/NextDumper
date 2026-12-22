@@ -133,7 +133,6 @@ namespace NextDumper
         case PropertyKind::String:
             return ReadString(address, type);
         case PropertyKind::Object:
-        case PropertyKind::Class:
             if (std::string_view(type.reflectedClass ? type.reflectedClass : "").find("PtrProperty") !=
                 std::string_view::npos)
                 return ReadOpaque(address, static_cast<std::size_t>(type.elementSize),
@@ -141,6 +140,14 @@ namespace NextDumper
             if (type.elementSize != binding_.pointerWidth)
                 return ReadOpaque(address, static_cast<std::size_t>(type.elementSize), "object-pointer-size-mismatch");
             return ReadObjectReference(address, type.referencedType);
+        case PropertyKind::Class:
+            if (std::string_view(type.reflectedClass ? type.reflectedClass : "").find("ClassPtrProperty") !=
+                std::string_view::npos)
+                return ReadOpaque(address, static_cast<std::size_t>(type.elementSize),
+                                  "class-pointer-storage-unverified");
+            if (type.elementSize != binding_.pointerWidth)
+                return ReadOpaque(address, static_cast<std::size_t>(type.elementSize), "class-pointer-size-mismatch");
+            return ReadClassReference(address, type.referencedType, type.secondaryType);
         case PropertyKind::WeakObject:
             return ReadWeakObject(address, type);
         case PropertyKind::SoftObject:

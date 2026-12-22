@@ -344,10 +344,21 @@ namespace nextdumper::generation
         case PropertyKind::String:
             return sized(ReflectedStringType(reference.reflectedClass), pointerWidth + 8);
         case PropertyKind::Object:
-        case PropertyKind::Class:
             if (const auto found = symbols.types.find(reference.referencedObject); found != symbols.types.end())
                 return sized("TTargetPointer<" + found->second.name + ">", pointerWidth);
             return {{}, "missing-type-symbol"};
+        case PropertyKind::Class:
+            if (reference.reflectedClass.find("ClassPtrProperty") != std::string::npos)
+                return sized("TOpaqueStorage<" + std::to_string(reference.elementSize) + ">", reference.elementSize);
+            if (reference.secondaryObject == 0)
+                return {{}, "missing-property-class-type"};
+            if (const auto found = symbols.types.find(reference.secondaryObject); found != symbols.types.end())
+            {
+                if (reference.referencedObject == 0 || symbols.types.find(reference.referencedObject) == symbols.types.end())
+                    return {{}, "missing-meta-class-type"};
+                return sized("TTargetPointer<" + found->second.name + ">", pointerWidth);
+            }
+            return {{}, "missing-property-class-type"};
         case PropertyKind::Struct:
             if (const auto found = symbols.types.find(reference.referencedObject); found != symbols.types.end())
             {
@@ -428,6 +439,19 @@ namespace nextdumper::generation
     {
         if (depth >= 32)
             return {{}, "type-depth-limit"};
+        if (reference.kind == PropertyKind::Class &&
+            reference.reflectedClass.find("ClassPtrProperty") != std::string::npos)
+        {
+            if (reference.elementSize <= 0)
+                return {{}, "invalid-class-pointer-storage-size"};
+            CppPropertyType opaque;
+            opaque.name = "TOpaqueStorage<" + std::to_string(reference.elementSize) + ">";
+            opaque.semanticName = reference.reflectedClass;
+            opaque.storage = PropertyStorageKind::TypedOpaque;
+            opaque.failureReason = "class-pointer-storage-unverified";
+            opaque.semanticsResolved = reference.detailsResolved;
+            return opaque;
+        }
         CppPropertyType result = ResolveSizedType(reference, symbols, pointerWidth, nameSize, depth);
         result.semanticsResolved = reference.detailsResolved;
         if (result.semanticName.empty())
@@ -437,8 +461,12 @@ namespace nextdumper::generation
             const auto enumeration = symbols.enums.find(reference.kind == PropertyKind::Byte ? reference.referencedObject : reference.secondaryObject);
             if ((reference.kind == PropertyKind::Byte || reference.kind == PropertyKind::Enum) && enumeration != symbols.enums.end())
                 result.semanticName = enumeration->second.name;
-            if (reference.kind == PropertyKind::Object || reference.kind == PropertyKind::Class)
+            if (reference.kind == PropertyKind::Object)
                 result.semanticName = symbols.types.at(reference.referencedObject).name + "*";
+            if (reference.kind == PropertyKind::Class &&
+                reference.reflectedClass.find("ClassPtrProperty") == std::string::npos)
+                result.semanticName = symbols.types.at(reference.secondaryObject).name +
+                                      "*; represented-class-is-a=" + symbols.types.at(reference.referencedObject).name;
             if (result.storage == PropertyStorageKind::Unavailable)
                 result.storage = PropertyStorageKind::SizedDescription;
             return result;
@@ -545,13 +573,19 @@ namespace nextdumper::generation
             opaque("TSoftObjectStorage", "TSoftObjectPtr<" + target + ">", target + ", ");
             break;
         case PropertyKind::SoftClass:
-            if (object == symbols.types.end())
+        {
+            const auto metaClass = symbols.types.find(reference.referencedObject);
+            const auto propertyClass = symbols.types.find(reference.secondaryObject);
+            if (metaClass == symbols.types.end() || propertyClass == symbols.types.end())
             {
-                result.failureReason = "missing-type-symbol";
+                result.failureReason = metaClass == symbols.types.end() ? "missing-meta-class-type" : "missing-property-class-type";
                 break;
             }
-            opaque("TSoftClassStorage", "TSoftClassPtr<" + target + ">", target + ", ");
+            opaque("TSoftClassStorage", "TSoftClassPtr<" + metaClass->second.name + ">",
+                   metaClass->second.name + ", ");
+            result.semanticName = "TSoftClassPtr<" + metaClass->second.name + ">; property-class=" + propertyClass->second.name;
             break;
+        }
         case PropertyKind::FieldPath:
             opaque("TFieldPathStorage", reference.reflectedClass);
             break;

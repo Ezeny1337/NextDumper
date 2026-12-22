@@ -484,7 +484,13 @@ namespace nextdumper::ue
         else if (propertyClassName == "InterfaceProperty")
             result.referencedAddress = readOptionalPointer("interface_class", schema_.propertySubtypes.interfaceClass);
         else if (propertyClassName == "ClassProperty" || propertyClassName == "ClassPtrProperty" || propertyClassName == "SoftClassProperty")
+        {
             result.referencedAddress = readOptionalPointer("class_meta_class", schema_.propertySubtypes.classMetaClass);
+            const int32_t propertyClassOffset = schema_.propertySubtypes.classMetaClass >= static_cast<int32_t>(sizeof(uintptr_t))
+                                                    ? schema_.propertySubtypes.classMetaClass - static_cast<int32_t>(sizeof(uintptr_t))
+                                                    : -1;
+            result.secondaryAddress = readOptionalPointer("class_property_class", propertyClassOffset);
+        }
         else if (propertyClassName == "StructProperty")
             result.referencedAddress = readOptionalPointer("struct_type", schema_.propertySubtypes.structType);
         else if (propertyClassName == "ByteProperty")

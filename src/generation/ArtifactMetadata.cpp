@@ -202,7 +202,7 @@ namespace nextdumper::generation::detail
     {
         const ReflectionStats &stats = reflection.stats;
         stream << "{\n";
-        stream << "  \"schema_version\": 11,\n";
+        stream << "  \"schema_version\": 12,\n";
         stream << "  \"package\": \"" << EscapeJson(packageName) << "\",\n";
         stream << "  \"engine\": \"" << EscapeJson(context.Schema().identity.observedVersion) << "\",\n";
         stream << "  \"engine_version_range\": \"" << EscapeJson(context.Schema().identity.canonicalVersionRange) << "\",\n";
@@ -590,7 +590,7 @@ namespace nextdumper::generation::detail
     {
         const RuntimeBinding &binding = context.Binding();
         const EngineSchema &schema = context.Schema();
-        stream << "{\n  \"schema_version\": 7,\n";
+        stream << "{\n  \"schema_version\": 8,\n";
         stream << "  \"external_runtime\":";
         WriteExternalRuntimeJson(stream, context);
         stream << ",\n";
@@ -616,7 +616,8 @@ namespace nextdumper::generation::detail
                        ? "tagged-pointer"
                        : "explicit-discriminator")
                << "\",\"use_fproperty\":" << (schema.features.useFProperty ? "true" : "false")
-               << ",\"use_name_pool\":" << (schema.features.useNamePool ? "true" : "false")
+               << ",\"use_name_pool\":"
+               << (binding.names.kind == NameContainerKind::Pool ? "true" : "false")
                << ",\"case_preserving_name\":" << (schema.features.casePreservingName ? "true" : "false")
                << ",\"outline_number_name\":" << (schema.features.outlineNumberName ? "true" : "false")
                << ",\"observed_enum_tail\":\"" << EnumTailLayoutName(schema.features.enumTailLayout)
@@ -764,6 +765,7 @@ namespace nextdumper::generation::detail
         stream << "    \"optional_property_support\": {\"present_in_profile\":"
                << (schema.optionalPropertySupport.presentInProfile ? "true" : "false")
                << ",\"sample_count\":" << schema.optionalPropertySupport.sampleCount
+               << ",\"independent_owner_count\":" << schema.optionalPropertySupport.independentOwnerCount
                << ",\"selected_offset\":" << schema.optionalPropertySupport.selectedOffset
                << ",\"confidence\":\"" << EscapeJson(schema.optionalPropertySupport.confidence)
                << "\",\"source\":\"" << EscapeJson(schema.optionalPropertySupport.source)

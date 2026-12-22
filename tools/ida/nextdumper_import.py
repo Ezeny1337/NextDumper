@@ -26,8 +26,8 @@ def _read_json(path, expected_version):
     return value
 
 
-REFLECTION_SCHEMA_VERSION = 12
-RUNTIME_SCHEMA_VERSION = 6
+REFLECTION_SCHEMA_VERSION = 13
+RUNTIME_SCHEMA_VERSION = 8
 
 
 SHARD_SUBDIR = "reflection"

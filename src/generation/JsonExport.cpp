@@ -208,6 +208,9 @@ namespace nextdumper::generation
                        << ",\"referenced_object\":\"" << Hex(reference.referencedObject)
                        << "\",\"secondary_object\":\"" << Hex(reference.secondaryObject) << '"';
             }
+            if (reference.kind == ir::PropertyKind::Class || reference.kind == ir::PropertyKind::SoftClass)
+                stream << ",\"class_constraints\":{\"meta_class\":\"" << Hex(reference.referencedObject)
+                       << "\",\"property_class\":\"" << Hex(reference.secondaryObject) << "\"}";
             if (!reference.detailsResolved)
                 stream << ",\"details_unresolved\":true";
             if (!reference.nodeDetailsResolved)
@@ -437,6 +440,9 @@ namespace nextdumper::generation
                    << "\",\"referenced_object\":\"" << Hex(property.type.referencedObject)
                    << "\",\"secondary_object\":\"" << Hex(property.type.secondaryObject)
                    << "\",\"status\":\"" << ir::ParseStatusName(property.status) << '"';
+            if (property.type.kind == ir::PropertyKind::Class || property.type.kind == ir::PropertyKind::SoftClass)
+                stream << ",\"class_constraints\":{\"meta_class\":\"" << Hex(property.type.referencedObject)
+                       << "\",\"property_class\":\"" << Hex(property.type.secondaryObject) << "\"}";
             if (!property.typeDetailsResolved)
                 stream << ",\"type_details_unresolved\":true";
             stream << ",\"type\":";
@@ -1051,7 +1057,7 @@ namespace nextdumper::generation
     void WriteReflectionIndexJson(std::ostream &stream, const ir::ReflectionIR &reflection, const ReflectionIdentity &identity,
                                   const ReflectionPartition &partition, const FieldDescriptions *fields)
     {
-        stream << "{\n\"schema_version\":12,\n\"status\":\"" << ir::ParseStatusName(reflection.status)
+        stream << "{\n\"schema_version\":13,\n\"status\":\"" << ir::ParseStatusName(reflection.status)
                << "\",\n\"engine\":\"" << EscapeJson(identity.engine) << "\",\n\"profile\":{\"id\":\"" << EscapeJson(identity.profileId)
                << "\",\"label\":\"" << EscapeJson(identity.profileLabel) << "\",\"version_range\":\"" << EscapeJson(identity.versionRange)
                << "\"}";
@@ -1131,7 +1137,7 @@ namespace nextdumper::generation
                                   const ReflectionPartition::Shard &shard,
                                   const FieldDescriptions *fields, const CppSymbols *symbols)
     {
-        stream << "{\n\"schema_version\":12,\n\"package\":\"" << EscapeJson(shard.package) << "\",\n\"types\":[\n";
+        stream << "{\n\"schema_version\":13,\n\"package\":\"" << EscapeJson(shard.package) << "\",\n\"types\":[\n";
         for (size_t item = 0; item < shard.types.size(); ++item)
         {
             if (item != 0)

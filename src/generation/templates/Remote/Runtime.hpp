@@ -201,6 +201,8 @@ namespace NextDumper
     [[nodiscard]] ValueReadResult ReadString(TargetAddress address, const ValueDescriptor &type);
 
     [[nodiscard]] ValueReadResult ReadObjectReference(TargetAddress address, const char *typeName);
+    [[nodiscard]] ValueReadResult ReadClassReference(TargetAddress address, const char *metaClassName,
+                                                     const char *propertyClassName);
 
     [[nodiscard]] bool ReadObjectHandle(TargetAddress address, ObjectHandle &handle);
 

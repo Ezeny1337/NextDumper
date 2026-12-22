@@ -28,32 +28,69 @@ namespace nextdumper::ue::schema_probe
 
         std::vector<std::pair<uintptr_t, int32_t>> properties;
         std::unordered_set<uintptr_t> visited;
-        while (current != 0 && properties.size() < 32 && visited.insert(current).second)
+        std::array<bool, 4> seenNames{};
+        size_t walked = 0;
+        while (current != 0)
         {
+            if (walked >= 32 || !visited.insert(current).second)
+            {
+                report.searchComplete = false;
+                report.failures.push_back(walked >= 32 ? "Guid property chain exceeded its traversal limit"
+                                                       : "Guid property chain contains a cycle");
+                return false;
+            }
+            ++walked;
             const auto nameAddress = Add(current, nameOffset);
             if (!nameAddress)
-                break;
+            {
+                report.evidenceComplete = false;
+                report.failures.push_back("Guid property chain name address overflowed");
+                return false;
+            }
             int32_t rawName = 0;
             if (!memory_.Read(*nameAddress, rawName))
-                break;
+            {
+                report.evidenceComplete = false;
+                report.failures.push_back("Guid property chain name was unreadable");
+                return false;
+            }
             rawName = binding_.decode.nameIndex(rawName, *nameAddress);
             const auto propertyName = names.ReadName(rawName);
             if (!propertyName)
-                break;
+            {
+                report.evidenceComplete = false;
+                report.failures.push_back("Guid property chain FName could not be decoded");
+                return false;
+            }
             if (*propertyName == "A" || *propertyName == "B" || *propertyName == "C" || *propertyName == "D")
             {
+                const size_t nameIndex = static_cast<size_t>((*propertyName)[0] - 'A');
+                if (seenNames[nameIndex])
+                {
+                    report.ambiguous = true;
+                    report.failures.push_back("Guid property chain contains a duplicate A/B/C/D property name");
+                    return false;
+                }
+                seenNames[nameIndex] = true;
                 const int32_t expectedOffset = (*propertyName == "A" ? 0 : *propertyName == "B" ? 4
                                                                        : *propertyName == "C"   ? 8
                                                                                                 : 12);
                 properties.emplace_back(current, expectedOffset);
             }
             const auto nextAddressValue = Add(current, nextOffset);
-            if (!nextAddressValue || !memory_.Read(*nextAddressValue, current))
-                break;
+            uintptr_t next = 0;
+            if (!nextAddressValue || !memory_.Read(*nextAddressValue, next))
+            {
+                report.evidenceComplete = false;
+                report.failures.push_back("Guid property chain next link was unreadable");
+                return false;
+            }
+            current = next;
         }
-        if (properties.size() < 4)
+        if (properties.size() != 4 || !std::all_of(seenNames.begin(), seenNames.end(), [](bool value)
+                                                   { return value; }))
         {
-            report.failures.push_back("Guid property chain did not expose A/B/C/D");
+            report.failures.push_back("Guid property chain did not expose exactly one complete A/B/C/D set");
             return false;
         }
 
