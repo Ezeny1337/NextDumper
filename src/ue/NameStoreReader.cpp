@@ -385,18 +385,11 @@ namespace nextdumper::ue
         if (!actualHeaderAddress || !memory_.Read(*actualHeaderAddress, rawHeader))
             return std::nullopt;
         const uint16_t header = decode_.nameHeader(rawHeader, *actualHeaderAddress);
-        if ((header >> pool.entryLengthShift) != 0 || (header & pool.entryWideMask) != 0)
+        if ((header >> pool.entryLengthShift) != 0)
             return std::nullopt;
         const size_t payloadOffset = static_cast<size_t>(pool.entryHeaderOffset) + sizeof(uint16_t) +
                                      (pool.entryHeaderOffset == 4 ? sizeof(uint16_t) : 0u);
-        if (pool.blocksBit <= 0 || pool.blocksBit > 31 || pool.entryStride <= 0)
-            return std::nullopt;
-        const size_t entryOffset = static_cast<size_t>(index) & ((size_t{1} << pool.blocksBit) - 1u);
-        if (entryOffset > std::numeric_limits<size_t>::max() / static_cast<size_t>(pool.entryStride))
-            return std::nullopt;
-        const size_t entryOffsetBytes = entryOffset * static_cast<size_t>(pool.entryStride);
-        if (entryOffsetBytes > available || payloadOffset > available - entryOffsetBytes ||
-            2 * sizeof(uint32_t) > available - entryOffsetBytes - payloadOffset)
+        if (payloadOffset > available || 2 * sizeof(uint32_t) > available - payloadOffset)
             return std::nullopt;
         const auto indexAddress = AddOffset(location->address, static_cast<uintptr_t>(payloadOffset));
         const auto numberAddress = indexAddress ? AddOffset(*indexAddress, sizeof(uint32_t)) : std::nullopt;

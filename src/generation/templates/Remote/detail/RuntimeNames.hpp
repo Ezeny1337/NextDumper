@@ -198,7 +198,7 @@ namespace NextDumper
                 return ReadStatus::InvalidHeader;
             if (length == 0)
             {
-                if (binding_.fname.numberInline || (header & layout.entryWideMask) != 0 ||
+                if (binding_.fname.numberInline ||
                     (layout.entryHeaderOffset != 0 && layout.entryHeaderOffset != 4) ||
                     layout.poolStringOffset != layout.entryHeaderOffset + static_cast<std::int32_t>(sizeof(header)))
                     return ReadStatus::InvalidHeader;
