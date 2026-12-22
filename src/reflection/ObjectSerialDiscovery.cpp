@@ -6,11 +6,13 @@
 #include <array>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <utility>
 
 #include "nextdumper/ue/ObjectModelReader.hpp"
+#include "nextdumper/ue/StorageLayout.hpp"
 
 namespace nextdumper::reflection
 {
@@ -31,12 +33,45 @@ namespace nextdumper::reflection
             uintptr_t expectedRepresentedType = 0;
         };
 
+        struct Coverage
+        {
+            std::set<int32_t> targets, serials;
+            std::set<uintptr_t> owners;
+
+            void Record(const binding::ObjectSerialSample &sample)
+            {
+                targets.insert(sample.targetIndex);
+                serials.insert(sample.serial);
+                owners.insert(sample.owner);
+            }
+        };
+
+        struct ClassPlan
+        {
+            // RuntimeFieldPlanner 在本轮扫描期间持有各类的字段向量
+            std::vector<std::pair<const RuntimeField *, int32_t>> fields;
+            size_t matchingOwners = 0;
+            size_t referenceReads = 0;
+        };
+
+        bool Matches(const binding::ObjectSerialSample &sample, int32_t offset)
+        {
+            return std::find(sample.matchingOffsets.begin(), sample.matchingOffsets.end(), offset) !=
+                   sample.matchingOffsets.end();
+        }
+
+        bool Qualifies(const binding::ObjectSerialCandidate &candidate)
+        {
+            return candidate.targets >= Limits::kMinDiscoveryTargets &&
+                   candidate.distinctSerials >= Limits::kMinDiscoveryTargets && candidate.owners >= Limits::kMinOwners;
+        }
+
         class Discovery
         {
         public:
             Discovery(memory::IMemorySource &memory, const binding::RuntimeBinding &binding,
                       const ue::EngineSchema &schema, const ir::ReflectionIR &reflection)
-                : memory_(memory), binding_(binding), generation_(memory.AddressSpaceGeneration()),
+                : memory_(memory), binding_(binding), nameSize_(schema.fname.size), generation_(memory.AddressSpaceGeneration()),
                   capture_(memory), objects_(capture_, binding, schema), fields_(reflection, true) {}
 
             binding::ObjectSerialEvidence Run()
@@ -50,7 +85,7 @@ namespace nextdumper::reflection
                 if (!binding_.IsValid() || !objects_.Initialize())
                 {
                     result_.status = "object-model-unavailable";
-                    return result_;
+                    return Finish();
                 }
                 result_.objectSlots = objects_.Count();
                 result_.itemBytes = static_cast<int32_t>(
@@ -67,31 +102,63 @@ namespace nextdumper::reflection
                 if (result_.candidates.empty())
                 {
                     result_.status = "no-item-candidates";
-                    return result_;
+                    return Finish();
                 }
 
                 Scan();
                 for (const auto &[reason, count] : fields_.Skipped())
                     result_.skipped[reason] += count;
-                Score();
+                result_.stableTargets = stable_.targets.size();
+                result_.stableOwners = stable_.owners.size();
+                result_.stableDistinctSerials = stable_.serials.size();
+                Coverage matching;
+                for (const auto &sample : samples_)
+                    matching.Record(sample.observation);
+                result_.matchingSamples = samples_.size();
+                result_.matchingTargets = matching.targets.size();
+                result_.matchingOwners = matching.owners.size();
+                result_.matchingDistinctSerials = matching.serials.size();
+                Score(result_.candidates);
                 Select();
-                const size_t successfulLimit = Limits::kMaxDiagnosticSamples - rejected_.size();
-                for (const bool matched : {true, false})
-                {
-                    for (const auto &sample : samples_)
-                    {
-                        if (result_.samples.size() == successfulLimit)
-                            break;
-                        const bool hasMatches = !sample.observation.matchingOffsets.empty();
-                        if (hasMatches == matched)
-                            result_.samples.push_back(sample.observation);
-                    }
-                }
-                result_.samples.insert(result_.samples.end(), rejected_.begin(), rejected_.end());
-                return std::move(result_);
+                ExportSamples();
+                return Finish();
             }
 
         private:
+            binding::ObjectSerialEvidence Finish()
+            {
+                result_.generationBefore = generation_;
+                result_.generationAfter = memory_.AddressSpaceGeneration();
+                result_.generationStatus = result_.generationAfter == generation_ ? "stable" : "changed";
+                if (result_.generationAfter != generation_)
+                {
+                    result_.status = "address-space-changed";
+                    result_.selectedOffset = -1;
+                }
+                return std::move(result_);
+            }
+
+            void ExportSamples()
+            {
+                const size_t matchingLimit = Limits::kMaxDiagnosticSamples - rejected_.size() - unmatched_.size();
+                std::set<uintptr_t> owners, references;
+                for (const bool newOwnerOnly : {true, false})
+                {
+                    for (const auto &sample : samples_)
+                    {
+                        if (result_.samples.size() == matchingLimit)
+                            break;
+                        const auto &observation = sample.observation;
+                        if (observation.matchingOffsets.empty() || (newOwnerOnly && !owners.insert(observation.owner).second))
+                            continue;
+                        if (references.insert(observation.reference).second)
+                            result_.samples.push_back(observation);
+                    }
+                }
+                result_.samples.insert(result_.samples.end(), unmatched_.begin(), unmatched_.end());
+                result_.samples.insert(result_.samples.end(), rejected_.begin(), rejected_.end());
+            }
+
             bool ShouldStop() const
             {
                 return result_.referenceReads >= Limits::kMaxReferenceReads ||
@@ -102,12 +169,32 @@ namespace nextdumper::reflection
             {
                 ++result_.skipped[reason];
                 sample.observation.status = reason;
-                if (rejected_.size() < Limits::kMaxRejectedDiagnosticSamples &&
-                    std::none_of(rejected_.begin(), rejected_.end(),
-                                 [reason](const auto &value)
-                                 { return value.status == reason; }))
-                    rejected_.push_back(sample.observation);
+                sample.observation.target = 0;
+                sample.observation.item = 0;
+                sample.observation.itemBytes.clear();
+                sample.observation.matchingOffsets.clear();
+                const auto previous = std::find_if(rejected_.begin(), rejected_.end(), [reason](const auto &value)
+                                                   { return value.status == reason; });
+                if (previous != rejected_.end())
+                {
+                    if (!sample.observation.confirmation || previous->confirmation)
+                        return false;
+                    rejected_.erase(previous);
+                }
+                KeepDiagnostic(rejected_, sample.observation, Limits::kMaxRejectedDiagnosticSamples);
                 return false;
+            }
+
+            static void KeepDiagnostic(std::vector<binding::ObjectSerialSample> &samples,
+                                       const binding::ObjectSerialSample &sample, size_t limit)
+            {
+                if (samples.size() == limit)
+                {
+                    if (!sample.confirmation || samples.back().confirmation)
+                        return;
+                    samples.pop_back();
+                }
+                samples.insert(sample.confirmation ? samples.begin() : samples.end(), sample);
             }
 
             bool HasExpectedType(uintptr_t classAddress, uintptr_t expected) const
@@ -132,6 +219,14 @@ namespace nextdumper::reflection
 
             bool Snapshot(ReferenceSample &sample)
             {
+                const auto expectedTarget = std::exchange(sample.observation.target, 0);
+                const auto expectedItem = std::exchange(sample.observation.item, 0);
+                sample.observation.matchingOffsets.clear();
+                sample.observation.itemBytes.clear();
+                if (memory_.AddressSpaceGeneration() != generation_)
+                    return Reject(sample, "address-space-changed");
+                if (sample.observation.confirmation)
+                    ++result_.confirmationReads;
                 capture_.Reset();
                 {
                     memory::CaptureObservationScope observing(capture_);
@@ -142,7 +237,8 @@ namespace nextdumper::reflection
                     std::array<int32_t, 2> pair{};
                     if (!owner.IsValid() || owner.address != sample.observation.owner ||
                         !ownerIndex || *ownerIndex != sample.ownerIndex || !ownerClass ||
-                        *ownerClass != sample.ownerClass || !flags || (*flags & ue::kRFUnavailableDefinition) != 0 ||
+                        *ownerClass != sample.ownerClass || !flags ||
+                        (*flags & (ue::kRFUnavailableDefinition | ue::kRFClassDefaultObject)) != 0 ||
                         !capture_.ReadBytes(sample.observation.reference, pair.data(), sizeof(pair)).Ok() ||
                         pair[0] != sample.observation.targetIndex || pair[1] != sample.observation.serial)
                     {
@@ -157,13 +253,15 @@ namespace nextdumper::reflection
                         (sample.expectedRepresentedType != 0 &&
                          (!representedType || representedType->kind != ir::TypeKind::Class ||
                           !HasExpectedType(target.address, sample.expectedRepresentedType))) ||
-                        (sample.observation.target && target.address != sample.observation.target) ||
+                        (expectedTarget && target.address != expectedTarget) ||
                         target.readAddress < static_cast<uintptr_t>(binding_.objects.itemObjectOffset))
                     {
                         return Reject(sample, "target-index-type-or-address-unavailable");
                     }
                     sample.observation.target = target.address;
                     sample.observation.item = target.readAddress - static_cast<uintptr_t>(binding_.objects.itemObjectOffset);
+                    if (expectedItem && sample.observation.item != expectedItem)
+                        return Reject(sample, "target-item-address-changed");
                     sample.observation.itemBytes.resize(static_cast<size_t>(result_.itemBytes));
                     if (!capture_.ReadBytes(sample.observation.item, sample.observation.itemBytes.data(),
                                             sample.observation.itemBytes.size())
@@ -178,7 +276,6 @@ namespace nextdumper::reflection
                 {
                     return Reject(sample, "unstable-reference-or-item");
                 }
-                sample.observation.matchingOffsets.clear();
                 sample.observation.status = "stable-reference-and-item";
                 for (const auto &candidate : result_.candidates)
                 {
@@ -190,27 +287,46 @@ namespace nextdumper::reflection
                 return true;
             }
 
-            void ReadField(int32_t index, uintptr_t object, uintptr_t classAddress, const RuntimeField &field)
+            std::optional<int32_t> LocalPairOffset(const ir::PropertyIR &property)
             {
-                const auto &type = field.property->type;
+                const auto &type = property.type;
                 const auto &layout = type.valueStorage;
                 if (type.kind == ir::PropertyKind::SoftClass &&
                     (type.referencedObject == 0 || type.secondaryObject == 0))
                 {
                     ++result_.skipped["soft-class-constraints-unresolved"];
-                    return;
+                    return std::nullopt;
                 }
-                if (!layout || layout->size != type.elementSize || Offset(*layout, "RemoteObjectId") >= 0)
+                // 布局交集可能只保留本地索引对，无法排除同尺寸的远程对象形态
+                const auto layouts = ue::ValueStorageCandidates(type, sizeof(uintptr_t), nameSize_);
+                if ((layout && Offset(*layout, "RemoteObjectId") >= 0) ||
+                    std::any_of(layouts.begin(), layouts.end(), [](const auto &candidate)
+                                { return Offset(candidate, "RemoteObjectId") >= 0; }))
+                {
+                    ++result_.skipped["reference-remote-object-candidate"];
+                    return std::nullopt;
+                }
+                if (!layout || layouts.empty() || layout->size != type.elementSize ||
+                    type.elementSize != property.elementSize || type.elementSize < 8)
                 {
                     ++result_.skipped["reference-layout-unsupported"];
-                    return;
+                    return std::nullopt;
                 }
                 const int32_t weak = Offset(*layout, "ObjectIndex");
-                if (weak < 0 || Offset(*layout, "ObjectSerialNumber") != weak + 4 || weak > type.elementSize - 8)
+                if (weak < 0 || weak > type.elementSize - 8 || Offset(*layout, "ObjectSerialNumber") != weak + 4 ||
+                    std::any_of(layouts.begin(), layouts.end(), [weak](const auto &candidate)
+                                { return Offset(candidate, "ObjectIndex") != weak ||
+                                         Offset(candidate, "ObjectSerialNumber") != weak + 4; }))
                 {
                     ++result_.skipped["reference-pair-offset-unavailable"];
-                    return;
+                    return std::nullopt;
                 }
+                return weak;
+            }
+
+            void ReadField(int32_t index, uintptr_t object, uintptr_t classAddress, const RuntimeField &field, int32_t weak)
+            {
+                const auto &type = field.property->type;
                 const auto address = Add(object, field.offset);
                 const auto pairAddress = address ? Add(*address, static_cast<uint32_t>(weak)) : std::nullopt;
                 if (!pairAddress)
@@ -253,19 +369,66 @@ namespace nextdumper::reflection
                     Reject(sample, "invalid-reference-pair");
                     return;
                 }
-                const std::pair key{pair[0], pair[1]};
-                const auto seen = seenPairs_.find(key);
-                if (seen != seenPairs_.end() &&
-                    (seen->second.contains(object) || seen->second.size() >= Limits::kMinOwners))
+                const auto seen = targetOwners_.find(pair[0]);
+                if (seen != targetOwners_.end() &&
+                    (seen->second.contains(object) || seen->second.size() >= Limits::kMaxSamplesPerTarget))
                 {
-                    ++result_.skipped["duplicate-target-and-serial"];
+                    ++result_.skipped["duplicate-owner-or-target-budget"];
                     return;
                 }
-                if (Snapshot(sample))
+                if (!Snapshot(sample))
+                    return;
+                stable_.Record(sample.observation);
+                if (sample.observation.matchingOffsets.empty())
                 {
-                    seenPairs_[key].insert(object);
-                    samples_.push_back(std::move(sample));
+                    ++result_.unmatchedSamples;
+                    KeepDiagnostic(unmatched_, sample.observation, Limits::kMaxUnmatchedDiagnosticSamples);
+                    return;
                 }
+                targetOwners_[pair[0]].insert(object);
+                samples_.push_back(std::move(sample));
+            }
+
+            void ScanOwner(int32_t index, uintptr_t object, uintptr_t classAddress, ClassPlan &plan)
+            {
+                if (plan.fields.empty())
+                {
+                    ++result_.skipped["owner-without-supported-fields"];
+                    return;
+                }
+                if (plan.matchingOwners >= Limits::kMaxOwnersPerClass)
+                {
+                    ++result_.skipped["owner-per-class-budget"];
+                    return;
+                }
+                const size_t samplesBefore = samples_.size();
+                const size_t readsBefore = result_.referenceReads;
+                const size_t remaining = Limits::kMaxReferenceReadsPerClass - plan.referenceReads;
+                for (const auto &[field, weak] : plan.fields)
+                {
+                    if (ShouldStop())
+                        break;
+                    if (result_.referenceReads - readsBefore >= remaining)
+                    {
+                        ++result_.skipped["reference-read-per-class-budget"];
+                        break;
+                    }
+                    if (samples_.size() - samplesBefore >= Limits::kMaxSamplesPerOwner)
+                    {
+                        ++result_.skipped["target-sample-per-owner-budget"];
+                        break;
+                    }
+                    ReadField(index, object, classAddress, *field, weak);
+                }
+                if (result_.referenceReads != readsBefore)
+                {
+                    ++result_.referenceOwnerSlots;
+                    if (plan.referenceReads == 0)
+                        ++result_.referenceClasses;
+                    plan.referenceReads += result_.referenceReads - readsBefore;
+                }
+                if (samples_.size() != samplesBefore)
+                    ++plan.matchingOwners;
             }
 
             void Scan()
@@ -273,7 +436,7 @@ namespace nextdumper::reflection
                 constexpr size_t windowSize = ue::ObjectStoreReader::kReadWindowSize;
                 const size_t totalWindows = (static_cast<size_t>(result_.objectSlots) + windowSize - 1) / windowSize;
                 const size_t windows = std::min(totalWindows, Limits::kMaxWindows);
-                std::map<uintptr_t, size_t> ownersPerClass;
+                std::map<uintptr_t, ClassPlan> plans;
                 std::array<ue::ObjectReadResult, windowSize> objects{};
                 for (size_t step = 0; step < windows; ++step)
                 {
@@ -309,22 +472,15 @@ namespace nextdumper::reflection
                             ++result_.skipped["owner-not-ready-or-class-default"];
                             continue;
                         }
-                        auto &owners = ownersPerClass[*classAddress];
-                        if (owners == Limits::kMaxOwnersPerClass)
+                        const auto [entry, inserted] = plans.try_emplace(*classAddress);
+                        auto &plan = entry->second;
+                        if (inserted)
                         {
-                            ++result_.skipped["owner-per-class-budget"];
-                            continue;
+                            for (const auto &field : fields_.Fields(*classAddress))
+                                if (const auto weak = LocalPairOffset(*field.property))
+                                    plan.fields.emplace_back(&field, *weak);
                         }
-                        ++owners;
-                        const auto &fields = fields_.Fields(*classAddress);
-                        if (fields.empty())
-                            ++result_.skipped["owner-without-supported-fields"];
-                        for (const auto &field : fields)
-                        {
-                            if (ShouldStop())
-                                break;
-                            ReadField(first + static_cast<int32_t>(at), object.address, *classAddress, field);
-                        }
+                        ScanOwner(first + static_cast<int32_t>(at), object.address, *classAddress, plan);
                     }
                 }
                 result_.scanComplete = result_.scannedSlots == static_cast<size_t>(result_.objectSlots);
@@ -338,29 +494,17 @@ namespace nextdumper::reflection
                     ++result_.skipped["item-prefix-budget"];
             }
 
-            void Score()
+            void Score(std::vector<binding::ObjectSerialCandidate> &candidates) const
             {
-                std::set<int32_t> allTargets;
-                for (const auto &sample : samples_)
-                    allTargets.insert(sample.observation.targetIndex);
-                result_.stableTargets = allTargets.size();
-                for (auto &candidate : result_.candidates)
+                for (auto &candidate : candidates)
                 {
-                    std::set<int32_t> targets, serials;
-                    std::set<uintptr_t> owners;
+                    Coverage coverage;
                     for (const auto &sample : samples_)
-                    {
-                        const auto &observation = sample.observation;
-                        if (std::find(observation.matchingOffsets.begin(), observation.matchingOffsets.end(),
-                                      candidate.offset) == observation.matchingOffsets.end())
-                            continue;
-                        targets.insert(observation.targetIndex);
-                        serials.insert(observation.serial);
-                        owners.insert(observation.owner);
-                    }
-                    candidate.targets = targets.size();
-                    candidate.distinctSerials = serials.size();
-                    candidate.owners = owners.size();
+                        if (Matches(sample.observation, candidate.offset))
+                            coverage.Record(sample.observation);
+                    candidate.targets = coverage.targets.size();
+                    candidate.distinctSerials = coverage.serials.size();
+                    candidate.owners = coverage.owners.size();
                 }
             }
 
@@ -373,8 +517,7 @@ namespace nextdumper::reflection
                 }
                 std::vector<int32_t> qualified;
                 for (const auto &candidate : result_.candidates)
-                    if (candidate.targets >= Limits::kMinDiscoveryTargets &&
-                        candidate.distinctSerials >= Limits::kMinDiscoveryTargets && candidate.owners >= Limits::kMinOwners)
+                    if (Qualifies(candidate))
                         qualified.push_back(candidate.offset);
                 if (qualified.size() != 1)
                 {
@@ -384,28 +527,35 @@ namespace nextdumper::reflection
                     return;
                 }
                 const int32_t selected = qualified.front();
-                std::set<int32_t> targets, serials;
-                std::set<uintptr_t> owners;
-                for (const auto &sample : samples_)
+                result_.confirmationOffset = selected;
+                Coverage validated;
+                // 所有匹配样本都重读并参与排歧，选中偏移只计两轮均命中的证据
+                for (auto &sample : samples_)
                 {
-                    const auto &matches = sample.observation.matchingOffsets;
-                    if (std::find(matches.begin(), matches.end(), selected) == matches.end() ||
-                        (targets.contains(sample.observation.targetIndex) && owners.contains(sample.observation.owner)))
-                        continue;
-                    auto verified = sample;
-                    if (!Snapshot(verified) ||
-                        std::find(verified.observation.matchingOffsets.begin(), verified.observation.matchingOffsets.end(),
-                                  selected) == verified.observation.matchingOffsets.end())
-                    {
+                    auto &observation = sample.observation;
+                    const bool supported = Matches(observation, selected);
+                    observation.confirmation = true;
+                    const bool stable = Snapshot(sample);
+                    if (supported && stable && Matches(observation, selected))
+                        validated.Record(observation);
+                    else if (supported)
                         ++result_.skipped["confirmation-changed-or-unmatched"];
-                        continue;
-                    }
-                    targets.insert(sample.observation.targetIndex);
-                    serials.insert(sample.observation.serial);
-                    owners.insert(sample.observation.owner);
+                    if (stable && observation.matchingOffsets.empty())
+                        KeepDiagnostic(unmatched_, observation, Limits::kMaxUnmatchedDiagnosticSamples);
                 }
-                result_.validatedTargets = targets.size();
+                result_.validatedTargets = validated.targets.size();
+                result_.validatedOwners = validated.owners.size();
+                result_.validatedDistinctSerials = validated.serials.size();
+                result_.confirmationCandidates = result_.candidates;
+                Score(result_.confirmationCandidates);
+                if (memory_.AddressSpaceGeneration() != generation_)
+                {
+                    result_.status = "address-space-changed";
+                    return;
+                }
                 const auto boundary = objects_.RefreshObjectCount();
+                result_.boundaryStatus = boundary.reason;
+                result_.boundarySlots = boundary.count;
                 if (memory_.AddressSpaceGeneration() != generation_)
                     result_.status = "address-space-changed";
                 else if (!boundary.valid)
@@ -413,8 +563,13 @@ namespace nextdumper::reflection
                     result_.status = "object-store-changed-or-unreadable";
                     ++result_.skipped["object-boundary:" + boundary.reason];
                 }
-                else if (targets.size() < Limits::kMinValidatedTargets ||
-                         serials.size() < Limits::kMinValidatedTargets || owners.size() < Limits::kMinOwners)
+                else if (std::any_of(result_.confirmationCandidates.begin(), result_.confirmationCandidates.end(),
+                                     [selected](const auto &candidate)
+                                     { return candidate.offset != selected && Qualifies(candidate); }))
+                    result_.status = "ambiguous-offsets";
+                else if (result_.validatedTargets < Limits::kMinValidatedTargets ||
+                         result_.validatedDistinctSerials < Limits::kMinValidatedTargets ||
+                         result_.validatedOwners < Limits::kMinOwners)
                     result_.status = "insufficient-confirmed-targets";
                 else
                 {
@@ -425,13 +580,16 @@ namespace nextdumper::reflection
 
             memory::IMemorySource &memory_;
             const binding::RuntimeBinding &binding_;
+            int32_t nameSize_ = 0;
             uint64_t generation_ = 0;
             memory::CaptureMemorySource capture_;
             ue::ObjectModelReader objects_;
             RuntimeFieldPlanner fields_;
             binding::ObjectSerialEvidence result_;
-            std::map<std::pair<int32_t, int32_t>, std::set<uintptr_t>> seenPairs_;
+            Coverage stable_;
+            std::map<int32_t, std::set<uintptr_t>> targetOwners_;
             std::vector<ReferenceSample> samples_;
+            std::vector<binding::ObjectSerialSample> unmatched_;
             std::vector<binding::ObjectSerialSample> rejected_;
         };
     } // namespace

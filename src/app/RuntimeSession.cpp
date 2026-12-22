@@ -1467,11 +1467,18 @@ namespace nextdumper::app
         {
             serialBinding.objectSerialEvidence = reflection::DiscoverObjectSerial(
                 *memory_, context_.Binding(), context_.Schema(), reflection_);
-            if (serialBinding.objectSerialEvidence.status == "validated")
-                serialBinding.objects.itemSerialOffset = serialBinding.objectSerialEvidence.selectedOffset;
+            auto &evidence = serialBinding.objectSerialEvidence;
+            if (profileHooksValid && profileExecutionState->failed && evidence.status == "validated")
+            {
+                evidence.status = "profile-decoder-failed";
+                evidence.selectedOffset = -1;
+            }
+            else if (evidence.status == "validated")
+                serialBinding.objects.itemSerialOffset = evidence.selectedOffset;
         }
         catch (const std::exception &error)
         {
+            serialBinding.objectSerialEvidence = {};
             serialBinding.objectSerialEvidence.status = "analysis-failed";
             Note(RuntimeLogLevel::Warning, "object_serial_discovery failed: " + std::string(error.what()));
         }
@@ -1483,16 +1490,39 @@ namespace nextdumper::app
                                         " object_slots=" + std::to_string(serial.objectSlots) +
                                         " scanned_slots=" + std::to_string(serial.scannedSlots) +
                                         " reference_reads=" + std::to_string(serial.referenceReads) +
+                                        " reference_owner_slots=" + std::to_string(serial.referenceOwnerSlots) +
+                                        " reference_classes=" + std::to_string(serial.referenceClasses) +
                                         " non_null_references=" + std::to_string(serial.nonNullReferences) +
                                         " stable_targets=" + std::to_string(serial.stableTargets) +
+                                        " stable_owners=" + std::to_string(serial.stableOwners) +
+                                        " stable_distinct_serials=" + std::to_string(serial.stableDistinctSerials) +
+                                        " unmatched_samples=" + std::to_string(serial.unmatchedSamples) +
+                                        " matching_samples=" + std::to_string(serial.matchingSamples) +
+                                        " matching_targets=" + std::to_string(serial.matchingTargets) +
+                                        " matching_owners=" + std::to_string(serial.matchingOwners) +
+                                        " matching_distinct_serials=" + std::to_string(serial.matchingDistinctSerials) +
+                                        " confirmation_offset=" + std::to_string(serial.confirmationOffset) +
+                                        " confirmation_reads=" + std::to_string(serial.confirmationReads) +
                                         " validated_targets=" + std::to_string(serial.validatedTargets) +
+                                        " validated_owners=" + std::to_string(serial.validatedOwners) +
+                                        " validated_distinct_serials=" + std::to_string(serial.validatedDistinctSerials) +
+                                        " generation_status=" + serial.generationStatus +
+                                        " generation_before=" + std::to_string(serial.generationBefore) +
+                                        " generation_after=" + std::to_string(serial.generationAfter) +
+                                        " boundary_status=" + serial.boundaryStatus +
+                                        " boundary_slots=" + std::to_string(serial.boundarySlots) +
                                         " item_bytes=" + std::to_string(serial.itemBytes) +
                                         " full_records=external_runtime/object_identity/analysis");
-        for (const auto &candidate : serial.candidates)
-            Note(RuntimeLogLevel::Debug, "object_serial_candidate offset=" + std::to_string(candidate.offset) +
-                                             " targets=" + std::to_string(candidate.targets) +
-                                             " distinct_serials=" + std::to_string(candidate.distinctSerials) +
-                                             " owners=" + std::to_string(candidate.owners));
+        const auto logCandidates = [&](const auto &candidates, const char *phase)
+        {
+            for (const auto &candidate : candidates)
+                Note(RuntimeLogLevel::Debug, "object_serial_candidate offset=" + std::to_string(candidate.offset) +
+                                                 " targets=" + std::to_string(candidate.targets) +
+                                                 " distinct_serials=" + std::to_string(candidate.distinctSerials) +
+                                                 " owners=" + std::to_string(candidate.owners) + " phase=" + phase);
+        };
+        logCandidates(serial.candidates, "discovery");
+        logCandidates(serial.confirmationCandidates, "confirmation");
         for (const auto &[reason, count] : serial.skipped)
             Note(RuntimeLogLevel::Debug, "object_serial_skipped reason=" + reason + " count=" + std::to_string(count));
         for (const auto &sample : serial.samples)
@@ -1504,6 +1534,7 @@ namespace nextdumper::app
                                              " reference=" + Hex(sample.reference) + " target=" + Hex(sample.target) +
                                              " item=" + Hex(sample.item) + " index=" + std::to_string(sample.targetIndex) +
                                              " serial=" + std::to_string(sample.serial) + " status=" + sample.status +
+                                             " phase=" + (sample.confirmation ? "confirmation" : "discovery") +
                                              " matches=[" + matches + "]");
         }
         if (profileHooksValid && profileExecutionState->failed)

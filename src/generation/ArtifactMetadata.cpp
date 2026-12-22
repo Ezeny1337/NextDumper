@@ -25,6 +25,20 @@ namespace nextdumper::generation::detail
 
     namespace
     {
+        void WriteSerialCandidatesJson(std::ostream &stream, const std::vector<binding::ObjectSerialCandidate> &candidates)
+        {
+            stream << '[';
+            for (size_t index = 0; index < candidates.size(); ++index)
+            {
+                if (index)
+                    stream << ',';
+                const auto &candidate = candidates[index];
+                stream << "{\"offset\":" << candidate.offset << ",\"targets\":" << candidate.targets
+                       << ",\"distinct_serials\":" << candidate.distinctSerials << ",\"owners\":" << candidate.owners << '}';
+            }
+            stream << ']';
+        }
+
         void WriteObjectSerialEvidenceJson(std::ostream &stream, const binding::ObjectSerialEvidence &evidence)
         {
             using Limits = binding::ObjectSerialDiscoveryLimits;
@@ -33,17 +47,44 @@ namespace nextdumper::generation::detail
                    << ",\"object_slots\":" << evidence.objectSlots << ",\"scanned_slots\":" << evidence.scannedSlots
                    << ",\"scan_complete\":" << (evidence.scanComplete ? "true" : "false")
                    << ",\"reference_reads\":" << evidence.referenceReads
+                   << ",\"reference_owner_slots\":" << evidence.referenceOwnerSlots
+                   << ",\"reference_classes\":" << evidence.referenceClasses
                    << ",\"non_null_references\":" << evidence.nonNullReferences
                    << ",\"stable_targets\":" << evidence.stableTargets
+                   << ",\"stable_owners\":" << evidence.stableOwners
+                   << ",\"stable_distinct_serials\":" << evidence.stableDistinctSerials
+                   << ",\"unmatched_samples\":" << evidence.unmatchedSamples
+                   << ",\"matching_samples\":" << evidence.matchingSamples
+                   << ",\"matching_targets\":" << evidence.matchingTargets
+                   << ",\"matching_owners\":" << evidence.matchingOwners
+                   << ",\"matching_distinct_serials\":" << evidence.matchingDistinctSerials
+                   << ",\"confirmation_offset\":" << evidence.confirmationOffset
+                   << ",\"confirmation_reads\":" << evidence.confirmationReads
                    << ",\"validated_targets\":" << evidence.validatedTargets
+                   << ",\"validated_owners\":" << evidence.validatedOwners
+                   << ",\"validated_distinct_serials\":" << evidence.validatedDistinctSerials
+                   << ",\"generation_before\":" << evidence.generationBefore
+                   << ",\"generation_after\":" << evidence.generationAfter
+                   << ",\"generation_status\":\"" << EscapeJson(evidence.generationStatus) << '"'
+                   << ",\"boundary_status\":\"" << EscapeJson(evidence.boundaryStatus) << '"'
+                   << ",\"boundary_slots\":" << evidence.boundarySlots
                    << ",\"item_bytes\":" << evidence.itemBytes
                    << ",\"max_windows\":" << Limits::kMaxWindows
                    << ",\"max_reference_reads\":" << Limits::kMaxReferenceReads
+                   << ",\"max_reference_reads_per_class\":" << Limits::kMaxReferenceReadsPerClass
                    << ",\"max_owners_per_class\":" << Limits::kMaxOwnersPerClass
+                   << ",\"owner_budget_scope\":\"matching-owners\""
                    << ",\"max_target_samples\":" << Limits::kMaxTargetSamples
+                   << ",\"max_samples_per_owner\":" << Limits::kMaxSamplesPerOwner
+                   << ",\"max_samples_per_target\":" << Limits::kMaxSamplesPerTarget
+                   << ",\"max_diagnostic_samples\":" << Limits::kMaxDiagnosticSamples
+                   << ",\"max_unmatched_diagnostic_samples\":" << Limits::kMaxUnmatchedDiagnosticSamples
+                   << ",\"max_rejected_diagnostic_samples\":" << Limits::kMaxRejectedDiagnosticSamples
                    << ",\"max_item_bytes\":" << Limits::kMaxItemBytes
                    << ",\"min_discovery_targets\":" << Limits::kMinDiscoveryTargets
+                   << ",\"min_discovery_distinct_serials\":" << Limits::kMinDiscoveryTargets
                    << ",\"min_validated_targets\":" << Limits::kMinValidatedTargets
+                   << ",\"min_validated_distinct_serials\":" << Limits::kMinValidatedTargets
                    << ",\"min_owners\":" << Limits::kMinOwners << ",\"skipped\":{";
             bool first = true;
             for (const auto &[reason, count] : evidence.skipped)
@@ -53,16 +94,11 @@ namespace nextdumper::generation::detail
                 first = false;
                 stream << '"' << EscapeJson(reason) << "\":" << count;
             }
-            stream << "},\"candidates\":[";
-            for (size_t index = 0; index < evidence.candidates.size(); ++index)
-            {
-                if (index)
-                    stream << ',';
-                const auto &candidate = evidence.candidates[index];
-                stream << "{\"offset\":" << candidate.offset << ",\"targets\":" << candidate.targets
-                       << ",\"distinct_serials\":" << candidate.distinctSerials << ",\"owners\":" << candidate.owners << '}';
-            }
-            stream << "],\"samples\":[";
+            stream << "},\"candidates\":";
+            WriteSerialCandidatesJson(stream, evidence.candidates);
+            stream << ",\"confirmation_candidates\":";
+            WriteSerialCandidatesJson(stream, evidence.confirmationCandidates);
+            stream << ",\"samples\":[";
             for (size_t index = 0; index < evidence.samples.size(); ++index)
             {
                 if (index)
@@ -72,6 +108,7 @@ namespace nextdumper::generation::detail
                        << "\",\"target\":\"" << Hex(sample.target) << "\",\"item\":\"" << Hex(sample.item)
                        << "\",\"target_index\":" << sample.targetIndex << ",\"serial\":" << sample.serial
                        << ",\"status\":\"" << EscapeJson(sample.status) << '"'
+                       << ",\"phase\":\"" << (sample.confirmation ? "confirmation" : "discovery") << '"'
                        << ",\"path\":\"" << EscapeJson(sample.path) << "\",\"matching_offsets\":[";
                 for (size_t at = 0; at < sample.matchingOffsets.size(); ++at)
                 {
