@@ -201,6 +201,7 @@ namespace nextdumper::ue::schema_probe
             bool outlineNumber = false;
             FNameDisplayLayout displayLayout = FNameDisplayLayout::None;
             int32_t comparisonHits = 0;
+            int32_t nameIndexAliasHits = 0;
             int32_t displayHits = 0;
             int32_t displayConsistentHits = 0;
             int32_t displayMismatchHits = 0;
@@ -332,6 +333,8 @@ namespace nextdumper::ue::schema_probe
                 if (!memory_.Read(*address, rawComparisonIndex))
                     continue;
                 rawComparisonIndex = binding_.decode.nameIndex(rawComparisonIndex, *address);
+                if (rawComparisonIndex == index)
+                    ++candidate.nameIndexAliasHits;
                 const auto comparisonName = candidateNames.ReadName(rawComparisonIndex);
                 std::optional<uint32_t> comparisonNumber;
                 if (candidate.outlineNumber)
@@ -399,6 +402,13 @@ namespace nextdumper::ue::schema_probe
                 continue;
             if (candidate.numberIndexHits * 2 > static_cast<int32_t>(samples.size()))
                 continue;
+            if (candidate.comparisonHits >= 8 && candidate.nameIndexAliasHits * 2 >= candidate.comparisonHits)
+            {
+                report.evidence.push_back("UObject::Name candidate rejected; name_index_matches_internal_index=" +
+                                          std::to_string(candidate.nameIndexAliasHits) +
+                                          " comparison_hits=" + std::to_string(candidate.comparisonHits));
+                continue;
+            }
             if (candidate.outlineNumber && candidate.outlinedNumberHits < 2)
                 continue;
             if (candidate.comparisonHits < 8 || candidate.uniqueNames < 8)
@@ -481,6 +491,7 @@ namespace nextdumper::ue::schema_probe
                                   " display_layout=" +
                                   std::to_string(static_cast<int>(schema.features.fnameDisplayLayout)) +
                                   " comparison_hits=" + std::to_string(selectedFName.comparisonHits) +
+                                  " name_index_aliases=" + std::to_string(selectedFName.nameIndexAliasHits) +
                                   " display_hits=" + std::to_string(selectedFName.displayHits) +
                                   " display_consistent=" + std::to_string(selectedFName.displayConsistentHits) +
                                   " display_mismatch=" + std::to_string(selectedFName.displayMismatchHits) +
@@ -935,6 +946,42 @@ namespace nextdumper::ue::schema_probe
         {
             report.failures.push_back("UObject::Flags was not resolved");
             return false;
+        }
+
+        const std::array<KnownFieldSpan, 6> resolvedFields = {{
+            {schema.uobject.vtable, static_cast<int32_t>(sizeof(uintptr_t))},
+            {schema.uobject.flags, static_cast<int32_t>(sizeof(int32_t))},
+            {schema.uobject.internalIndex, static_cast<int32_t>(sizeof(int32_t))},
+            {schema.uobject.classPointer, static_cast<int32_t>(sizeof(uintptr_t))},
+            {schema.uobject.name, schema.fname.size},
+            {schema.uobject.outer, static_cast<int32_t>(sizeof(uintptr_t))},
+        }};
+        for (size_t left = 0; left < resolvedFields.size(); ++left)
+        {
+            const auto &a = resolvedFields[left];
+            if (a.offset < 0 || a.size <= 0 || a.offset > INT32_MAX - a.size)
+            {
+                report.failures.push_back("UObject field span is invalid; field_index=" + std::to_string(left));
+                return false;
+            }
+            for (size_t right = left + 1; right < resolvedFields.size(); ++right)
+            {
+                const auto &b = resolvedFields[right];
+                if (b.offset < 0 || b.size <= 0 || b.offset > INT32_MAX - b.size)
+                {
+                    report.failures.push_back("UObject field span is invalid; field_index=" + std::to_string(right));
+                    return false;
+                }
+                if (a.offset < b.offset + b.size && b.offset < a.offset + a.size)
+                {
+                    report.ambiguous = true;
+                    report.failures.push_back("UObject field spans overlap; first_offset=" + std::to_string(a.offset) +
+                                              " first_size=" + std::to_string(a.size) +
+                                              " second_offset=" + std::to_string(b.offset) +
+                                              " second_size=" + std::to_string(b.size));
+                    return false;
+                }
+            }
         }
 
         report.evidence.push_back("resolved UObject::InternalIndex and UObject::Class bootstrap fields");
