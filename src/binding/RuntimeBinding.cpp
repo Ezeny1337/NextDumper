@@ -31,10 +31,11 @@ namespace nextdumper::binding
             if (!chunkFieldsValidated)
             {
                 const int64_t expectedMaxElements = int64_t{objectsOffset} + 2 * sizeof(uintptr_t);
+                const int64_t int32Size = static_cast<int64_t>(sizeof(int32_t));
                 return maxElementsOffset == expectedMaxElements &&
-                       numElementsOffset == expectedMaxElements + sizeof(int32_t) &&
-                       maxChunksOffset == expectedMaxElements + 2 * sizeof(int32_t) &&
-                       numChunksOffset == expectedMaxElements + 3 * sizeof(int32_t);
+                       numElementsOffset == expectedMaxElements + int32Size &&
+                       maxChunksOffset == expectedMaxElements + 2 * int32Size &&
+                       numChunksOffset == expectedMaxElements + 3 * int32Size;
             }
             return true;
         }
