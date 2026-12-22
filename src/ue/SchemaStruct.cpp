@@ -2,6 +2,9 @@
 
 #include <array>
 #include <cstring>
+#include <set>
+#include <unordered_set>
+#include <vector>
 
 #include "nextdumper/common/Hex.hpp"
 
@@ -145,13 +148,201 @@ namespace nextdumper::ue::schema_probe
             return false;
         }
 
-        // Children/ChildProperties 在下一阶段通过链式语义解析
-        // StructBaseChain 是 4.22+ 的条件基类，没有独立运行时 witness 时保持 Unknown
         schema.ustruct.children = -1;
         schema.ustruct.childProperties = -1;
         schema.ustruct.structBaseChain = -1;
         schema.ustruct.structBaseChainState = SchemaCapabilityState::Unknown;
-        report.evidence.push_back("UStruct::StructBaseChain remains unknown without an independent runtime witness");
+
+        ObjectModelReader model(memory_, binding_, schema);
+        if (!model.Initialize())
+        {
+            report.evidence.push_back("UStruct::StructBaseChain remains unknown; object model initialization failed");
+            schema.validation.structs = true;
+            report.evidence.push_back(schema.features.useFProperty ? "FProperty struct schema selected" : "UProperty struct schema selected");
+            return true;
+        }
+        struct BaseChainSample
+        {
+            uintptr_t address = 0;
+            std::string name;
+            std::vector<uintptr_t> chain;
+        };
+        std::vector<BaseChainSample> chainSamples;
+        std::unordered_set<uintptr_t> uniqueStructs;
+        for (const std::string &name : {names_.structClass, names_.classClass, std::string("ScriptStruct"),
+                                        names_.guidStruct, names_.colorStruct, names_.vectorStruct})
+        {
+            const auto object = FindObjectByName(schema, name);
+            if (!object || !uniqueStructs.insert(*object).second)
+                continue;
+            BaseChainSample sample;
+            sample.address = *object;
+            sample.name = name;
+            std::unordered_set<uintptr_t> visited;
+            uintptr_t current = *object;
+            bool completeChain = true;
+            for (size_t depth = 0; current != 0 && depth < 64; ++depth)
+            {
+                if (!visited.insert(current).second)
+                {
+                    completeChain = false;
+                    break;
+                }
+                sample.chain.push_back(current);
+                const auto superAddress = Add(current, schema.ustruct.superStruct);
+                uintptr_t super = 0;
+                if (!superAddress || !memory_.ReadFreshBytes(*superAddress, &super, sizeof(super)).Ok())
+                {
+                    completeChain = false;
+                    break;
+                }
+                if (super != 0 && !model.Name(super))
+                {
+                    completeChain = false;
+                    break;
+                }
+                current = super;
+                if (current == 0)
+                    break;
+                if (depth == 63)
+                    completeChain = false;
+            }
+            if (completeChain && sample.chain.size() >= 2)
+                chainSamples.push_back(std::move(sample));
+        }
+        size_t runtimeSamples = 0;
+        for (const auto &object : session_.Objects(schema))
+        {
+            if (runtimeSamples >= 32)
+                break;
+            if ((object.className != "Class" && object.className != "ScriptStruct") ||
+                (object.flags & kRFIncompleteLoad) != 0 || !uniqueStructs.insert(object.address).second)
+                continue;
+            BaseChainSample sample;
+            sample.address = object.address;
+            sample.name = object.name;
+            std::unordered_set<uintptr_t> visited;
+            uintptr_t current = object.address;
+            bool completeChain = true;
+            for (size_t depth = 0; current != 0 && depth < 64; ++depth)
+            {
+                if (!visited.insert(current).second)
+                {
+                    completeChain = false;
+                    break;
+                }
+                sample.chain.push_back(current);
+                const auto superAddress = Add(current, schema.ustruct.superStruct);
+                uintptr_t super = 0;
+                if (!superAddress || !memory_.ReadFreshBytes(*superAddress, &super, sizeof(super)).Ok())
+                {
+                    completeChain = false;
+                    break;
+                }
+                if (super != 0 && !model.Name(super))
+                {
+                    completeChain = false;
+                    break;
+                }
+                current = super;
+                if (current == 0)
+                    break;
+                if (depth == 63)
+                    completeChain = false;
+            }
+            if (completeChain && sample.chain.size() >= 2)
+            {
+                chainSamples.push_back(std::move(sample));
+                ++runtimeSamples;
+            }
+        }
+
+        const uint64_t baseChainGeneration = memory_.AddressSpaceGeneration();
+        std::vector<std::pair<int32_t, std::set<size_t>>> matchingOffsets;
+        const int32_t pointerWidth = static_cast<int32_t>(sizeof(uintptr_t));
+        const int32_t beginOffset = schema.uobject.outer >= 0 && schema.uobject.outer <= INT32_MAX - pointerWidth
+                                        ? schema.uobject.outer + pointerWidth
+                                        : -1;
+        const int32_t endExclusive = schema.ustruct.superStruct;
+        for (int32_t offset = beginOffset; offset >= 0 &&
+                                           offset <= std::min(0x100 - pointerWidth - static_cast<int32_t>(sizeof(int32_t)),
+                                                              endExclusive - pointerWidth - static_cast<int32_t>(sizeof(int32_t)));
+             offset += pointerWidth)
+        {
+            std::set<size_t> matchedSamples;
+            for (size_t sampleIndex = 0; sampleIndex < chainSamples.size(); ++sampleIndex)
+            {
+                const BaseChainSample &sample = chainSamples[sampleIndex];
+                const auto arrayAddress = Add(sample.address, offset);
+                const auto countAddress = Add(sample.address, offset + pointerWidth);
+                uintptr_t array = 0;
+                int32_t count = -1;
+                if (!arrayAddress || !countAddress ||
+                    !memory_.ReadFreshBytes(*arrayAddress, &array, sizeof(array)).Ok() ||
+                    !memory_.ReadFreshBytes(*countAddress, &count, sizeof(count)).Ok() ||
+                    count != static_cast<int32_t>(sample.chain.size() - 1) || array == 0)
+                    continue;
+                bool matches = true;
+                for (size_t index = 0; index < sample.chain.size(); ++index)
+                {
+                    const size_t reverseIndex = sample.chain.size() - index - 1;
+                    const uintptr_t base = sample.chain[reverseIndex];
+                    if (base > UINTPTR_MAX - static_cast<uintptr_t>(offset))
+                    {
+                        matches = false;
+                        break;
+                    }
+                    const uintptr_t expected = base + static_cast<uintptr_t>(offset);
+                    if (index > UINTPTR_MAX / static_cast<size_t>(pointerWidth) ||
+                        array > UINTPTR_MAX - index * static_cast<size_t>(pointerWidth))
+                    {
+                        matches = false;
+                        break;
+                    }
+                    uintptr_t observed = 0;
+                    const uintptr_t slot = array + index * static_cast<size_t>(pointerWidth);
+                    if (!memory_.ReadFreshBytes(slot, &observed, sizeof(observed)).Ok() || observed != expected)
+                    {
+                        matches = false;
+                        break;
+                    }
+                }
+                if (matches)
+                {
+                    uintptr_t arrayAfter = 0;
+                    int32_t countAfter = -1;
+                    if (!memory_.ReadFreshBytes(*arrayAddress, &arrayAfter, sizeof(arrayAfter)).Ok() ||
+                        !memory_.ReadFreshBytes(*countAddress, &countAfter, sizeof(countAfter)).Ok() ||
+                        arrayAfter != array || countAfter != count)
+                        matches = false;
+                }
+                if (matches)
+                    matchedSamples.insert(sampleIndex);
+            }
+            if (!matchedSamples.empty())
+                matchingOffsets.emplace_back(offset, std::move(matchedSamples));
+        }
+        if (memory_.AddressSpaceGeneration() == baseChainGeneration && matchingOffsets.size() == 1)
+        {
+            const auto &[offset, matches] = matchingOffsets.front();
+            std::set<size_t> depths;
+            for (const size_t sampleIndex : matches)
+                depths.insert(chainSamples[sampleIndex].chain.size());
+            schema.ustruct.structBaseChain = offset;
+            schema.ustruct.structBaseChainState = matches.size() >= 2 && depths.size() >= 2
+                                                      ? SchemaCapabilityState::Validated
+                                                      : SchemaCapabilityState::Observed;
+            report.evidence.push_back("UStruct::StructBaseChain candidate offset=" + std::to_string(offset) +
+                                      " matching_owners=" + std::to_string(matches.size()) +
+                                      " distinct_depths=" + std::to_string(depths.size()) +
+                                      " state=" + SchemaCapabilityStateName(schema.ustruct.structBaseChainState));
+        }
+        else
+            report.evidence.push_back("UStruct::StructBaseChain remains unknown; matching_offsets=" +
+                                      std::to_string(matchingOffsets.size()) +
+                                      " chain_samples=" + std::to_string(chainSamples.size()) +
+                                      " address_space_changed=" +
+                                      std::to_string(memory_.AddressSpaceGeneration() != baseChainGeneration));
         schema.validation.structs = true;
         report.evidence.push_back(schema.features.useFProperty ? "FProperty struct schema selected" : "UProperty struct schema selected");
         return true;
