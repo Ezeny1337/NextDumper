@@ -817,7 +817,7 @@ namespace nextdumper::generation::detail
                                 {"Name", schema_.uobject.name},
                                 {"Outer", schema_.uobject.outer}});
         writeLayout("UField", {{"Next", schema_.ufield.next}});
-        if (schema_.family == ::nextdumper::ue::EngineFamily::UE5FProperty)
+        if (schema_.features.useFProperty)
         {
             writeLayout("FField", {{"VTable", schema_.ffield.vtable},
                                    {"Class", schema_.ffield.classPointer},

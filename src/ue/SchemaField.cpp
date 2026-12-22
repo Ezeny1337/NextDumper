@@ -198,8 +198,33 @@ namespace nextdumper::ue::schema_probe
         size_t chainedRoots = 0;
         size_t classMatches = 0;
         size_t ownerMatches = 0;
+        size_t candidateProbes = 0;
+        constexpr size_t kMaxFFieldCandidateProbes = 65536;
+        struct FieldCandidate
+        {
+            int32_t properties = -1;
+            int32_t fieldClass = -1;
+            int32_t owner = -1;
+            int32_t next = -1;
+            int32_t name = -1;
+            int32_t className = -1;
+            int32_t classId = -1;
+            int32_t classCastFlags = -1;
+            int32_t classFlags = -1;
+            int32_t classSuper = -1;
 
-        for (int32_t propertiesOffset = 0x20; propertiesOffset <= 0x100; propertiesOffset += 4)
+            [[nodiscard]] bool operator==(const FieldCandidate &other) const = default;
+        };
+        std::vector<FieldCandidate> accepted;
+
+        const int32_t rootBegin = schema.ustruct.superStruct + pointerSize;
+        const int32_t rootEnd = schema.ustruct.propertiesSizeOffset - pointerSize;
+        if (schema.ustruct.superStruct < 0 || schema.ustruct.propertiesSizeOffset <= rootBegin)
+        {
+            report.failures.push_back("FField root search is not bounded by the validated UStruct header");
+            return false;
+        }
+        for (int32_t propertiesOffset = rootBegin; propertiesOffset <= rootEnd; propertiesOffset += pointerSize)
         {
             uintptr_t firstField = 0;
             const auto rootAddress = Add(*guid, propertiesOffset);
@@ -217,7 +242,8 @@ namespace nextdumper::ue::schema_probe
                 // 各字段的语义关系不要求保留 stock 声明顺序或相对位置
                 for (int32_t nextOffset = pointerSize; nextOffset <= kMaxFieldOffset; nextOffset += pointerSize)
                 {
-                    if (overlaps(nextOffset, pointerSize, nameOffset, fnameSize))
+                    if (nextOffset + pointerSize > nameOffset ||
+                        overlaps(nextOffset, pointerSize, nameOffset, fnameSize))
                         continue;
                     std::array<uintptr_t, 4> fields{};
                     std::array<bool, 4> seenNames{};
@@ -280,6 +306,13 @@ namespace nextdumper::ue::schema_probe
 
                             for (int32_t ownerOffset = pointerSize; ownerOffset <= kMaxFieldOffset; ownerOffset += pointerSize)
                             {
+                                if (++candidateProbes > kMaxFFieldCandidateProbes)
+                                {
+                                    report.searchComplete = false;
+                                    report.evidence.push_back("FField candidate search stopped at its bounded probe limit");
+                                    report.failures.push_back("FField candidate evidence is incomplete");
+                                    return false;
+                                }
                                 if (overlaps(ownerOffset, ownerStorageSize, nameOffset, fnameSize) ||
                                     overlaps(ownerOffset, ownerStorageSize, nextOffset, pointerSize) ||
                                     overlaps(ownerOffset, ownerStorageSize, classOffset, pointerSize))
@@ -348,32 +381,57 @@ namespace nextdumper::ue::schema_probe
                                 if (classTailHits != fields.size())
                                     continue;
 
-                                schema.ustruct.childProperties = propertiesOffset;
-                                schema.ffield.classPointer = classOffset;
-                                schema.ffield.owner = ownerOffset;
-                                schema.ffield.next = nextOffset;
-                                schema.ffield.name = nameOffset;
-                                schema.ffieldClass.name = classNameOffset;
-                                schema.ffieldClass.id = candidateId;
-                                schema.ffieldClass.castFlags = candidateCastFlags;
-                                schema.ffieldClass.classFlags = candidateClassFlags;
-                                schema.ffieldClass.superClass = candidateSuperClass;
-                                schema.validation.fields = true;
-                                report.evidence.push_back("resolved FField chain from CoreUObject.Guid properties; child_properties=" +
-                                                          std::to_string(propertiesOffset) + " class=" + std::to_string(classOffset) +
-                                                          " owner=" + std::to_string(ownerOffset) + " next=" + std::to_string(nextOffset) +
-                                                          " name=" + std::to_string(nameOffset) + " class_name=" +
-                                                          std::to_string(classNameOffset) + "; four names, classes and owners validated");
-                                report.versionEvidence.push_back({"f-field-owner-encoding",
-                                                                  taggedOwner ? "tagged-pointer" : "explicit-discriminator",
-                                                                  VersionEvidenceStrength::Strong,
-                                                                  "observed from FField owner storage and discriminator semantics"});
-                                return true;
+                                const FieldCandidate candidate{propertiesOffset, classOffset, ownerOffset, nextOffset,
+                                                               nameOffset, classNameOffset, candidateId, candidateCastFlags,
+                                                               candidateClassFlags, candidateSuperClass};
+                                if (std::find(accepted.begin(), accepted.end(), candidate) == accepted.end())
+                                {
+                                    accepted.push_back(candidate);
+                                    if (accepted.size() > 64)
+                                    {
+                                        report.searchComplete = false;
+                                        report.failures.push_back("FField candidate set exceeded its bounded limit");
+                                        return false;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+        if (accepted.size() == 1)
+        {
+            const FieldCandidate &candidate = accepted.front();
+            schema.ustruct.childProperties = candidate.properties;
+            schema.ffield.classPointer = candidate.fieldClass;
+            schema.ffield.owner = candidate.owner;
+            schema.ffield.next = candidate.next;
+            schema.ffield.name = candidate.name;
+            schema.ffieldClass.name = candidate.className;
+            schema.ffieldClass.id = candidate.classId;
+            schema.ffieldClass.castFlags = candidate.classCastFlags;
+            schema.ffieldClass.classFlags = candidate.classFlags;
+            schema.ffieldClass.superClass = candidate.classSuper;
+            schema.validation.fields = true;
+            report.evidence.push_back("resolved unique FField chain from CoreUObject.Guid properties; child_properties=" +
+                                      std::to_string(candidate.properties) + " class=" + std::to_string(candidate.fieldClass) +
+                                      " owner=" + std::to_string(candidate.owner) + " next=" + std::to_string(candidate.next) +
+                                      " name=" + std::to_string(candidate.name) + " class_name=" +
+                                      std::to_string(candidate.className) + "; complete physical tuple validated");
+            report.versionEvidence.push_back({"f-field-owner-encoding",
+                                              taggedOwner ? "tagged-pointer" : "explicit-discriminator",
+                                              VersionEvidenceStrength::Strong,
+                                              "observed from FField owner storage and discriminator semantics"});
+            return true;
+        }
+        if (accepted.size() > 1)
+        {
+            report.ambiguous = true;
+            report.failures.push_back("UStruct::ChildProperties/FField layout has multiple non-equivalent complete candidates; candidates=" +
+                                      std::to_string(accepted.size()));
+            report.evidence.push_back("FField candidate search completed without selecting a physical tuple");
+            return false;
         }
         report.failures.push_back("UStruct::ChildProperties/FField chain was not resolved; pointer_width=" +
                                   std::to_string(pointerSize) + " owner_mask=" +
