@@ -431,8 +431,7 @@ namespace nextdumper::ue::schema_probe
         const auto fnameScore = [](const FNameLayoutCandidate &candidate)
         {
             return candidate.comparisonHits * 10 + candidate.uniqueNames * 5 +
-                   candidate.displayConsistentHits * 2 + candidate.nonZeroNumberHits * 2 +
-                   candidate.outlinedNumberHits * 8 +
+                   candidate.displayConsistentHits * 2 + candidate.outlinedNumberHits * 8 +
                    candidate.matchingOutlinedDisplayNumbers * 4;
         };
         const auto betterFNameEvidence = [](const FNameLayoutCandidate &left, const FNameLayoutCandidate &right)
@@ -443,8 +442,6 @@ namespace nextdumper::ue::schema_probe
                 return left.uniqueNames > right.uniqueNames;
             if (left.displayConsistentHits != right.displayConsistentHits)
                 return left.displayConsistentHits > right.displayConsistentHits;
-            if (left.nonZeroNumberHits != right.nonZeroNumberHits)
-                return left.nonZeroNumberHits > right.nonZeroNumberHits;
             if (left.matchingOutlinedDisplayNumbers != right.matchingOutlinedDisplayNumbers)
                 return left.matchingOutlinedDisplayNumbers > right.matchingOutlinedDisplayNumbers;
             return left.outlinedNumberHits > right.outlinedNumberHits;
@@ -457,7 +454,6 @@ namespace nextdumper::ue::schema_probe
         const auto sameFNameEvidence = [](const FNameLayoutCandidate &left, const FNameLayoutCandidate &right)
         {
             return left.comparisonHits == right.comparisonHits && left.displayConsistentHits == right.displayConsistentHits &&
-                   left.nonZeroNumberHits == right.nonZeroNumberHits &&
                    left.outlinedNumberHits == right.outlinedNumberHits &&
                    left.matchingOutlinedDisplayNumbers == right.matchingOutlinedDisplayNumbers &&
                    left.uniqueNames == right.uniqueNames;
