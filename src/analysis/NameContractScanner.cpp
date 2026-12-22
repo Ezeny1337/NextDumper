@@ -719,7 +719,8 @@ namespace nextdumper::analysis
                     ++recognition_.RejectedLengthShift;
                     return;
                 }
-                if (role.IdMask != 0 && static_cast<int32_t>(std::bit_width(role.IdMask)) != role.BlocksBit)
+                if (role.HeaderSite == 0 || !role.IndexOriginsMatch || role.IdMask == 0 ||
+                    role.IdMask != ((uint64_t{1} << role.BlocksBit) - 1))
                 {
                     ++recognition_.RejectedIdMask;
                     return;
@@ -951,7 +952,8 @@ namespace nextdumper::analysis
                     return;
                 }
                 ProcessDataFlow(instruction, site);
-                if (instruction.Kind == InstructionKind::ConditionalBranch || instruction.Kind == InstructionKind::TestBit)
+                if (instruction.Kind == InstructionKind::ConditionalBranch ||
+                    (instruction.Kind == InstructionKind::TestBit && instruction.bBranchesOnTest))
                     InvalidatePathValues();
                 // 本次访问使用旧基址与有效偏移；写回后不能继续沿用旧基址角色
                 if (instruction.bWritesBackBase)
@@ -1346,11 +1348,12 @@ namespace nextdumper::analysis
                         instruction.BitWidth >= 8 && instruction.BitWidth <= 24)
                     {
                         Role role;
-                        role.Kind = RoleKind::ArrayWithin;
+                        role.Kind = RoleKind::EntryIndex;
                         role.InputId = base.InputId;
                         SetIndexWidth(role, base, instruction.OperandWidth);
                         role.BlocksBit = instruction.BitWidth;
                         role.IdMask = SingleBitMask(instruction.BitWidth);
+                        role.Shift = 0;
                         role.EntryIndexSite = site;
                         Assign(instruction.Dest, role);
                         return;
@@ -1413,7 +1416,7 @@ namespace nextdumper::analysis
                         if (bits >= 8 && bits <= 24)
                         {
                             Role role;
-                            role.Kind = RoleKind::ArrayWithin;
+                            role.Kind = RoleKind::EntryIndex;
                             role.InputId = base.InputId;
                             SetIndexWidth(role, base, instruction.OperandWidth);
                             role.BlocksBit = static_cast<int32_t>(bits);
@@ -1430,14 +1433,14 @@ namespace nextdumper::analysis
                 case InstructionKind::TestBit:
                 {
                     const Role base = CopyRole(instruction.Base);
-                    if (base.Kind == RoleKind::Header && instruction.Bit == 0)
+                    if (base.Kind == RoleKind::Header && instruction.Bit < 16)
                     {
                         Role role = base;
-                        role.WideMask = 1;
+                        role.WideMask = static_cast<uint16_t>(uint16_t{1} << instruction.Bit);
                         role.TestSite = site;
                         if (role.EntryReg >= 0 && static_cast<size_t>(role.EntryReg) < roles_.size())
                         {
-                            roles_[static_cast<size_t>(role.EntryReg)].WideMask = 1;
+                            roles_[static_cast<size_t>(role.EntryReg)].WideMask = role.WideMask;
                             roles_[static_cast<size_t>(role.EntryReg)].TestSite = site;
                         }
                         Assign(instruction.Base, role);

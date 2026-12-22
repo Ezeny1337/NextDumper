@@ -313,6 +313,25 @@ namespace nextdumper::analysis
                 const int base = static_cast<int>((word >> 16) & 0xFu);
                 const int dest = static_cast<int>((word >> 12) & 0xFu);
 
+                if (opcode == 0x8u && immediate && (word & 0x00100000u) != 0 && dest == 0)
+                {
+                    uint32_t mask = 0;
+                    DecodeArmModifiedImmediate(word, mask);
+                    if (std::has_single_bit(mask))
+                    {
+                        out.Kind = InstructionKind::TestBit;
+                        out.Base = base;
+                        out.Bit = static_cast<uint8_t>(std::countr_zero(mask));
+                        out.BitWidth = 32;
+                    }
+                    else
+                    {
+                        out.Kind = InstructionKind::Other;
+                        out.Dest = -1;
+                    }
+                    return true;
+                }
+
                 // CMP/CMN/TST/TEQ 只写标志位
                 if (opcode >= 0x8u && opcode <= 0xBu)
                 {
@@ -1138,6 +1157,14 @@ namespace nextdumper::analysis
                 // Rd 为 PC 时这些编码是 CMP/CMN/TST/TEQ，只写标志位
                 if (dest == kArm32ProgramCounter)
                 {
+                    if (opcode == 0x0u && std::has_single_bit(value))
+                    {
+                        out.Kind = InstructionKind::TestBit;
+                        out.Base = base;
+                        out.Bit = static_cast<uint8_t>(std::countr_zero(value));
+                        out.BitWidth = 32;
+                        return true;
+                    }
                     out.Kind = InstructionKind::Other;
                     out.Dest = -1;
                     return true;

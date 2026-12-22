@@ -88,5 +88,6 @@ namespace nextdumper::analysis
         bool bAddressLike = false;
         bool bConditional = false;
         bool bSwitchesMode = false;
+        bool bBranchesOnTest = false;
     };
 } // namespace nextdumper::analysis

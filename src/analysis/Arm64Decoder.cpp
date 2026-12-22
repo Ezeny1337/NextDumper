@@ -161,6 +161,7 @@ namespace nextdumper::analysis
                     out.Base = Register(word & 31);
                     out.Bit = static_cast<uint8_t>(bit);
                     out.Value = address + static_cast<uint64_t>(Signed((word >> 5) & 0x3fff, 14) * 4);
+                    out.bBranchesOnTest = true;
                     return true;
                 }
                 if ((word & 0xff000010) == 0x54000000)
