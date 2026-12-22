@@ -44,12 +44,17 @@ namespace nextdumper::analysis
         {
             uintptr_t Address = 0;
             int Argument = -1;
+            int IndexArgument = -1;
             int64_t Offset = 0;
             int64_t ResultOffset = 0;
+            uint64_t Scalar = 0;
+            bool ScalarKnown = false;
+            uint8_t ArgumentShift = 0;
+            uint8_t IndexShift = 0;
             bool Dereference = false;
             bool PageBase = false;
 
-            [[nodiscard]] bool Known() const { return Address != 0 || Argument >= 0; }
+            [[nodiscard]] bool Known() const { return Address != 0 || Argument >= 0 || ScalarKnown; }
         };
 
         struct Role
@@ -61,6 +66,8 @@ namespace nextdumper::analysis
             uint8_t InputWidth = 0;
             uint8_t IndexViewWidth = 0;
             bool IndexOriginsMatch = false;
+            bool ScalarKnown = false;
+            uint64_t Scalar = 0;
             uintptr_t Global = 0;
             bool PageBase = false;
 
@@ -74,6 +81,7 @@ namespace nextdumper::analysis
             uint16_t WideMask = 0;
 
             uint8_t Shift = 0;
+            uint8_t AddressShift = 0;
             uint8_t Width = 0;
             uint64_t IdMask = 0;
 
@@ -158,7 +166,8 @@ namespace nextdumper::analysis
         // 按目标指针宽度读出一个指针值，避免在 64 位主机上把 4 字节槽读成 8 字节
         bool ReadPointerSized(const MemoryView &memory, uintptr_t address, uint8_t width, uintptr_t &value)
         {
-            if (width != 4 && width != 8)
+            if ((width != 4 && width != 8) || address > UINTPTR_MAX - (static_cast<uintptr_t>(width) - 1u) ||
+                !memory.IsReadable(address, width))
                 return false;
             if (width == 4)
             {
@@ -399,12 +408,21 @@ namespace nextdumper::analysis
                                       static_cast<uintptr_t>(pendingLowHalf_);
                         role.GlobalSite = site;
                         role.Value.Address = role.Global;
+                        role.ScalarKnown = true;
+                        role.Scalar = role.Global;
                         pendingLowRegister_ = -1;
                         Assign(instruction.Dest, role);
                         return;
                     }
                 }
-                Assign(instruction.Dest, InputRole());
+                Role role = InputRole();
+                if (!instruction.bComposes && instruction.OperandWidth == pointerWidth_)
+                {
+                    role.ScalarKnown = true;
+                    role.Scalar = instruction.Value;
+                    role.Value.Address = static_cast<uintptr_t>(instruction.Value);
+                }
+                Assign(instruction.Dest, role);
             }
 
             void UpdateArrayEntryAliases(const Role &entry)
@@ -419,14 +437,20 @@ namespace nextdumper::analysis
             // 槽中保存全局变量地址时返回该地址
             bool ReadSlotPointer(uintptr_t slotAddress, uintptr_t &value) const
             {
-                if (slotAddress == 0 || !ReadPointerSized(image_.Memory(), slotAddress, pointerWidth_, value))
+                if (pointerWidth_ != 4 && pointerWidth_ != 8)
+                    return false;
+                const uint64_t limit = pointerWidth_ == 4 ? UINT32_MAX : UINTPTR_MAX;
+                if (slotAddress == 0 || slotAddress > limit ||
+                    static_cast<uint64_t>(pointerWidth_ - 1) > limit - slotAddress ||
+                    !image_.Memory().IsReadable(slotAddress, pointerWidth_) ||
+                    !ReadPointerSized(image_.Memory(), slotAddress, pointerWidth_, value))
                     return false;
                 return value != 0 && image_.Memory().IsReadable(value, pointerWidth_);
             }
 
             bool MaterializePointer(const PointerValue &value, uintptr_t &address) const
             {
-                if (!value.Known() || value.Argument >= 0 || value.PageBase)
+                if (!value.Known() || value.Argument >= 0 || value.IndexArgument >= 0 || value.PageBase)
                     return false;
                 const uint64_t limit = pointerWidth_ == 4 ? UINT32_MAX : UINTPTR_MAX;
                 uint64_t resolved = 0;
@@ -435,7 +459,7 @@ namespace nextdumper::analysis
                 address = static_cast<uintptr_t>(resolved);
                 if (value.Dereference)
                 {
-                    if (!ReadPointerSized(image_.Memory(), address, pointerWidth_, address) ||
+                    if (!ReadPointerSized(image_.Memory(), address, pointerWidth_, address) || address == 0 ||
                         !AddOffsetU64(address, value.ResultOffset, resolved) || resolved > limit)
                         return false;
                     address = static_cast<uintptr_t>(resolved);
@@ -532,7 +556,7 @@ namespace nextdumper::analysis
                         (instruction.Kind == InstructionKind::Branch && instruction.Base == decoder->LinkRegister() &&
                          instruction.Value == 0 && instruction.AccessWidth == 0 && instruction.Dest < 0))
                     {
-                        if (!values[0].Known() || values[0].PageBase)
+                        if (!values[0].Known() || values[0].PageBase || values[0].ArgumentShift != 0)
                             return {};
                         summary->second = values[0];
                         ++recognition_.AccessorSummaries;
@@ -553,8 +577,20 @@ namespace nextdumper::analysis
                         break;
                     case InstructionKind::AddImmediate:
                         value = get(instruction.Base);
-                        if (instruction.OperandWidth != pointerWidth_ || instruction.Value > INT64_MAX ||
-                            !OffsetPointer(value, static_cast<int64_t>(instruction.Value)))
+                        if (instruction.OperandWidth != pointerWidth_)
+                            value = {};
+                        else if (value.ScalarKnown)
+                        {
+                            if (instruction.Value > UINT64_MAX - value.Scalar)
+                                value = {};
+                            else
+                            {
+                                value.Scalar += instruction.Value;
+                                value.Address = static_cast<uintptr_t>(value.Scalar);
+                            }
+                        }
+                        else if (instruction.Value > INT64_MAX ||
+                                 !OffsetPointer(value, static_cast<int64_t>(instruction.Value)))
                             value = {};
                         else
                             value.PageBase = false;
@@ -568,30 +604,99 @@ namespace nextdumper::analysis
                         }
                         break;
                     case InstructionKind::Load:
-                        if (instruction.Source >= 0)
-                            return {};
-                        if (instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
+                        if (instruction.MemoryIndex >= 0)
+                        {
+                            const PointerValue index = get(instruction.MemoryIndex);
+                            if (instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends &&
+                                index.ScalarKnown && instruction.MemoryIndexShift <= 3 &&
+                                index.Scalar <= (static_cast<uint64_t>(INT64_MAX) >> instruction.MemoryIndexShift))
+                            {
+                                value = get(instruction.Base);
+                                const uint64_t scaled = index.Scalar << instruction.MemoryIndexShift;
+                                if (scaled > INT64_MAX || !OffsetPointer(value, static_cast<int64_t>(scaled)) ||
+                                    value.Dereference)
+                                    value = {};
+                                else
+                                {
+                                    value.Dereference = true;
+                                    value.PageBase = false;
+                                }
+                            }
+                            else if (instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends &&
+                                     index.Argument >= 0 && index.ArgumentShift <= 3 &&
+                                     instruction.MemoryIndexShift <= 3 &&
+                                     static_cast<unsigned>(index.ArgumentShift) + instruction.MemoryIndexShift <= 3 &&
+                                     index.IndexArgument < 0 && !index.Dereference && index.Offset == 0)
+                            {
+                                value = get(instruction.Base);
+                                if (value.Known() && !value.Dereference && value.ArgumentShift == 0)
+                                {
+                                    value.Dereference = true;
+                                    value.IndexArgument = index.Argument;
+                                    value.IndexShift = static_cast<uint8_t>(index.ArgumentShift + instruction.MemoryIndexShift);
+                                    value.PageBase = false;
+                                }
+                                else
+                                    value = {};
+                            }
+                        }
+                        else if (instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
                             value = DereferencePointer(get(instruction.Base), instruction.Offset);
                         break;
                     case InstructionKind::MoveRegister:
                         if (range.Mode == CodeMode::Thumb && instruction.Length == 4 && instruction.ShiftType != ShiftKind::Lsl)
                             return {};
-                        if (instruction.OperandWidth == pointerWidth_ && instruction.Shift == 0)
+                        if (instruction.OperandWidth == pointerWidth_)
+                        {
                             value = get(instruction.Base);
+                            if (instruction.Shift != 0)
+                            {
+                                if (instruction.ShiftType != ShiftKind::Lsl || instruction.Shift > 3 ||
+                                    value.IndexArgument >= 0 || value.Dereference || value.Offset != 0)
+                                    value = {};
+                                else if (value.ScalarKnown)
+                                {
+                                    if (value.Scalar > (UINT64_MAX >> instruction.Shift))
+                                        value = {};
+                                    else
+                                    {
+                                        value.Scalar <<= instruction.Shift;
+                                        value.Address = static_cast<uintptr_t>(value.Scalar);
+                                    }
+                                }
+                                else if (value.Argument < 0 || value.ArgumentShift > 3 - instruction.Shift)
+                                    value = {};
+                                else
+                                    value.ArgumentShift = static_cast<uint8_t>(value.ArgumentShift + instruction.Shift);
+                            }
+                        }
                         break;
                     case InstructionKind::MoveImmediate:
                         if (instruction.OperandWidth == pointerWidth_ && !instruction.bComposes)
+                        {
                             value.Address = static_cast<uintptr_t>(instruction.Value);
+                            value.Scalar = instruction.Value;
+                            value.ScalarKnown = true;
+                        }
                         else if (instruction.OperandWidth == pointerWidth_ && instruction.bComposes)
                         {
                             value = get(instruction.Dest);
-                            if (!value.Known() || value.Argument >= 0 || value.Dereference || value.Offset != 0 || value.ResultOffset != 0)
+                            if (!value.Known() || value.Argument >= 0 || value.IndexArgument >= 0 || value.Dereference ||
+                                value.Offset != 0 || value.ResultOffset != 0)
                                 value = {};
                             else if (pointerWidth_ == 4 && instruction.ValueMask == 0xFFFFu)
+                            {
                                 value.Address = (value.Address & 0xFFFFu) | (static_cast<uintptr_t>(instruction.Value & 0xFFFFu) << 16);
+                                if (value.ScalarKnown)
+                                    value.Scalar = (value.Scalar & 0xFFFFu) | ((instruction.Value & 0xFFFFu) << 16);
+                            }
                             else
+                            {
                                 value.Address = (value.Address & ~static_cast<uintptr_t>(instruction.ValueMask)) |
                                                 static_cast<uintptr_t>(instruction.Value & instruction.ValueMask);
+                                if (value.ScalarKnown)
+                                    value.Scalar = (value.Scalar & ~instruction.ValueMask) | (instruction.Value & instruction.ValueMask);
+                            }
                         }
                         break;
                     case InstructionKind::Prologue:
@@ -612,16 +717,13 @@ namespace nextdumper::analysis
 
             void ProcessCall(const Instruction &instruction, uintptr_t site)
             {
-                std::array<PointerValue, kMaxTrackedRegisters> arguments{};
+                std::array<Role, kMaxTrackedRegisters> arguments{};
                 const bool direct = instruction.Base < 0 && instruction.Value != 0 && instruction.Value <= UINTPTR_MAX;
                 const size_t count = std::min(decoder_->ArgumentRegisterCount(), roles_.size());
                 for (size_t index = 0; index < count; ++index)
                 {
                     const Role &role = roles_[index];
-                    if (role.Kind == RoleKind::Global || role.Kind == RoleKind::Input)
-                    {
-                        arguments[index] = role.Value;
-                    }
+                    arguments[index] = role;
                 }
                 ClearCallerSaved();
                 if (!direct)
@@ -629,11 +731,118 @@ namespace nextdumper::analysis
                 PointerValue value = SummarizeAccessor(static_cast<uintptr_t>(instruction.Value));
                 if (!value.Known())
                     return;
+                if (value.IndexArgument >= 0)
+                {
+                    if (!value.Dereference || static_cast<size_t>(value.IndexArgument) >= count)
+                    {
+                        Assign(0, InputRole());
+                        return;
+                    }
+                    Role baseRole;
+                    if (value.Argument >= 0)
+                    {
+                        if (static_cast<size_t>(value.Argument) >= count)
+                        {
+                            Assign(0, InputRole());
+                            return;
+                        }
+                        baseRole = arguments[static_cast<size_t>(value.Argument)];
+                    }
+                    else if (value.Address != 0)
+                    {
+                        baseRole.Kind = RoleKind::Global;
+                        baseRole.Global = value.Address;
+                        baseRole.Value.Address = value.Address;
+                    }
+                    if (value.Offset != 0)
+                    {
+                        if (baseRole.Kind == RoleKind::Global)
+                        {
+                            uint64_t adjusted = 0;
+                            const uint64_t limit = pointerWidth_ == 4 ? UINT32_MAX : UINTPTR_MAX;
+                            if (!AddOffsetU64(baseRole.Global, value.Offset, adjusted) || adjusted > limit)
+                            {
+                                Assign(0, InputRole());
+                                return;
+                            }
+                            baseRole.Global = static_cast<uintptr_t>(adjusted);
+                            baseRole.Value = {};
+                            baseRole.Value.Address = baseRole.Global;
+                        }
+                        else if (baseRole.Kind == RoleKind::Input && !OffsetPointer(baseRole.Value, value.Offset))
+                        {
+                            Assign(0, InputRole());
+                            return;
+                        }
+                        else if (baseRole.Kind != RoleKind::Global && baseRole.Kind != RoleKind::Input)
+                        {
+                            Assign(0, InputRole());
+                            return;
+                        }
+                    }
+                    const Role &indexRole = arguments[static_cast<size_t>(value.IndexArgument)];
+                    Role address = CombineAddressRoles(baseRole, indexRole, value.IndexShift, true, false, site);
+                    if (address.Kind == RoleKind::Input && baseRole.Kind == RoleKind::Input &&
+                        indexRole.Kind == RoleKind::Input && indexRole.Value.Argument >= 0 &&
+                        indexRole.Value.IndexArgument < 0 && !indexRole.Value.Dereference && indexRole.Value.Offset == 0 &&
+                        baseRole.Value.ArgumentShift == 0)
+                    {
+                        address.Value = baseRole.Value;
+                        address.Value.IndexArgument = indexRole.Value.Argument;
+                        address.Value.IndexShift = static_cast<uint8_t>(indexRole.Value.ArgumentShift + value.IndexShift);
+                        if (address.Value.IndexShift > 3)
+                            address = InputRole();
+                    }
+                    else if (address.Kind == RoleKind::Input && baseRole.Kind == RoleKind::Global &&
+                             indexRole.Kind == RoleKind::Input && indexRole.Value.Argument >= 0 &&
+                             indexRole.Value.IndexArgument < 0 && !indexRole.Value.Dereference &&
+                             indexRole.Value.Offset == 0)
+                    {
+                        address.Value = baseRole.Value;
+                        address.Value.IndexArgument = indexRole.Value.Argument;
+                        address.Value.IndexShift = static_cast<uint8_t>(indexRole.Value.ArgumentShift + value.IndexShift);
+                        if (address.Value.IndexShift > 3)
+                            address = InputRole();
+                    }
+                    if (address.Kind == RoleKind::Input || address.Kind == RoleKind::None)
+                    {
+                        Assign(0, InputRole());
+                        return;
+                    }
+                    Instruction load;
+                    load.Kind = InstructionKind::Load;
+                    load.Dest = 0;
+                    load.AccessWidth = pointerWidth_;
+                    ProcessLoad(load, address, site);
+                    if (value.ResultOffset != 0)
+                    {
+                        Role result = CopyRole(0);
+                        const int64_t currentOffset = result.BlocksOffset;
+                        if (result.Kind == RoleKind::BlockPointer &&
+                            value.ResultOffset >= static_cast<int64_t>(INT32_MIN) - currentOffset &&
+                            value.ResultOffset <= static_cast<int64_t>(INT32_MAX) - currentOffset)
+                            result.BlocksOffset = static_cast<int32_t>(currentOffset + value.ResultOffset);
+                        else if (result.Kind == RoleKind::Input && result.Value.Dereference &&
+                                 !OffsetPointer(result.Value, value.ResultOffset))
+                            result = InputRole();
+                        else if (result.Kind != RoleKind::BlockPointer &&
+                                 !(result.Kind == RoleKind::Input && result.Value.Dereference))
+                            result = InputRole();
+                        Assign(0, result);
+                    }
+                    return;
+                }
                 if (value.Argument >= 0)
                 {
                     if (static_cast<size_t>(value.Argument) >= count)
                         return;
-                    PointerValue actual = arguments[static_cast<size_t>(value.Argument)];
+                    const Role &argument = arguments[static_cast<size_t>(value.Argument)];
+                    if (argument.Kind != RoleKind::Global && argument.Kind != RoleKind::Input)
+                    {
+                        Assign(0, InputRole());
+                        return;
+                    }
+                    PointerValue actual = argument.Value;
                     AddRootHint(actual);
                     if (!OffsetPointer(actual, value.Offset))
                         return;
@@ -869,13 +1078,7 @@ namespace nextdumper::analysis
 
             void InvalidatePathValues()
             {
-                for (auto &role : roles_)
-                {
-                    role.Value = {};
-                    role.InputId = 0;
-                    role.IndexOriginsMatch = false;
-                }
-                pendingLowRegister_ = -1;
+                ClearRoles();
             }
 
             void InvalidateWrites(const Instruction &instruction)
@@ -911,6 +1114,217 @@ namespace nextdumper::analysis
                 }
                 if (instruction.bWritesBackBase)
                     Assign(instruction.Base, Role{});
+            }
+
+            Role CombineAddressRoles(const Role &baseValue, const Role &indexValue, uint8_t shift,
+                                     bool scalesIndex, bool allowSwap, uintptr_t site)
+            {
+                Role base = baseValue;
+                Role source = indexValue;
+                if (allowSwap && shift == 0 && source.Kind == RoleKind::BlockPointer &&
+                    (base.Kind == RoleKind::ArrayWithin || base.Kind == RoleKind::EntryIndex))
+                    std::swap(base, source);
+
+                const unsigned blockIndexShift = source.Kind == RoleKind::BlockIndex
+                                                     ? static_cast<unsigned>(source.AddressShift) + shift
+                                                     : shift;
+                if (scalesIndex && blockIndexShift == pointerShift_ &&
+                    (base.Kind == RoleKind::Global || base.Kind == RoleKind::Input) &&
+                    source.Kind == RoleKind::BlockIndex)
+                {
+                    ++recognition_.BlockSlots;
+                    ++recognition_.ArrayChunkSlots;
+                    Role role;
+                    role.Kind = RoleKind::BlockSlot;
+                    role.Global = base.Kind == RoleKind::Global ? base.Global : 0;
+                    role.GlobalSite = base.GlobalSite;
+                    role.Value = base.Value;
+                    role.InputId = source.InputId;
+                    role.InputWidth = source.InputWidth;
+                    role.IndexViewWidth = source.IndexViewWidth;
+                    role.BlocksBit = source.BlocksBit;
+                    role.Shift = source.Shift;
+                    role.AddressShift = static_cast<uint8_t>(blockIndexShift);
+                    role.ShiftSite = source.ShiftSite;
+                    role.BlockSlotSite = site;
+                    return role;
+                }
+
+                if (base.Kind == RoleKind::BlockPointer && source.Kind == RoleKind::ArrayWithin &&
+                    !SameIndexOrigin(base, source))
+                {
+                    ++recognition_.RejectedIndexOrigins;
+                    return InputRole();
+                }
+                if (scalesIndex && source.Kind == RoleKind::Input && source.ScalarKnown && shift <= 3 &&
+                    source.Scalar <= ((pointerWidth_ == 4 ? static_cast<uint64_t>(UINT32_MAX)
+                                                          : static_cast<uint64_t>(UINTPTR_MAX)) >>
+                                      shift))
+                {
+                    const uintptr_t byteOffset = static_cast<uintptr_t>(source.Scalar << shift);
+                    if (base.Kind == RoleKind::Global)
+                    {
+                        const uintptr_t limit = pointerWidth_ == 4 ? static_cast<uintptr_t>(UINT32_MAX) : UINTPTR_MAX;
+                        if (base.Global > limit || byteOffset > limit - base.Global)
+                            return InputRole();
+                        Role role = base;
+                        role.Global += byteOffset;
+                        role.Value = {};
+                        role.Value.Address = role.Global;
+                        if (shift == pointerShift_)
+                        {
+                            role.Kind = RoleKind::BlockSlot;
+                            role.BlockSlotSite = site;
+                            return role;
+                        }
+                        return role;
+                    }
+                    if (base.Kind == RoleKind::Input && base.Value.Known())
+                    {
+                        Role role = base;
+                        if (!OffsetPointer(role.Value, static_cast<int64_t>(byteOffset)))
+                            return InputRole();
+                        return role;
+                    }
+                    if (base.Kind == RoleKind::BlockPointer && shift >= 1)
+                    {
+                        Role role = base;
+                        role.Kind = RoleKind::Entry;
+                        role.EntryStride = static_cast<int32_t>(uint32_t{1} << shift);
+                        role.IndexOriginsMatch = false;
+                        role.EntrySite = site;
+                        return role;
+                    }
+                }
+                const unsigned indexShift = source.Kind == RoleKind::BlockIndex
+                                                ? blockIndexShift
+                                                : static_cast<unsigned>(source.Shift) + shift;
+                if (scalesIndex && indexShift >= 1 && indexShift <= 3 &&
+                    base.Kind == RoleKind::BlockPointer && source.Kind == RoleKind::EntryIndex)
+                {
+                    if (base.BlocksBit > 0 && source.BlocksBit > 0 && base.BlocksBit != source.BlocksBit)
+                    {
+                        ++recognition_.EntrySplitMismatches;
+                        return InputRole();
+                    }
+                    ++recognition_.EntryAddresses;
+                    Role role = base;
+                    role.Kind = RoleKind::Entry;
+                    role.IndexOriginsMatch = SameIndexOrigin(base, source) &&
+                                             source.IdMask != 0 && std::has_single_bit(source.IdMask + 1);
+                    role.BlocksBit = source.BlocksBit;
+                    role.EntryStride = static_cast<int32_t>(uint32_t{1} << indexShift);
+                    role.IdMask = source.IdMask;
+                    role.Shift = static_cast<uint8_t>(indexShift);
+                    role.Width = source.Width;
+                    role.EntryIndexSite = source.EntryIndexSite;
+                    role.EntrySite = site;
+                    return role;
+                }
+
+                if (scalesIndex && indexShift >= 2 && indexShift <= 3 &&
+                    base.Kind == RoleKind::BlockPointer && source.Kind == RoleKind::ArrayWithin)
+                {
+                    if (base.BlocksBit > 0 && source.BlocksBit > 0 && base.BlocksBit != source.BlocksBit)
+                    {
+                        ++recognition_.EntrySplitMismatches;
+                        return InputRole();
+                    }
+                    ++recognition_.ArrayEntrySlots;
+                    Role role = base;
+                    role.Kind = RoleKind::ArrayEntrySlot;
+                    role.Shift = static_cast<uint8_t>(indexShift);
+                    role.EntryStride = static_cast<int32_t>(uint32_t{1} << role.Shift);
+                    return role;
+                }
+                return InputRole();
+            }
+
+            void ProcessLoad(const Instruction &instruction, const Role &base, uintptr_t site)
+            {
+                if (base.Kind == RoleKind::BlockSlot && instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
+                {
+                    Role role = base;
+                    role.Kind = RoleKind::BlockPointer;
+                    role.BlocksOffset = static_cast<int32_t>(instruction.Offset);
+                    role.TableLoadSite = site;
+                    Assign(instruction.Dest, role);
+                    return;
+                }
+                if (base.Kind == RoleKind::Entry && instruction.AccessWidth == 2 && !instruction.bSignExtends)
+                {
+                    ++recognition_.HeaderLoads;
+                    Role role = base;
+                    role.Kind = RoleKind::Header;
+                    role.HeaderOffset = static_cast<int32_t>(instruction.Offset);
+                    role.StringOffset = role.HeaderOffset + 2;
+                    role.HeaderSite = site;
+                    Assign(instruction.Dest, role);
+                    Record(role, site);
+                    return;
+                }
+                if ((base.Kind == RoleKind::ArrayEntrySlot ||
+                     (base.Kind == RoleKind::Entry && base.IndexOriginsMatch && base.EntryStride >= pointerWidth_)) &&
+                    instruction.AccessWidth == pointerWidth_ && instruction.Offset == 0 && !instruction.bSignExtends)
+                {
+                    if (base.Kind == RoleKind::Entry)
+                        ++recognition_.ArrayEntrySlots;
+                    ++recognition_.ArrayEntryLoads;
+                    Role role = base;
+                    role.Kind = RoleKind::ArrayEntryPointer;
+                    role.StringOffset = -1;
+                    role.EntrySite = site;
+                    Assign(instruction.Dest, role);
+                    return;
+                }
+                if (base.Kind == RoleKind::Global && instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
+                {
+                    uint64_t slotAddress = 0;
+                    uintptr_t value = 0;
+                    const uint64_t limit = pointerWidth_ == 4 ? UINT32_MAX : UINTPTR_MAX;
+                    if (base.Global != 0 && AddOffsetU64(base.Global, instruction.Offset, slotAddress) &&
+                        slotAddress <= limit && ReadSlotPointer(static_cast<uintptr_t>(slotAddress), value))
+                    {
+                        Role role;
+                        role.Kind = RoleKind::Global;
+                        role.Global = value;
+                        if (base.Value.Known())
+                            role.Value.Address = value;
+                        role.GlobalSite = site;
+                        role.TableLoadSite = site;
+                        Assign(instruction.Dest, role);
+                        return;
+                    }
+                    Role role = InputRole();
+                    role.Value = DereferencePointer(base.Value, instruction.Offset);
+                    Assign(instruction.Dest, role);
+                    return;
+                }
+                if (base.Kind == RoleKind::ArrayEntryPointer && instruction.AccessWidth == 4 && !instruction.bSignExtends)
+                {
+                    ++recognition_.ArrayIndexLoads;
+                    Role role = base;
+                    role.EntryIndexOffset = instruction.Offset;
+                    role.EntryIndexSite = site;
+                    UpdateArrayEntryAliases(role);
+                    role.Kind = RoleKind::ArrayIndexField;
+                    Assign(instruction.Dest, role);
+                    RecordArray(role, site);
+                    return;
+                }
+                Role role = InputRole();
+                if (base.Kind == RoleKind::Input && instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
+                {
+                    if (base.Value.IndexArgument >= 0 && !base.Value.Dereference)
+                    {
+                        role.Value = base.Value;
+                        role.Value.Dereference = true;
+                        role.Value.PageBase = false;
+                    }
+                    else
+                        role.Value = DereferencePointer(base.Value, instruction.Offset);
+                }
+                Assign(instruction.Dest, role);
             }
 
             void Process(const Instruction &instruction, uintptr_t site)
@@ -991,7 +1405,8 @@ namespace nextdumper::analysis
                         {
                             role.PageBase = false;
                         }
-                        if (role.Global > UINTPTR_MAX - instruction.Value)
+                        const uint64_t limit = pointerWidth_ == 4 ? UINT32_MAX : UINTPTR_MAX;
+                        if (instruction.Value > limit || role.Global > limit - instruction.Value)
                         {
                             Assign(instruction.Dest, InputRole());
                             return;
@@ -1000,6 +1415,19 @@ namespace nextdumper::analysis
                         role.Value = {};
                         if (base.Value.Known())
                             role.Value.Address = role.Global;
+                        if (base.ScalarKnown && instruction.Value <= UINT64_MAX - base.Scalar)
+                        {
+                            role.ScalarKnown = true;
+                            role.Scalar = base.Scalar + instruction.Value;
+                        }
+                        Assign(instruction.Dest, role);
+                        return;
+                    }
+                    if (base.Kind == RoleKind::Input && base.ScalarKnown && instruction.Value <= UINT64_MAX - base.Scalar)
+                    {
+                        Role role = base;
+                        role.Scalar += instruction.Value;
+                        role.Value.Address = static_cast<uintptr_t>(role.Scalar);
                         Assign(instruction.Dest, role);
                         return;
                     }
@@ -1042,177 +1470,55 @@ namespace nextdumper::analysis
                 case InstructionKind::AddShiftedRegister:
                 case InstructionKind::AddExtendedRegister:
                 {
-                    Role base = CopyRole(instruction.Base);
-                    Role source = CopyRole(instruction.Source);
                     const bool scalesIndex = instruction.Kind == InstructionKind::AddShiftedRegister
                                                  ? instruction.ShiftType == ShiftKind::Lsl
                                                  : (instruction.Extend == ExtendKind::Uxtw || instruction.Extend == ExtendKind::Uxtx ||
                                                     instruction.Extend == ExtendKind::Sxtw || instruction.Extend == ExtendKind::Sxtx);
-
-                    if (instruction.Kind == InstructionKind::AddShiftedRegister &&
-                        instruction.ShiftType == ShiftKind::Lsl && instruction.Shift == 0 &&
-                        source.Kind == RoleKind::BlockPointer &&
-                        (base.Kind == RoleKind::ArrayWithin || base.Kind == RoleKind::EntryIndex))
-                        std::swap(base, source);
-
-                    // 指针缩放由目标位宽决定：8 字节点对应 #3，4 字节点对应 #2
-                    if (scalesIndex && instruction.Shift == pointerShift_ &&
-                        (base.Kind == RoleKind::Global || base.Kind == RoleKind::Input) &&
-                        source.Kind == RoleKind::BlockIndex)
-                    {
-                        ++recognition_.BlockSlots;
-                        ++recognition_.ArrayChunkSlots;
-                        Role role;
-                        role.Kind = RoleKind::BlockSlot;
-                        role.Global = base.Kind == RoleKind::Global ? base.Global : 0;
-                        role.GlobalSite = base.GlobalSite;
-                        role.Value = base.Value;
-                        role.InputId = source.InputId;
-                        role.InputWidth = source.InputWidth;
-                        role.IndexViewWidth = source.IndexViewWidth;
-                        role.BlocksBit = source.BlocksBit;
-                        role.Shift = source.Shift;
-                        role.ShiftSite = source.ShiftSite;
-                        role.BlockSlotSite = site;
-                        Assign(instruction.Dest, role);
-                        return;
-                    }
-
-                    if (base.Kind == RoleKind::BlockPointer && source.Kind == RoleKind::ArrayWithin &&
-                        !SameIndexOrigin(base, source))
-                    {
-                        ++recognition_.RejectedIndexOrigins;
-                        Assign(instruction.Dest, InputRole());
-                        return;
-                    }
-                    const unsigned indexShift = static_cast<unsigned>(source.Shift) + instruction.Shift;
-                    if (scalesIndex && indexShift >= 1 && indexShift <= 3 && base.Kind == RoleKind::BlockPointer &&
-                        source.Kind == RoleKind::EntryIndex)
-                    {
-                        if (base.BlocksBit > 0 && source.BlocksBit > 0 && base.BlocksBit != source.BlocksBit)
-                        {
-                            ++recognition_.EntrySplitMismatches;
-                            Assign(instruction.Dest, InputRole());
-                            return;
-                        }
-                        ++recognition_.EntryAddresses;
-                        Role role = base;
-                        role.Kind = RoleKind::Entry;
-                        role.IndexOriginsMatch = SameIndexOrigin(base, source) &&
-                                                 source.IdMask != 0 && std::has_single_bit(source.IdMask + 1);
-                        role.BlocksBit = source.BlocksBit;
-                        role.EntryStride = static_cast<int32_t>(uint32_t{1} << indexShift);
-                        role.IdMask = source.IdMask;
-                        role.Shift = static_cast<uint8_t>(indexShift);
-                        role.Width = source.Width;
-                        role.EntryIndexSite = source.EntryIndexSite;
-                        role.EntrySite = site;
-                        Assign(instruction.Dest, role);
-                        return;
-                    }
-
-                    if (scalesIndex && indexShift >= 2 && indexShift <= 3 &&
-                        base.Kind == RoleKind::BlockPointer && source.Kind == RoleKind::ArrayWithin)
-                    {
-                        if (base.BlocksBit > 0 && source.BlocksBit > 0 && base.BlocksBit != source.BlocksBit)
-                        {
-                            ++recognition_.EntrySplitMismatches;
-                            Assign(instruction.Dest, InputRole());
-                            return;
-                        }
-                        ++recognition_.ArrayEntrySlots;
-                        Role role = base;
-                        role.Kind = RoleKind::ArrayEntrySlot;
-                        role.Shift = static_cast<uint8_t>(indexShift);
-                        role.EntryStride = static_cast<int32_t>(uint32_t{1} << role.Shift);
-                        Assign(instruction.Dest, role);
-                        return;
-                    }
-
-                    Assign(instruction.Dest, InputRole());
+                    const Role role = CombineAddressRoles(CopyRole(instruction.Base), CopyRole(instruction.Source),
+                                                          instruction.Shift, scalesIndex,
+                                                          instruction.Kind == InstructionKind::AddShiftedRegister &&
+                                                              instruction.ShiftType == ShiftKind::Lsl && instruction.Shift == 0,
+                                                          site);
+                    Assign(instruction.Dest, role);
                     return;
                 }
                 case InstructionKind::Load:
                 {
-                    if (instruction.Source >= 0)
+                    Role base = CopyRole(instruction.Base);
+                    if (instruction.MemoryIndex >= 0)
                     {
-                        Assign(instruction.Dest, InputRole());
-                        return;
-                    }
-                    const Role base = CopyRole(instruction.Base);
-                    if (base.Kind == RoleKind::BlockSlot && instruction.AccessWidth == pointerWidth_)
-                    {
-                        Role role = base;
-                        role.Kind = RoleKind::BlockPointer;
-                        role.BlocksOffset = static_cast<int32_t>(instruction.Offset);
-                        role.TableLoadSite = site;
-                        Assign(instruction.Dest, role);
-                        return;
-                    }
-                    if (base.Kind == RoleKind::Entry && instruction.AccessWidth == 2)
-                    {
-                        ++recognition_.HeaderLoads;
-                        Role role = base;
-                        role.Kind = RoleKind::Header;
-                        role.HeaderOffset = static_cast<int32_t>(instruction.Offset);
-                        role.StringOffset = role.HeaderOffset + 2;
-                        role.HeaderSite = site;
-                        Assign(instruction.Dest, role);
-                        Record(role, site);
-                        return;
-                    }
-                    if ((base.Kind == RoleKind::ArrayEntrySlot ||
-                         (base.Kind == RoleKind::Entry && base.IndexOriginsMatch && base.EntryStride >= pointerWidth_)) &&
-                        instruction.AccessWidth == pointerWidth_ && instruction.Offset == 0 && !instruction.bSignExtends)
-                    {
-                        if (base.Kind == RoleKind::Entry)
-                            ++recognition_.ArrayEntrySlots;
-                        ++recognition_.ArrayEntryLoads;
-                        Role role = base;
-                        role.Kind = RoleKind::ArrayEntryPointer;
-                        role.StringOffset = -1;
-                        role.EntrySite = site;
-                        Assign(instruction.Dest, role);
-                        return;
-                    }
-                    if (base.Kind == RoleKind::Global && instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
-                    {
-                        uint64_t slotAddress = 0;
-                        uintptr_t value = 0;
-                        if (base.Global != 0 && AddOffsetU64(base.Global, instruction.Offset, slotAddress) &&
-                            slotAddress <= UINTPTR_MAX && ReadSlotPointer(static_cast<uintptr_t>(slotAddress), value))
+                        const Role index = CopyRole(instruction.MemoryIndex);
+                        const Role address = CombineAddressRoles(base, index, instruction.MemoryIndexShift,
+                                                                 true, false, site);
+                        base = address;
+                        if (base.Kind == RoleKind::Input || base.Kind == RoleKind::None)
                         {
-                            Role role;
-                            role.Kind = RoleKind::Global;
-                            role.Global = value;
-                            if (base.Value.Known())
-                                role.Value.Address = value;
-                            role.GlobalSite = site;
-                            role.TableLoadSite = site;
-                            Assign(instruction.Dest, role);
+                            Role deferred;
+                            const Role originalBase = CopyRole(instruction.Base);
+                            if (address.Kind == RoleKind::Input &&
+                                (originalBase.Kind == RoleKind::Input || originalBase.Kind == RoleKind::Global) &&
+                                index.Kind == RoleKind::Input && index.Value.Argument >= 0 &&
+                                !index.Value.Dereference && index.Value.Offset == 0 &&
+                                (originalBase.Kind == RoleKind::Global ||
+                                 (originalBase.Value.Known() && originalBase.Value.ArgumentShift == 0)))
+                            {
+                                deferred = InputRole();
+                                deferred.Value = originalBase.Value;
+                                if (originalBase.Kind == RoleKind::Global)
+                                    deferred.Value.Address = originalBase.Global;
+                                deferred.Value.IndexArgument = index.Value.Argument;
+                                deferred.Value.IndexShift = static_cast<uint8_t>(index.Value.ArgumentShift +
+                                                                                 instruction.MemoryIndexShift);
+                                if (index.Value.ScalarKnown || deferred.Value.IndexShift > 3)
+                                    deferred = InputRole();
+                            }
+                            else
+                                deferred = InputRole();
+                            Assign(instruction.Dest, deferred);
                             return;
                         }
-                        Role role = InputRole();
-                        role.Value = DereferencePointer(base.Value, instruction.Offset);
-                        Assign(instruction.Dest, role);
-                        return;
                     }
-                    if (base.Kind == RoleKind::ArrayEntryPointer && instruction.AccessWidth == 4)
-                    {
-                        ++recognition_.ArrayIndexLoads;
-                        Role role = base;
-                        role.EntryIndexOffset = instruction.Offset;
-                        role.EntryIndexSite = site;
-                        UpdateArrayEntryAliases(role);
-                        role.Kind = RoleKind::ArrayIndexField;
-                        Assign(instruction.Dest, role);
-                        RecordArray(role, site);
-                        return;
-                    }
-                    Role role = InputRole();
-                    if (base.Kind == RoleKind::Input && instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
-                        role.Value = DereferencePointer(base.Value, instruction.Offset);
-                    Assign(instruction.Dest, role);
+                    ProcessLoad(instruction, base, site);
                     return;
                 }
                 case InstructionKind::LoadLiteral:
@@ -1249,12 +1555,38 @@ namespace nextdumper::analysis
                     }
                     if (instruction.Shift != 0)
                     {
+                        if (role.Kind == RoleKind::Input && role.ScalarKnown && instruction.ShiftType == ShiftKind::Lsl &&
+                            instruction.Shift <= 3)
+                        {
+                            if (role.Scalar > (UINT64_MAX >> instruction.Shift))
+                                role = InputRole();
+                            else
+                            {
+                                role.Scalar <<= instruction.Shift;
+                                role.Value.Address = static_cast<uintptr_t>(role.Scalar);
+                            }
+                            Assign(instruction.Dest, role);
+                            return;
+                        }
                         if (role.Kind == RoleKind::Input && instruction.ShiftType == ShiftKind::Lsl && instruction.Shift <= 3)
                         {
                             role.Kind = RoleKind::EntryIndex;
                             role.Value = {};
                             role.Shift = 0;
                             role.EntryIndexSite = site;
+                        }
+                        if (role.Kind == RoleKind::BlockIndex && instruction.ShiftType == ShiftKind::Lsl &&
+                            instruction.Shift <= 3)
+                        {
+                            const unsigned shift = static_cast<unsigned>(role.AddressShift) + instruction.Shift;
+                            if (shift <= 3 && static_cast<unsigned>(role.BlocksBit) + shift <= instruction.OperandWidth * 8u)
+                            {
+                                role.AddressShift = static_cast<uint8_t>(shift);
+                                Assign(instruction.Dest, role);
+                                return;
+                            }
+                            Assign(instruction.Dest, InputRole());
+                            return;
                         }
                         const unsigned shift = static_cast<unsigned>(role.Shift) + instruction.Shift;
                         if (instruction.ShiftType != ShiftKind::Lsl ||

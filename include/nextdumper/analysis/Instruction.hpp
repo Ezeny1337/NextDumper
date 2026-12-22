@@ -63,6 +63,7 @@ namespace nextdumper::analysis
         int Dest2 = -1;
         int Base = -1;
         int Source = -1;
+        int MemoryIndex = -1;
 
         uint64_t Value = 0;
         uint64_t ValueMask = UINT64_MAX;
@@ -73,6 +74,7 @@ namespace nextdumper::analysis
         uint8_t Length = 4;
         uint8_t OperandWidth = 8;
         uint8_t Shift = 0;
+        uint8_t MemoryIndexShift = 0;
         uint8_t Bit = 0;
         uint8_t BitWidth = 0;
 

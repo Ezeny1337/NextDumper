@@ -687,6 +687,13 @@ namespace nextdumper::analysis
                 const uint32_t amount = (half >> 6) & 0x1Fu;
                 switch (opcode)
                 {
+                case 0x0u: // LSL immediate
+                    out.Kind = InstructionKind::MoveRegister;
+                    out.Dest = dest;
+                    out.Base = source;
+                    out.Shift = static_cast<uint8_t>(amount);
+                    out.ShiftType = ShiftKind::Lsl;
+                    return true;
                 case 0x1u: // LSR
                     out.Kind = InstructionKind::LogicalShiftRight;
                     out.Dest = dest;
@@ -695,6 +702,25 @@ namespace nextdumper::analysis
                     return true;
                 case 0x3u: // ADD/SUB 寄存器
                 {
+                    if ((half & 0x0400u) != 0)
+                    {
+                        const int destination = dest;
+                        const int base = source;
+                        const uint32_t immediate = (half >> 6) & 0x7u;
+                        if ((half & 0x0200u) != 0)
+                        {
+                            out.Kind = InstructionKind::Other;
+                            out.Dest = destination;
+                        }
+                        else
+                        {
+                            out.Kind = InstructionKind::AddImmediate;
+                            out.Dest = destination;
+                            out.Base = base;
+                            out.Value = immediate;
+                        }
+                        return true;
+                    }
                     const bool subtract = (half & 0x0200u) != 0;
                     if (subtract)
                     {
@@ -811,19 +837,18 @@ namespace nextdumper::analysis
                     out.AccessWidth = 4;
                     return true;
                 }
-                // 0x5000：寄存器偏移访存，偏移量来自寄存器，静态偏移未知
-                const bool load = (half & 0x0800u) != 0;
-                const int dest = static_cast<int>(half & 0x7u);
-                if (load)
-                {
-                    out.Kind = InstructionKind::Other;
-                    out.Dest = dest;
-                }
-                else
-                {
-                    out.Kind = InstructionKind::Other;
-                    out.Dest = -1;
-                }
+                const uint32_t opcode = (half >> 9) & 0x7u;
+                const int index = static_cast<int>((half >> 6) & 0x7u);
+                const int base = static_cast<int>((half >> 3) & 0x7u);
+                const int target = static_cast<int>(half & 0x7u);
+                static constexpr uint8_t widths[] = {4, 2, 1, 1, 4, 2, 1, 2};
+                const bool load = opcode >= 3;
+                out.Kind = load ? InstructionKind::Load : InstructionKind::Store;
+                out.Base = base;
+                out.MemoryIndex = index;
+                out.Dest = load ? target : -1;
+                out.AccessWidth = widths[opcode];
+                out.bSignExtends = opcode == 3 || opcode == 7;
                 return true;
             }
 
@@ -869,6 +894,7 @@ namespace nextdumper::analysis
                 {
                     out.Kind = InstructionKind::Store;
                     out.Base = 13;
+                    out.bWritesBackBase = true;
                     return true;
                 }
                 // POP：0b1011 1 10 0 P reglist
@@ -912,6 +938,23 @@ namespace nextdumper::analysis
                     out.Dest = (half & 0xFF00u) == 0xBA00u ? static_cast<int>(half & 0x7u) : -1;
                     return true;
                 }
+                if ((half & 0xFF00u) == 0xB000u)
+                {
+                    const uint32_t immediate = (half & 0x7Fu) * 4u;
+                    if ((half & 0x0080u) != 0)
+                    {
+                        out.Kind = InstructionKind::Other;
+                        out.Dest = 13;
+                    }
+                    else
+                    {
+                        out.Kind = InstructionKind::AddImmediate;
+                        out.Dest = 13;
+                        out.Base = 13;
+                        out.Value = immediate;
+                    }
+                    return true;
+                }
                 // 其余压栈/弹栈组合（含 LR）
                 const bool load = (half & 0x0800u) != 0;
                 if (load)
@@ -939,6 +982,7 @@ namespace nextdumper::analysis
                 }
                 out.Kind = InstructionKind::Store;
                 out.Base = static_cast<int>((half >> 8) & 0x7u);
+                out.bWritesBackBase = true;
                 return true;
             }
 
@@ -1360,6 +1404,44 @@ namespace nextdumper::analysis
                 int64_t offset = 0;
                 if (encoding.UsesImm8)
                 {
+                    if ((second & 0x0FC0u) == 0)
+                    {
+                        const int index = static_cast<int>(second & 0xFu);
+                        if (index == 13 || index == kArm32ProgramCounter ||
+                            (encoding.Width != 4 && target == 13))
+                        {
+                            Unknown(out);
+                            return true;
+                        }
+                        if (encoding.Load && target == kArm32ProgramCounter)
+                        {
+                            if (encoding.Width != 4 || encoding.Signed)
+                            {
+                                out.Kind = InstructionKind::Other;
+                                return true;
+                            }
+                            out.Kind = InstructionKind::Branch;
+                            out.Base = base;
+                            out.MemoryIndex = index;
+                            out.MemoryIndexShift = static_cast<uint8_t>((second >> 4) & 0x3u);
+                            out.AccessWidth = 4;
+                            out.bSwitchesMode = true;
+                            return true;
+                        }
+                        if (target == kArm32ProgramCounter)
+                        {
+                            Unknown(out);
+                            return true;
+                        }
+                        out.Kind = encoding.Load ? InstructionKind::Load : InstructionKind::Store;
+                        out.Base = base;
+                        out.MemoryIndex = index;
+                        out.MemoryIndexShift = static_cast<uint8_t>((second >> 4) & 0x3u);
+                        out.Dest = encoding.Load ? target : -1;
+                        out.AccessWidth = encoding.Width;
+                        out.bSignExtends = encoding.Signed;
+                        return true;
+                    }
                     if ((second & 0x0800u) == 0)
                     {
                         Unknown(out);
