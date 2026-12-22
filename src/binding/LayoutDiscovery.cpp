@@ -105,6 +105,11 @@ namespace nextdumper::binding
             return memory.Read(address, value);
         }
 
+        bool ReadInt32Fresh(const IMemorySource &memory, uintptr_t address, int32_t &value)
+        {
+            return memory.ReadFreshBytes(address, &value, sizeof(value)).Ok();
+        }
+
         std::string DescribeRawFields(const IMemorySource &memory, uintptr_t address, int32_t limit = 0x30)
         {
             std::string result;
@@ -928,18 +933,55 @@ namespace nextdumper::binding
                                     break;
                                 }
 
-                                // 计数下界校验：先探测 [count, capacity) 是否已有对象，再重读 count。
-                                // 必须用探测后的重读值比较——活进程在探测窗口内仍会分配，
-                                // 拿探测前的快照比较会把正常增长判成矛盾。
+                                // 计数下界校验：先探测 [count, capacity) 是否已有对象，再重读 count
+                                // 必须用探测后的重读值比较，活进程在探测窗口内仍会分配
+                                // 拿探测前的快照比较会把正常增长判成矛盾
                                 const int64_t highest = sampledAboveFor(
                                     storage, facts.prefix, elementsPerChunk, chunkShape, packed != 0, count);
                                 if (highest >= 0)
                                 {
                                     int32_t countAfterProbe = 0;
-                                    if (!ReadInt32(memory_, root + static_cast<uintptr_t>(countOffset), countAfterProbe))
+                                    const auto countAddress = Add(root, static_cast<uintptr_t>(countOffset));
+                                    if (!countAddress || !ReadInt32Fresh(memory_, *countAddress, countAfterProbe))
+                                    {
+                                        result.chunkProbeIncomplete = true;
+                                        if (chunkEvidence < kMaxDiscoveryEvidence)
+                                        {
+                                            ++chunkEvidence;
+                                            result.Evidence.push_back(
+                                                "chunked candidate objects=" + std::to_string(pointerOffset) +
+                                                " count=" + std::to_string(countOffset) +
+                                                " status=incomplete reason=count-fresh-read-failed");
+                                        }
                                         continue;
-                                    countAfterProbe = decode.objectCount(
-                                        countAfterProbe, root + static_cast<uintptr_t>(countOffset));
+                                    }
+                                    countAfterProbe = decode.objectCount(countAfterProbe, *countAddress);
+                                    if (countAfterProbe < count || countAfterProbe <= 0)
+                                    {
+                                        result.chunkProbeIncomplete = true;
+                                        if (chunkEvidence < kMaxDiscoveryEvidence)
+                                        {
+                                            ++chunkEvidence;
+                                            result.Evidence.push_back(
+                                                "chunked candidate objects=" + std::to_string(pointerOffset) +
+                                                " count=" + std::to_string(countOffset) +
+                                                " status=incomplete reason=count-decreased-during-probe");
+                                        }
+                                        continue;
+                                    }
+                                    if (countAfterProbe > maxElements)
+                                    {
+                                        if (chunkEvidence < kMaxDiscoveryEvidence)
+                                        {
+                                            ++chunkEvidence;
+                                            result.Evidence.push_back(
+                                                "chunked candidate objects=" + std::to_string(pointerOffset) +
+                                                " count=" + std::to_string(countOffset) +
+                                                " max_elements=" + std::to_string(maxElements) +
+                                                " status=rejected reason=count-exceeds-capacity");
+                                        }
+                                        continue;
+                                    }
                                     if (highest >= countAfterProbe)
                                     {
                                         if (chunkEvidence < kMaxDiscoveryEvidence)

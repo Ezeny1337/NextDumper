@@ -83,9 +83,11 @@ namespace nextdumper::binding
             const int64_t expectedMaxElements = static_cast<int64_t>(layout.objectsOffset) + sizeof(uintptr_t) * 2;
             const int64_t expectedNumElements = expectedMaxElements + sizeof(int32_t);
             const int64_t expectedMaxChunks = expectedNumElements + sizeof(int32_t);
+            const int64_t expectedNumChunks = expectedMaxChunks + sizeof(int32_t);
             if (layout.maxElementsOffset != expectedMaxElements ||
                 layout.numElementsOffset != expectedNumElements ||
-                layout.maxChunksOffset != expectedMaxChunks)
+                layout.maxChunksOffset != expectedMaxChunks ||
+                layout.numChunksOffset != expectedNumChunks)
             {
                 report.failures.push_back("chunked UObject array field ordering is inconsistent with the engine declaration order");
                 return report;
@@ -170,10 +172,9 @@ namespace nextdumper::binding
                 return report;
             }
             const int32_t requiredChunks = (count - 1) / layout.elementsPerChunk + 1;
-            if ((numChunks && *numChunks < requiredChunks) || (maxChunks && *maxChunks < requiredChunks) ||
-                (numChunks && maxChunks && *numChunks > *maxChunks) ||
-                (capacityAddress && numChunks && static_cast<int64_t>(*numChunks) * layout.elementsPerChunk > capacity) ||
-                (capacityAddress && maxChunks && static_cast<int64_t>(*maxChunks) * layout.elementsPerChunk != capacity))
+            if (!numChunks || !maxChunks || *numChunks < requiredChunks || *numChunks > *maxChunks ||
+                *maxChunks <= 0 || static_cast<int64_t>(*numChunks) * layout.elementsPerChunk < count ||
+                static_cast<int64_t>(*maxChunks) * layout.elementsPerChunk != capacity)
             {
                 report.failures.push_back("object chunk capacity relationships are inconsistent");
                 return report;

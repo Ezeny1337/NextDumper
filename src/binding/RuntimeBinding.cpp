@@ -11,11 +11,35 @@ namespace nextdumper::binding
             return false;
         if (itemSerialOffset < -1 || (itemSerialOffset >= 0 && itemSerialOffset > itemStride - 4))
             return false;
+        const int64_t objectsEnd = int64_t{objectsOffset} + static_cast<int64_t>(sizeof(uintptr_t));
+        const auto overlaps = [](int64_t left, int64_t leftSize, int64_t right, int64_t rightSize)
+        { return left < right + rightSize && right < left + leftSize; };
         if (kind == ObjectContainerKind::Chunked)
-            return elementsPerChunk > 0;
+        {
+            if (maxElementsOffset < 0 || numChunksOffset < 0 || maxChunksOffset < 0 || elementsPerChunk <= 0 ||
+                overlaps(objectsOffset, sizeof(uintptr_t), numElementsOffset, sizeof(int32_t)) ||
+                overlaps(objectsOffset, sizeof(uintptr_t), maxElementsOffset, sizeof(int32_t)) ||
+                overlaps(objectsOffset, sizeof(uintptr_t), numChunksOffset, sizeof(int32_t)) ||
+                overlaps(objectsOffset, sizeof(uintptr_t), maxChunksOffset, sizeof(int32_t)) ||
+                overlaps(numElementsOffset, sizeof(int32_t), maxElementsOffset, sizeof(int32_t)) ||
+                overlaps(numElementsOffset, sizeof(int32_t), numChunksOffset, sizeof(int32_t)) ||
+                overlaps(numElementsOffset, sizeof(int32_t), maxChunksOffset, sizeof(int32_t)) ||
+                overlaps(maxElementsOffset, sizeof(int32_t), numChunksOffset, sizeof(int32_t)) ||
+                overlaps(maxElementsOffset, sizeof(int32_t), maxChunksOffset, sizeof(int32_t)) ||
+                overlaps(numChunksOffset, sizeof(int32_t), maxChunksOffset, sizeof(int32_t)))
+                return false;
+            if (!chunkFieldsValidated)
+            {
+                const int64_t expectedMaxElements = int64_t{objectsOffset} + 2 * sizeof(uintptr_t);
+                return maxElementsOffset == expectedMaxElements &&
+                       numElementsOffset == expectedMaxElements + sizeof(int32_t) &&
+                       maxChunksOffset == expectedMaxElements + 2 * sizeof(int32_t) &&
+                       numChunksOffset == expectedMaxElements + 3 * sizeof(int32_t);
+            }
+            return true;
+        }
         if (maxElementsOffset < 0)
             return false;
-        const int64_t objectsEnd = int64_t{objectsOffset} + static_cast<int64_t>(sizeof(uintptr_t));
         return (int64_t{numElementsOffset} + 4 <= objectsOffset || numElementsOffset >= objectsEnd) &&
                (int64_t{maxElementsOffset} + 4 <= objectsOffset || maxElementsOffset >= objectsEnd) &&
                (int64_t{numElementsOffset} + 4 <= maxElementsOffset ||
