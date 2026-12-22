@@ -77,72 +77,58 @@ namespace nextdumper::ue::schema_probe
             return false;
         }
 
-        // 源码变体将 int16/int32 的 MinAlignment 置于 PropertiesSize 之后
-        // 高位为零的小值无法确立成员宽度
-        bool minAlignmentWidth2Plausible = false;
-        bool minAlignmentWidth4Plausible = false;
-        if (!sizeCandidates.empty())
+        schema.ustruct.minAlignment = -1;
+        schema.ustruct.minAlignmentWidth = 0;
+        schema.ustruct.minAlignmentState = SchemaCapabilityState::Unknown;
+        if (sizeCandidates.size() == 1)
         {
             const int32_t alignmentOffset = sizeCandidates.front().offset + 4;
             const std::array<std::pair<uintptr_t, int32_t>, 3> alignmentSamples = {
                 std::pair{*guid, 16}, std::pair{*color, 4},
                 std::pair{*vector, sizeCandidates.front().vectorSize}};
-            for (const int32_t width : {2, 4})
+            bool allReadable = true;
+            bool allPlausible = true;
+            std::string evidence = "UStruct MinAlignment observation: offset=" + std::to_string(alignmentOffset) +
+                                   " width=unknown samples=";
+            for (size_t index = 0; index < alignmentSamples.size(); ++index)
             {
-                std::string evidence = "UStruct alignment candidate: offset=" + std::to_string(alignmentOffset) +
-                                       " width=" + std::to_string(width) +
-                                       " selected=0 sample_encoding=address/struct_size/raw/read_error/transferred samples=";
-                bool allPlausible = true;
-                for (size_t index = 0; index < alignmentSamples.size(); ++index)
+                const auto &[object, size] = alignmentSamples[index];
+                const auto address = Add(object, alignmentOffset);
+                std::array<uint8_t, 4> bytes{};
+                const auto read = address
+                                      ? memory_.ReadFreshBytes(*address, bytes.data(), bytes.size())
+                                      : ::nextdumper::memory::ReadResult{
+                                            ::nextdumper::memory::ReadError::InvalidArgument, 0, bytes.size(), 0};
+                uint16_t shortValue = 0;
+                uint32_t longValue = 0;
+                if (read.Ok())
                 {
-                    const auto &[object, size] = alignmentSamples[index];
-                    const auto address = Add(object, alignmentOffset);
-                    int32_t raw = 0;
-                    int16_t shortRaw = 0;
-                    std::array<uint8_t, 4> bytes{};
-                    const auto read = address && memory_.IsReadable(*address, static_cast<size_t>(width))
-                                          ? memory_.ReadBytes(*address, bytes.data(), static_cast<size_t>(width))
-                                          : ::nextdumper::memory::ReadResult{
-                                                ::nextdumper::memory::ReadError::UnreadableRange,
-                                                address.value_or(0), static_cast<size_t>(width), 0};
-                    const bool readable = read.Ok();
-                    if (width == 2)
-                    {
-                        std::memcpy(&shortRaw, bytes.data(), sizeof(shortRaw));
-                        raw = shortRaw;
-                    }
-                    else
-                        std::memcpy(&raw, bytes.data(), sizeof(raw));
-                    const bool plausible = readable && raw > 0 && raw <= size &&
-                                           (raw & (raw - 1)) == 0 && size % raw == 0;
-                    allPlausible = allPlausible && plausible;
-                    if (index != 0)
-                        evidence += ",";
-                    evidence += Hex(object) + "/" + std::to_string(size) + "/" +
-                                (readable ? std::to_string(raw) : "unreadable") + "/" +
-                                std::to_string(static_cast<int>(read.error)) + "/" + std::to_string(read.transferred);
+                    std::memcpy(&shortValue, bytes.data(), sizeof(shortValue));
+                    std::memcpy(&longValue, bytes.data(), sizeof(longValue));
                 }
-                report.evidence.push_back(evidence + " all_plausible=" + std::to_string(allPlausible) +
-                                          " basis=after-validated-properties-size");
-                if (width == 2)
-                    minAlignmentWidth2Plausible = allPlausible;
-                else
-                    minAlignmentWidth4Plausible = allPlausible;
+                const auto plausible = [size](uint32_t value)
+                { return value > 0 && value <= static_cast<uint32_t>(size) && (value & (value - 1)) == 0; };
+                allReadable = allReadable && read.Ok();
+                allPlausible = allPlausible && read.Ok() && plausible(shortValue) && plausible(longValue) &&
+                               shortValue == longValue;
+                if (index != 0)
+                    evidence += ",";
+                evidence += Hex(object) + "/" + std::to_string(size) + "/" +
+                            (read.Ok() ? std::to_string(longValue) : "unreadable") + "/" +
+                            std::to_string(static_cast<int>(read.error)) + "/" + std::to_string(read.transferred);
             }
-            if (minAlignmentWidth2Plausible || minAlignmentWidth4Plausible)
+            report.evidence.push_back(evidence + " all_readable=" + std::to_string(allReadable) +
+                                      " small_value_consensus=" + std::to_string(allPlausible));
+            if (allReadable && allPlausible)
             {
                 schema.ustruct.minAlignment = alignmentOffset;
-                if (minAlignmentWidth2Plausible != minAlignmentWidth4Plausible)
-                {
-                    schema.ustruct.minAlignmentWidth = minAlignmentWidth4Plausible ? 4 : 2;
-                    schema.ustruct.minAlignmentState = SchemaCapabilityState::Validated;
-                }
-                else
-                    schema.ustruct.minAlignmentState = SchemaCapabilityState::Observed;
+                schema.ustruct.minAlignmentState = SchemaCapabilityState::Observed;
                 report.evidence.push_back("resolved UStruct::MinAlignment offset=" + std::to_string(alignmentOffset) +
                                           " state=" + SchemaCapabilityStateName(schema.ustruct.minAlignmentState) +
                                           " width=" + std::to_string(schema.ustruct.minAlignmentWidth));
             }
+            else
+                report.evidence.push_back("UStruct::MinAlignment remains unknown; required independent width evidence is unavailable");
         }
 
         const auto structObject = FindObjectByName(schema, names_.structClass);

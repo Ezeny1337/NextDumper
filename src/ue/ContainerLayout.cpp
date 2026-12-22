@@ -163,7 +163,8 @@ namespace nextdumper::ue
         case ir::PropertyKind::Struct:
         {
             const auto type = types.find(reference.referencedObject);
-            if (type != types.end() && type->second->size == reference.elementSize && type->second->minAlignment > 0)
+            if (type != types.end() && type->second->size == reference.elementSize &&
+                type->second->minAlignmentWidthSelected && type->second->minAlignment > 0)
                 return type->second->minAlignment;
             return std::nullopt;
         }

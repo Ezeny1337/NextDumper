@@ -1158,52 +1158,56 @@ namespace nextdumper::reflection
             type.layoutConflicts.push_back("type full name could not be resolved");
         }
         type.size = *size;
-        const int32_t minAlignmentOffset =
-            schema_.ustruct.minAlignment >= 0
-                ? schema_.ustruct.minAlignment
-                : (schema_.ustruct.propertiesSizeOffset >= 0 && schema_.ustruct.propertiesSizeOffset <= INT32_MAX - 4
-                       ? schema_.ustruct.propertiesSizeOffset + 4
-                       : -1);
-        if (minAlignmentOffset >= 0)
+        if (schema_.ustruct.minAlignmentState == ::nextdumper::ue::SchemaCapabilityState::Validated &&
+            schema_.ustruct.minAlignment >= 0 &&
+            (schema_.ustruct.minAlignmentWidth == 2 || schema_.ustruct.minAlignmentWidth == 4))
         {
-            const auto address = Add(object, minAlignmentOffset);
+            const auto address = Add(object, schema_.ustruct.minAlignment);
             std::array<uint8_t, 4> bytes{};
-            if (address && memory_.IsReadable(*address, bytes.size()) &&
-                memory_.ReadBytes(*address, bytes.data(), bytes.size()).Ok())
+            const size_t width = static_cast<size_t>(schema_.ustruct.minAlignmentWidth);
+            if (address && memory_.ReadFreshBytes(*address, bytes.data(), width).Ok())
             {
-                int16_t shortValue = 0;
-                int32_t longValue = 0;
-                uint32_t raw = 0;
-                std::memcpy(&shortValue, bytes.data(), sizeof(shortValue));
-                std::memcpy(&longValue, bytes.data(), sizeof(longValue));
-                std::memcpy(&raw, bytes.data(), sizeof(raw));
-                type.minAlignmentRaw = raw;
-                // PropertiesSize 可能排除最终对齐填充
-                const auto plausible = [](int32_t value)
-                { return value > 0 && (value & (value - 1)) == 0; };
-                if (schema_.ustruct.minAlignmentWidth == 2 && plausible(shortValue))
+                uint32_t value = 0;
+                std::memcpy(&value, bytes.data(), width);
+                type.minAlignmentRaw = value;
+                if (value > 0 && value <= static_cast<uint32_t>(*size) && (value & (value - 1)) == 0)
                 {
-                    type.minAlignment = shortValue;
+                    type.minAlignment = static_cast<int32_t>(value);
                     type.minAlignmentWidthSelected = true;
                     type.minAlignmentStatus = "validated-width";
-                }
-                else if (schema_.ustruct.minAlignmentWidth == 4 && plausible(longValue))
-                {
-                    type.minAlignment = longValue;
-                    type.minAlignmentWidthSelected = true;
-                    type.minAlignmentStatus = "validated-width";
-                }
-                else if (plausible(shortValue) && plausible(longValue) && shortValue == longValue)
-                {
-                    type.minAlignment = shortValue;
-                    type.minAlignmentStatus = "value-consensus-width-unresolved";
                 }
                 else
-                    type.minAlignmentStatus = "value-consensus-unavailable";
+                    type.minAlignmentStatus = "validated-layout-value-invalid";
             }
             else
                 type.minAlignmentStatus = "unreadable";
         }
+        else if (schema_.ustruct.minAlignmentState == ::nextdumper::ue::SchemaCapabilityState::Observed &&
+                 schema_.ustruct.minAlignment >= 0)
+        {
+            const auto address = Add(object, schema_.ustruct.minAlignment);
+            uint32_t raw = 0;
+            if (address && memory_.ReadFreshBytes(*address, &raw, sizeof(raw)).Ok())
+            {
+                type.minAlignmentRaw = raw;
+                const uint16_t shortValue = static_cast<uint16_t>(raw);
+                const auto plausible = [size = *size](uint32_t value)
+                { return value > 0 && value <= static_cast<uint32_t>(size) && (value & (value - 1)) == 0; };
+                if (raw <= UINT16_MAX && plausible(shortValue) && plausible(raw))
+                {
+                    type.minAlignment = static_cast<int32_t>(raw);
+                    type.minAlignmentStatus = "value-consensus-width-unresolved";
+                }
+                else
+                    type.minAlignmentStatus = "width-unresolved";
+            }
+            else
+                type.minAlignmentStatus = "unreadable";
+        }
+        else
+            type.minAlignmentStatus = schema_.ustruct.minAlignmentState == ::nextdumper::ue::SchemaCapabilityState::NotApplicable
+                                          ? "not-applicable"
+                                          : "unknown";
         const auto properties = objects_.StructProperties(object);
         if (properties)
             ReadProperties(*properties, type, ir.stats);
