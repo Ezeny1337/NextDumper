@@ -61,9 +61,11 @@ namespace nextdumper::analysis
         [[nodiscard]] bool Complete() const
         {
             return BlocksOffset >= 0 && BlocksOffset <= 4096 && BlocksBit >= 1 && BlocksBit <= 24 &&
-                   EntryStride >= 1 && EntryStride <= 64 && HeaderOffset >= 0 && HeaderOffset <= 64 &&
+                   (EntryStride == 2 || EntryStride == 4) && HeaderOffset >= 0 && HeaderOffset <= 64 &&
                    StringOffset >= HeaderOffset + 2 && StringOffset <= 128 &&
-                   LengthShift >= 1 && LengthShift <= 15 && WideMask != 0;
+                   LengthShift >= 1 && LengthShift <= 15 && WideMask != 0 &&
+                   (WideMask & static_cast<uint16_t>(WideMask - 1)) == 0 &&
+                   WideMask < (uint32_t{1} << LengthShift);
         }
 
         [[nodiscard]] bool operator==(const NamePoolFields &other) const = default;

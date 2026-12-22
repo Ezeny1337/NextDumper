@@ -220,7 +220,8 @@ namespace nextdumper::analysis
             NameTextCodec Decoder;
             uint64_t Bytes = 0;
             bool CodeShape = false;
-            bool MultipleStrides = false;
+            uintptr_t SourceTable = 0;
+            std::set<int32_t> Strides;
             std::array<uint64_t, kKnownSamples> EntryOffsets{};
             std::vector<uint8_t> Snapshot;
         };
@@ -247,6 +248,7 @@ namespace nextdumper::analysis
         {
             NamePoolFields Fields;
             std::vector<EvidenceStep> Evidence;
+            uintptr_t TableAddress = 0;
         };
 
         struct Root
@@ -507,16 +509,23 @@ namespace nextdumper::analysis
                         result_.ResourceLimitReached = true;
                         break;
                     }
-                    if (contract.Family == NameStoreFamily::Pool && contract.NamePool.Complete())
+                    if (contract.Family == NameStoreFamily::Pool && contract.NamePool.Complete() &&
+                        contract.Root != 0 && contract.NamePool.BlocksOffset >= 0)
                     {
+                        const auto tableAddress = Add(contract.Root, static_cast<uint64_t>(contract.NamePool.BlocksOffset));
+                        if (!tableAddress)
+                        {
+                            result_.ValidationIncomplete = true;
+                            continue;
+                        }
                         NamePoolFields fields = contract.NamePool;
                         fields.BlocksOffset = 0;
                         const auto found = std::find_if(poolShapes_.begin(), poolShapes_.end(),
                                                         [&](const PoolShape &shape)
-                                                        { return shape.Fields == fields; });
+                                                        { return shape.TableAddress == *tableAddress && shape.Fields == fields; });
                         if (found == poolShapes_.end())
                         {
-                            PoolShape shape{fields, {}};
+                            PoolShape shape{fields, {}, *tableAddress};
                             AppendEvidence(shape.Evidence, contract.Evidence);
                             poolShapes_.push_back(std::move(shape));
                         }
@@ -651,7 +660,7 @@ namespace nextdumper::analysis
                     anchor.Unknown = true;
                     return anchor;
                 }
-                const auto tryPool = [&](const NamePoolFields &fields, bool codeShape)
+                const auto tryPool = [&](const NamePoolFields &fields, bool codeShape, uintptr_t sourceTable = 0)
                 {
                     uint16_t header = 0;
                     if (fields.HeaderOffset < 0 || fields.HeaderOffset > 64 || fields.StringOffset < fields.HeaderOffset + 2 ||
@@ -670,6 +679,8 @@ namespace nextdumper::analysis
                         prefix.Fields = fields;
                         prefix.Decoder = decoder;
                         prefix.CodeShape = codeShape;
+                        prefix.SourceTable = sourceTable;
+                        prefix.Strides.insert(fields.EntryStride);
                         const ProbeState state = PoolKnownPrefix(firstBlock, fields, decoder, bytes, &prefix);
                         prefix.Bytes = bytes;
                         // 未成立的组合不会使根失效，已确认前缀在 Finish 中逐字节复核
@@ -680,12 +691,12 @@ namespace nextdumper::analysis
                                                                       {
                                                                           return value.CodeShape == codeShape &&
                                                                                  SamePoolObservation(value, prefix) &&
-                                                                                 (!codeShape || value.Fields == prefix.Fields);
+                                                                                 (!codeShape || (value.Fields == prefix.Fields &&
+                                                                                                 value.SourceTable == prefix.SourceTable));
                                                                       });
                             if (sameObservation != anchor.Pools.end())
                             {
-                                sameObservation->MultipleStrides = sameObservation->MultipleStrides ||
-                                                                   sameObservation->Fields.EntryStride != fields.EntryStride;
+                                sameObservation->Strides.insert(fields.EntryStride);
                                 continue;
                             }
                             if (anchor.Pools.size() >= options_.MaxCandidates)
@@ -699,7 +710,7 @@ namespace nextdumper::analysis
                     }
                 };
                 for (const PoolShape &shape : poolShapes_)
-                    tryPool(shape.Fields, true);
+                    tryPool(shape.Fields, true, shape.TableAddress);
                 for (int32_t text = 2; text <= 128 && !memory_.Stopped(); text += 2)
                 {
                     if (static_cast<size_t>(text + 4) > probe.Size || NoneDecoders(probe.Bytes.data() + text).empty())
@@ -800,6 +811,8 @@ namespace nextdumper::analysis
                 ++result_.Tables;
                 for (const PoolPrefix &prefix : anchor.Pools)
                 {
+                    if (prefix.CodeShape && prefix.SourceTable != address)
+                        continue;
                     if (prefix.CodeShape)
                     {
                         NameStoreContract contract;
@@ -808,7 +821,7 @@ namespace nextdumper::analysis
                         contract.NamePool = prefix.Fields;
                         const auto shape = std::find_if(poolShapes_.begin(), poolShapes_.end(),
                                                         [&](const PoolShape &value)
-                                                        { return value.Fields == prefix.Fields; });
+                                                        { return value.TableAddress == address && value.Fields == prefix.Fields; });
                         if (shape != poolShapes_.end())
                             AppendEvidence(contract.Evidence, shape->Evidence);
                         TryCandidate(std::move(contract), tableIndex, prefix.Bytes, &prefix);
@@ -1465,7 +1478,7 @@ namespace nextdumper::analysis
                     const Table &table = tables_[candidate.TableIndex];
                     auto contract = candidate.Contract;
                     contract.State = ContractState::Observed;
-                    if (candidate.Prefix->MultipleStrides)
+                    if (candidate.Prefix->Strides.size() > 1)
                         contract.NamePool.EntryStride = 0;
                     contract.Evidence.push_back({EvidenceKind::DataTable, contract.Root, table.FirstBlock});
                     NameValidation validation;
@@ -1480,7 +1493,7 @@ namespace nextdumper::analysis
                     validation.Failure = candidate.UnresolvedReason;
                     validation.FailureDetail = "known_entries=" + std::to_string(kKnownSamples) +
                                                " block_id_witnesses=unmeasured wide_mask_witnesses=unmeasured";
-                    if (candidate.Prefix->MultipleStrides)
+                    if (candidate.Prefix->Strides.size() > 1)
                         validation.FailureDetail += " stride_witnesses=insufficient";
                     result_.Contracts.push_back(std::move(contract));
                     result_.Validations.push_back(std::move(validation));

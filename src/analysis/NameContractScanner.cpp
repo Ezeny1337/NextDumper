@@ -76,7 +76,6 @@ namespace nextdumper::analysis
             uint8_t Shift = 0;
             uint8_t Width = 0;
             uint64_t IdMask = 0;
-            int EntryReg = -1;
 
             uintptr_t GlobalSite = 0;
             uintptr_t ShiftSite = 0;
@@ -1108,7 +1107,6 @@ namespace nextdumper::analysis
                         role.Width = source.Width;
                         role.EntryIndexSite = source.EntryIndexSite;
                         role.EntrySite = site;
-                        role.EntryReg = instruction.Dest;
                         Assign(instruction.Dest, role);
                         return;
                     }
@@ -1313,11 +1311,6 @@ namespace nextdumper::analysis
                         Role header = base;
                         header.LengthShift = instruction.Shift;
                         header.LengthSite = site;
-                        if (header.EntryReg >= 0 && static_cast<size_t>(header.EntryReg) < roles_.size())
-                        {
-                            roles_[static_cast<size_t>(header.EntryReg)].LengthShift = instruction.Shift;
-                            roles_[static_cast<size_t>(header.EntryReg)].LengthSite = site;
-                        }
                         Assign(instruction.Base, header);
                         Role length = header;
                         length.Kind = RoleKind::Length;
@@ -1433,16 +1426,11 @@ namespace nextdumper::analysis
                 case InstructionKind::TestBit:
                 {
                     const Role base = CopyRole(instruction.Base);
-                    if (base.Kind == RoleKind::Header && instruction.Bit < 16)
+                    if (base.Kind == RoleKind::Header && instruction.Bit == 0)
                     {
                         Role role = base;
                         role.WideMask = static_cast<uint16_t>(uint16_t{1} << instruction.Bit);
                         role.TestSite = site;
-                        if (role.EntryReg >= 0 && static_cast<size_t>(role.EntryReg) < roles_.size())
-                        {
-                            roles_[static_cast<size_t>(role.EntryReg)].WideMask = role.WideMask;
-                            roles_[static_cast<size_t>(role.EntryReg)].TestSite = site;
-                        }
                         Assign(instruction.Base, role);
                         Record(role, site);
                     }

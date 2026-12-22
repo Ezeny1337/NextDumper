@@ -55,7 +55,9 @@ namespace nextdumper::binding
     {
         return blocksOffset >= 0 && blocksBit >= 1 && blocksBit <= 24 && (entryStride == 2 || entryStride == 4) &&
                entryHeaderOffset >= 0 && entryHeaderOffset <= 64 && entryStringOffset >= entryHeaderOffset + 2 &&
-               entryStringOffset <= 128 && entryLengthShift >= 0 && entryLengthShift < 16 && entryWideMask != 0 &&
+               entryStringOffset <= 128 && entryLengthShift >= 1 && entryLengthShift < 16 && entryWideMask != 0 &&
+               (entryWideMask & static_cast<uint16_t>(entryWideMask - 1)) == 0 &&
+               entryWideMask < (uint32_t{1} << entryLengthShift) &&
                currentBlockFromBlocks.has_value() == byteCursorFromBlocks.has_value();
     }
 
