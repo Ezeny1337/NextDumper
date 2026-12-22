@@ -65,7 +65,6 @@ namespace nextdumper::ue
     EngineFeatures SchemaCatalog::FeaturesForLayout(SchemaLayoutVariant layout)
     {
         EngineFeatures result;
-        result.useNamePool = true;
         result.enumUsesFNameData = false;
         // 在源码的运行时布局中，反射出的 FProperty/UProperty ArrayDim 字段仍保持为 int32 类型
         // UHT 参数描述符有独立契约，不能用于推断运行时字段宽度

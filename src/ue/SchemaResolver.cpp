@@ -74,6 +74,7 @@ namespace nextdumper::ue
         const auto session = CreateSchemaProbeSession(memory, binding, names);
         const schema_probe::SchemaProbeContext probe{memory, binding, names, 0, 0, session->bootstrap, *session};
         EngineSchema schema;
+        schema.features.useNamePool = binding.names.kind == ::nextdumper::binding::NameContainerKind::Pool;
         const uint64_t discoveryFailuresBefore = memory.Stats().failures;
         const bool resolved = probe.ResolveUObjectSchema(schema, report);
         const uint64_t discoveryReadFailures = memory.Stats().failures - discoveryFailuresBefore;

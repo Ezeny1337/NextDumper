@@ -789,7 +789,9 @@ namespace nextdumper::generation::detail
         stream << "inline constexpr std::uint8_t TargetPointerWidth = "
                << static_cast<unsigned int>(module_.pointerWidth) << ";\n\n";
         stream << "inline constexpr bool UsesFProperty = " << (schema_.features.useFProperty ? "true" : "false") << ";\n";
-        stream << "inline constexpr bool UsesNamePool = " << (schema_.features.useNamePool ? "true" : "false") << ";\n";
+        stream << "inline constexpr bool UsesNamePool = "
+               << (binding_.names.kind == ::nextdumper::binding::NameContainerKind::Pool ? "true" : "false")
+               << ";\n";
         stream << "inline constexpr bool CasePreservingName = " << (schema_.features.casePreservingName ? "true" : "false") << ";\n";
         stream << "inline constexpr bool OutlineNumberName = " << (schema_.features.outlineNumberName ? "true" : "false") << ";\n";
         stream << "inline constexpr bool LargeWorldCoordinates = " << (schema_.features.largeWorldCoordinates ? "true" : "false") << ";\n";
