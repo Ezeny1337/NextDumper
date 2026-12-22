@@ -4,6 +4,7 @@
 #include <array>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -507,16 +508,40 @@ namespace nextdumper::analysis
                                                size_t sampleCount)
         {
             std::vector<ItemLayout> layouts;
+            if (sampleCount == 0 || sampleCount > static_cast<size_t>(INT32_MAX) || sampleCount - 1 > (std::numeric_limits<size_t>::max() - sizeof(uintptr_t)) / 64)
+                return layouts;
+            std::vector<uint8_t> prefix((sampleCount - 1) * 64 + sizeof(uintptr_t));
+            const bool prefixReadable = memory.IsReadable(storage, prefix.size()) &&
+                                        memory.ReadBytes(storage, prefix.data(), prefix.size()).Ok();
             for (int32_t stride = 8; stride <= 64; stride += 4)
             {
-                std::vector<ObjectSample> live;
+                std::vector<ObjectSample> possible;
+                possible.reserve(sampleCount);
                 for (size_t index = 0; index < sampleCount; ++index)
                 {
                     const auto item = AddOffset(storage, static_cast<int64_t>(index) * stride);
+                    if (!item)
+                        break;
                     uintptr_t object = 0;
-                    if (item && ReadPointer(memory, *item, object) && object != 0 &&
-                        IsLikelyObject(memory, object))
-                        live.push_back({static_cast<int32_t>(index), object});
+                    bool read = false;
+                    if (prefixReadable)
+                    {
+                        std::memcpy(&object, prefix.data() + index * static_cast<size_t>(stride), sizeof(object));
+                        read = true;
+                    }
+                    else
+                        read = ReadPointer(memory, *item, object);
+                    if (read && object != 0 && memory.IsReadable(object, sizeof(uintptr_t)))
+                        possible.push_back({static_cast<int32_t>(index), object});
+                }
+                if (possible.size() < 8)
+                    continue;
+                std::vector<ObjectSample> live;
+                live.reserve(possible.size());
+                for (const ObjectSample &candidate : possible)
+                {
+                    if (IsLikelyObject(memory, candidate.Address))
+                        live.push_back(candidate);
                 }
                 if (live.size() < 8)
                     continue;
