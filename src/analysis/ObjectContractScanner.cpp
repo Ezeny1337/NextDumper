@@ -482,7 +482,7 @@ namespace nextdumper::analysis
                                                size_t sampleCount)
         {
             std::vector<ItemLayout> layouts;
-            for (const int32_t stride : {8, 16, 24, 32})
+            for (const int32_t stride = 8; stride <= 64; stride += 4)
             {
                 std::vector<ObjectSample> live;
                 for (size_t index = 0; index < sampleCount; ++index)

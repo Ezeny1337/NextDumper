@@ -366,6 +366,7 @@ namespace nextdumper::binding
         }
 
         constexpr std::array<int32_t, 8> samples = {1, 4, 8, 20, 50, 100, 250, 500};
+        const int32_t pointerSize = static_cast<int32_t>(sizeof(uintptr_t));
         for (int32_t candidateObjectOffset = 0; candidateObjectOffset <= 0x30; candidateObjectOffset += 4)
         {
             for (int32_t candidateStride = 8; candidateStride <= 0x40; candidateStride += 4)
@@ -374,6 +375,8 @@ namespace nextdumper::binding
                 for (int32_t index : samples)
                 {
                     if (chunked && elementsPerChunk <= 0)
+                        continue;
+                    if (chunked && index >= elementsPerChunk)
                         continue;
                     const int32_t localIndex = chunked ? index % elementsPerChunk : index;
                     const auto item = Scaled(firstStorage, localIndex, candidateStride);
@@ -390,6 +393,8 @@ namespace nextdumper::binding
 
                 for (int32_t candidateIndexOffset = 0; candidateIndexOffset <= 0x80 - 4; candidateIndexOffset += 4)
                 {
+                    if (Overlaps(candidateObjectOffset, pointerSize, candidateIndexOffset, 4))
+                        continue;
                     size_t matches = 0;
                     for (const auto &[index, object] : objects)
                     {
@@ -401,7 +406,6 @@ namespace nextdumper::binding
                     }
                     if (matches < 3)
                         continue;
-
                     objectOffset = candidateObjectOffset;
                     itemStride = candidateStride;
                     indexOffset = candidateIndexOffset;
@@ -1013,6 +1017,7 @@ namespace nextdumper::binding
                                 layout.itemStride = chunkShape.stride;
                                 layout.itemIndexOffset = chunkShape.indexOffset;
                                 layout.packedPointers = packed != 0;
+                                layout.chunkFieldsValidated = true;
                                 AddUniqueObjectCandidate(result.Layouts, std::move(layout),
                                                          0.35 + 0.65 * chunkShape.confidence, maxCandidates,
                                                          result.candidateOverflow);
@@ -1055,30 +1060,34 @@ namespace nextdumper::binding
             chunkOffsets = {0};
             break;
         case RootTarget::GUObjectArray:
-            chunkOffsets = {16, 24, 0, 32};
-            break;
         case RootTarget::Unknown:
-            chunkOffsets = {0, 16, 24};
+            for (int32_t offset = 0; offset <= 0x40 - static_cast<int32_t>(sizeof(uintptr_t));
+                 offset += static_cast<int32_t>(sizeof(uintptr_t)))
+                chunkOffsets.push_back(offset);
             break;
         case RootTarget::NamePool:
             return result;
         }
 
         constexpr int32_t kElementsPerChunk = 64 * 1024;
+        const int32_t pointerSize = static_cast<int32_t>(sizeof(uintptr_t));
         struct FieldLayout
         {
             int32_t maxElements;
             int32_t count;
             int32_t maxChunks;
             int32_t numChunks;
-            const char *name;
+            int32_t shift;
         };
-        constexpr std::array<FieldLayout, 3> kFieldLayouts = {{
-            {16, 20, 24, 28, "stock"},
-            {24, 28, 32, 36, "plus8"},
-            {32, 36, 40, 44, "plus16"},
-        }};
-        constexpr std::array<int32_t, 16> kSamples = {0, 1, 2, 4, 8, 16, 32, 64,
+        std::array<FieldLayout, 3> fieldLayouts{};
+        const std::array<int32_t, 3> headerShifts = {0, pointerSize, pointerSize * 2};
+        for (size_t index = 0; index < headerShifts.size(); ++index)
+        {
+            const int32_t maxElements = 2 * pointerSize + headerShifts[index];
+            fieldLayouts[index] = {maxElements, maxElements + 4, maxElements + 8, maxElements + 12,
+                                   headerShifts[index]};
+        }
+        constexpr std::array<int32_t, 17> kSamples = {0, 1, 2, 3, 4, 8, 16, 32, 64,
                                                       128, 256, 512, 1024, 2048, 4096, 8192, 16384};
 
         struct Shape
@@ -1086,8 +1095,8 @@ namespace nextdumper::binding
             int32_t stride = 0;
             int32_t indexOffset = 0;
             int32_t tested = 0;
-            int32_t empty = 0;
             int32_t valid = 0;
+            bool packed = false;
             double confidence = 0.0;
         };
 
@@ -1114,7 +1123,7 @@ namespace nextdumper::binding
                 continue;
             }
 
-            for (const FieldLayout &fieldLayout : kFieldLayouts)
+            for (const FieldLayout &fieldLayout : fieldLayouts)
             {
                 const auto maxAddress = Add(*chunkArray, static_cast<uintptr_t>(fieldLayout.maxElements));
                 const auto countAddress = Add(*chunkArray, static_cast<uintptr_t>(fieldLayout.count));
@@ -1129,7 +1138,7 @@ namespace nextdumper::binding
                     !ReadInt32(memory_, *maxChunksAddress, rawMaxChunks) ||
                     !ReadInt32(memory_, *numChunksAddress, rawNumChunks))
                 {
-                    result.Evidence.push_back(rootPrefix + " field_layout=" + fieldLayout.name +
+                    result.Evidence.push_back(rootPrefix + " field_shift=" + std::to_string(fieldLayout.shift) +
                                               " status=rejected reason=field-unreadable raw=" +
                                               DescribeRawFields(memory_, *chunkArray));
                     continue;
@@ -1141,13 +1150,13 @@ namespace nextdumper::binding
 
                 std::string prefix = "root=" + Hex(root) + " target=" + RootTargetName(target) +
                                      " chunk_offset=" + std::to_string(chunkOffset) +
-                                     " field_layout=" + fieldLayout.name +
+                                     " field_shift=" + std::to_string(fieldLayout.shift) +
                                      " objects=" + Hex(objects) +
                                      " count=" + std::to_string(count) +
                                      " max_elements=" + std::to_string(maxElements) +
                                      " max_chunks=" + std::to_string(maxChunks) +
                                      " num_chunks=" + std::to_string(numChunks);
-                if (count < 64 || count > 0x08000000 || maxElements < count || maxElements > 0x08000000 ||
+                if (count < 8 || count > 0x08000000 || maxElements < count || maxElements > 0x08000000 ||
                     maxChunks <= 0 || numChunks <= 0 || numChunks > maxChunks)
                 {
                     result.Evidence.push_back(prefix + " status=rejected reason=field-relations");
@@ -1170,106 +1179,51 @@ namespace nextdumper::binding
                         continue;
 
                     std::vector<Shape> shapes;
-                    for (const int32_t stride : {24, 16, 32})
+                    const int32_t firstIndexOffset = std::max(pointerSize, 4);
+                    for (int packed = 0; packed <= (pointerSize == 8 ? 1 : 0); ++packed)
                     {
-                        for (const int32_t indexOffset : {12, 36})
+                        for (int32_t stride = 8; stride <= 0x40; stride += 4)
                         {
-                            Shape shape;
-                            shape.stride = stride;
-                            shape.indexOffset = indexOffset;
-                            const auto validateIndex = [&](int32_t index)
+                            std::vector<std::pair<int32_t, uintptr_t>> objectsAtSamples;
+                            for (const int32_t index : kSamples)
                             {
-                                if (index < 0 || index >= count)
-                                    return;
-                                ++shape.tested;
-                                const int32_t chunkIndex = index / elementsPerChunk;
-                                const int32_t withinChunk = index % elementsPerChunk;
-                                if (chunkIndex >= numChunks)
-                                    return;
-                                const auto chunkSlot = Scaled(objects, chunkIndex, static_cast<int32_t>(sizeof(uintptr_t)));
-                                if (!chunkSlot)
-                                    return;
+                                if (index >= count || index >= elementsPerChunk)
+                                    continue;
+                                const auto chunkSlot = Scaled(objects, 0, pointerSize);
                                 uintptr_t rawChunk = 0;
-                                if (!ReadPointer(*chunkSlot, rawChunk))
-                                    return;
+                                if (!chunkSlot || !ReadPointer(*chunkSlot, rawChunk))
+                                    continue;
                                 const uintptr_t chunk = decode.objectChunk(rawChunk, *chunkSlot);
                                 if (chunk == 0 || !memory_.IsReadable(chunk, sizeof(uintptr_t)))
-                                    return;
-                                const auto itemAddress = Scaled(chunk, withinChunk, stride);
-                                if (!itemAddress)
-                                    return;
+                                    continue;
+                                const auto itemAddress = Scaled(chunk, index, stride);
                                 uintptr_t rawObject = 0;
-                                if (!ReadPointer(*itemAddress, rawObject))
-                                    return;
-                                const uintptr_t object = decode.objectPointer(rawObject, *itemAddress);
-                                if (object == 0)
+                                if (!itemAddress || !ReadPointer(*itemAddress, rawObject))
+                                    continue;
+                                const uintptr_t object = decode.objectPointer(
+                                    UnpackObjectItemPointer(rawObject, packed != 0), *itemAddress);
+                                if (object != 0 && IsLikelyObject(memory_, object))
+                                    objectsAtSamples.emplace_back(index, object);
+                            }
+                            if (objectsAtSamples.size() < 5)
+                                continue;
+                            for (int32_t indexOffset = firstIndexOffset; indexOffset <= 0x80 - 4; indexOffset += 4)
+                            {
+                                size_t valid = 0;
+                                for (const auto &[index, object] : objectsAtSamples)
                                 {
-                                    ++shape.empty;
-                                    return;
+                                    const auto address = Add(object, static_cast<uintptr_t>(indexOffset));
+                                    int32_t reportedIndex = 0;
+                                    if (address && ReadInt32(memory_, *address, reportedIndex) &&
+                                        decode.objectIndex(reportedIndex, *address) == index)
+                                        ++valid;
                                 }
-                                if (!IsLikelyObject(memory_, object))
-                                    return;
-                                const auto indexAddress = Add(object, static_cast<uintptr_t>(indexOffset));
-                                int32_t reportedIndex = 0;
-                                if (!indexAddress || !ReadInt32(memory_, *indexAddress, reportedIndex) ||
-                                    decode.objectIndex(reportedIndex, *indexAddress) != index)
-                                    return;
-
-                                const auto classAddress = Add(object, 16);
-                                const auto nameAddress = Add(object, 24);
-                                const auto displayAddress = Add(object, 28);
-                                const auto numberAddress = Add(object, 32);
-                                uintptr_t classPointer = 0;
-                                int32_t comparisonIndex = 0;
-                                int32_t displayIndex = 0;
-                                int32_t number = 0;
-                                if (!classAddress || !nameAddress || !displayAddress || !numberAddress ||
-                                    !ReadPointer(*classAddress, classPointer) ||
-                                    !ReadInt32(memory_, *nameAddress, comparisonIndex) ||
-                                    !ReadInt32(memory_, *displayAddress, displayIndex) ||
-                                    !ReadInt32(memory_, *numberAddress, number))
-                                    return;
-                                if (classPointer == 0 || !IsLikelyObject(memory_, classPointer))
-                                    return;
-                                if (comparisonIndex == 0 && displayIndex == 0)
-                                    return;
-                                const auto classDisplay = Add(classPointer, 28);
-                                int32_t classDisplayIndex = 0;
-                                if (!classDisplay || !ReadInt32(memory_, *classDisplay, classDisplayIndex))
-                                    return;
-
-                                const auto outer32 = Add(object, 32);
-                                const auto outer36 = Add(object, 36);
-                                bool outerValid = false;
-                                for (const auto &outerAddress : {outer36, outer32})
-                                {
-                                    if (!outerAddress)
-                                        continue;
-                                    uintptr_t outer = 0;
-                                    if (ReadPointer(*outerAddress, outer) && (outer == 0 || IsLikelyObject(memory_, outer)))
-                                    {
-                                        outerValid = true;
-                                        break;
-                                    }
-                                }
-                                if (!outerValid)
-                                    return;
-                                ++shape.valid;
-                            };
-
-                            for (const int32_t index : kSamples)
-                                validateIndex(index);
-                            const std::array<int32_t, 6> tailSamples = {
-                                count - 1, count / 2, std::min(count - 1, elementsPerChunk - 1),
-                                std::min(count - 1, elementsPerChunk), std::min(count - 1, 2 * elementsPerChunk - 1),
-                                std::min(count - 1, 2 * elementsPerChunk)};
-                            for (const int32_t index : tailSamples)
-                                validateIndex(index);
-
-                            const int32_t nonEmpty = shape.tested - shape.empty;
-                            shape.confidence = nonEmpty > 0 ? static_cast<double>(shape.valid) / nonEmpty : 0.0;
-                            if (shape.valid >= 5 && nonEmpty >= 5 && shape.confidence >= 0.80)
-                                shapes.push_back(shape);
+                                const double confidence = static_cast<double>(valid) /
+                                                          static_cast<double>(objectsAtSamples.size());
+                                if (valid >= 5 && valid == objectsAtSamples.size())
+                                    shapes.push_back({stride, indexOffset, static_cast<int32_t>(objectsAtSamples.size()),
+                                                      static_cast<int32_t>(valid), packed != 0, confidence});
+                            }
                         }
                     }
 
@@ -1279,41 +1233,46 @@ namespace nextdumper::binding
                         result.Evidence.push_back(prefix + " status=rejected reason=no-consistent-item-shape");
                         continue;
                     }
-                    std::sort(shapes.begin(), shapes.end(), [](const Shape &left, const Shape &right)
-                              {
-                                  if ((left.indexOffset == 12) != (right.indexOffset == 12))
-                                      return left.indexOffset == 12;
-                                  if (left.valid != right.valid)
-                                      return left.valid > right.valid;
-                                  return left.confidence > right.confidence; });
-                    const Shape &best = shapes.front();
-                    ObjectContainerLayout layout;
-                    layout.kind = ObjectContainerKind::Chunked;
-                    layout.objectsOffset = chunkOffset;
-                    layout.maxElementsOffset = chunkOffset + fieldLayout.maxElements;
-                    layout.numElementsOffset = chunkOffset + fieldLayout.count;
-                    layout.maxChunksOffset = chunkOffset + fieldLayout.maxChunks;
-                    layout.numChunksOffset = chunkOffset + fieldLayout.numChunks;
-                    layout.elementsPerChunk = elementsPerChunk;
-                    layout.itemObjectOffset = 0;
-                    layout.itemStride = best.stride;
-                    layout.itemIndexOffset = best.indexOffset;
-                    layout.packedPointers = false;
-                    layout.chunkFieldsValidated = true;
-                    if (!layout.IsValid())
+                    for (const Shape &shape : shapes)
                     {
-                        result.Evidence.push_back(prefix + " status=rejected reason=layout-invalid");
-                        continue;
+                        const int64_t maxElementsOffset = static_cast<int64_t>(chunkOffset) + fieldLayout.maxElements;
+                        const int64_t countOffset = static_cast<int64_t>(chunkOffset) + fieldLayout.count;
+                        const int64_t maxChunksOffset = static_cast<int64_t>(chunkOffset) + fieldLayout.maxChunks;
+                        const int64_t numChunksOffset = static_cast<int64_t>(chunkOffset) + fieldLayout.numChunks;
+                        if (maxElementsOffset > INT32_MAX || countOffset > INT32_MAX ||
+                            maxChunksOffset > INT32_MAX || numChunksOffset > INT32_MAX)
+                        {
+                            result.Evidence.push_back(prefix + " status=rejected reason=field-offset-overflow");
+                            continue;
+                        }
+                        ObjectContainerLayout layout;
+                        layout.kind = ObjectContainerKind::Chunked;
+                        layout.objectsOffset = chunkOffset;
+                        layout.maxElementsOffset = static_cast<int32_t>(maxElementsOffset);
+                        layout.numElementsOffset = static_cast<int32_t>(countOffset);
+                        layout.maxChunksOffset = static_cast<int32_t>(maxChunksOffset);
+                        layout.numChunksOffset = static_cast<int32_t>(numChunksOffset);
+                        layout.elementsPerChunk = elementsPerChunk;
+                        layout.itemObjectOffset = 0;
+                        layout.itemStride = shape.stride;
+                        layout.itemIndexOffset = shape.indexOffset;
+                        layout.packedPointers = shape.packed;
+                        layout.chunkFieldsValidated = true;
+                        if (!layout.IsValid())
+                        {
+                            result.Evidence.push_back(prefix + " status=rejected reason=layout-invalid");
+                            continue;
+                        }
+                        AddUniqueObjectCandidate(result.Layouts, layout, 0.90 + 0.10 * shape.confidence,
+                                                 maxCandidates, result.candidateOverflow);
+                        result.Evidence.push_back(prefix + " item_stride=" + std::to_string(shape.stride) +
+                                                  " item_index=" + std::to_string(shape.indexOffset) +
+                                                  " packed_pointers=" + std::to_string(shape.packed) +
+                                                  " valid=" + std::to_string(shape.valid) +
+                                                  " tested=" + std::to_string(shape.tested) +
+                                                  " confidence=" + std::to_string(shape.confidence) +
+                                                  " status=accepted");
                     }
-                    AddUniqueObjectCandidate(result.Layouts, layout, 0.90 + 0.10 * best.confidence, maxCandidates,
-                                             result.candidateOverflow);
-                    result.Evidence.push_back(prefix + " item_stride=" + std::to_string(best.stride) +
-                                              " item_index=" + std::to_string(best.indexOffset) +
-                                              " valid=" + std::to_string(best.valid) +
-                                              " tested=" + std::to_string(best.tested) +
-                                              " empty=" + std::to_string(best.empty) +
-                                              " confidence=" + std::to_string(best.confidence) +
-                                              " status=accepted");
                 }
             }
         }
