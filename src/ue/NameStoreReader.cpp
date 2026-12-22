@@ -187,7 +187,10 @@ namespace nextdumper::ue
         size_t end = 0;
         while (end < bytes.size() && bytes[end] != 0)
             ++end;
-        return std::string(reinterpret_cast<const char *>(bytes.data()), end);
+        const std::string result(reinterpret_cast<const char *>(bytes.data()), end);
+        if (!decoding::IsPrintableUtf8(result))
+            return std::nullopt;
+        return result;
     }
 
     std::optional<std::string> NameStoreReader::ReadUtf16AsUtf8(uintptr_t address, size_t length) const
@@ -272,7 +275,10 @@ namespace nextdumper::ue
                         std::vector<uint8_t> decoded(raw.begin(), end);
                         if (!decode_.nameText(decoded, address, false))
                             return std::nullopt;
-                        return std::string(decoded.begin(), decoded.end());
+                        const std::string result(decoded.begin(), decoded.end());
+                        if (!decoding::IsPrintableUtf8(result))
+                            return std::nullopt;
+                        return result;
                     }
                 }
                 else
