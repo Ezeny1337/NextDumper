@@ -236,6 +236,28 @@ namespace nextdumper::ue::schema_probe
                                       nearSummary);
             return false;
         }
+        if (schema.features.useFProperty)
+        {
+            std::vector<PropertyTailCandidate> distinct;
+            for (const PropertyTailCandidate &candidate : tailCandidates)
+            {
+                const auto equivalent = std::find_if(distinct.begin(), distinct.end(), [&](const PropertyTailCandidate &other)
+                                                     { return candidate.header.arrayDim == other.header.arrayDim &&
+                                                              candidate.header.elementSize == other.header.elementSize &&
+                                                              candidate.propertyFlags == other.propertyFlags &&
+                                                              candidate.offsetInternal == other.offsetInternal; });
+                if (equivalent == distinct.end())
+                    distinct.push_back(candidate);
+            }
+            if (distinct.size() > 1)
+            {
+                report.ambiguous = true;
+                report.failures.push_back("FProperty core layout has multiple non-equivalent physical tuples; candidates=" +
+                                          std::to_string(distinct.size()));
+                return false;
+            }
+            tailCandidates = std::move(distinct);
+        }
         // 相同源码布局优先级下，等价语义证据无法唯一确定偏移
         if (tailCandidates.size() > 1 &&
             tailCandidates[0].header.sourceLayout == tailCandidates[1].header.sourceLayout &&
