@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "nextdumper/common/UeHardcodedNames.hpp"
+#include "nextdumper/decoding/NameTextCodec.hpp"
 
 namespace nextdumper::analysis
 {
@@ -196,14 +197,9 @@ namespace nextdumper::analysis
             if (!wide)
                 return std::all_of(bytes.begin(), bytes.end(), [](uint8_t byte)
                                    { return byte >= 0x20 && byte <= 0x7E; });
-            for (size_t offset = 0; offset < bytes.size(); offset += 2)
-            {
-                uint16_t value = 0;
-                std::memcpy(&value, bytes.data() + offset, sizeof(value));
-                if (value < 0x20 || value == 0x7F || (value >= 0xD800 && value <= 0xDFFF))
-                    return false;
-            }
-            return true;
+            std::string decoded;
+            return decoding::DecodeUtf16LeToUtf8(bytes.data(), bytes.size(), decoded) &&
+                   decoding::IsPrintableUtf8(decoded);
         }
 
         using Path = std::vector<std::pair<uintptr_t, uintptr_t>>;

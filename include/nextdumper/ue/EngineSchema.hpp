@@ -193,6 +193,7 @@ namespace nextdumper::ue
         }
     };
 
+    [[nodiscard]] bool IsValidFNameLayout(const FNameSchema &schema, const EngineFeatures &features);
     [[nodiscard]] FNamePhysicalLayout GetFNamePhysicalLayout(const FNameSchema &schema);
 
     struct UObjectSchema

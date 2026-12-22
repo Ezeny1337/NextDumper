@@ -99,7 +99,7 @@ namespace nextdumper::ue::schema_probe
         schema.fname.number = 0x4;
 
         const NameStoreReader bootstrapNames(memory_, binding_.nameRoot.address, binding_.names, binding_.decode,
-                                             schema.fname, schema.features);
+                                             schema.fname, schema.features, true);
 
         // 通过已验证的 name 容器解码候选的 int32 值，以此定位 FName 字段
         // 一个有效的字段必须能在多个互不相关的 UObject 上生成合理的名称，而绝不能仅仅依靠单个可读的索引
@@ -129,7 +129,7 @@ namespace nextdumper::ue::schema_probe
                     continue;
                 rawNameIndex = binding_.decode.nameIndex(rawNameIndex, *address);
                 const auto name = bootstrapNames.ReadName(rawNameIndex);
-                if (name && !name->empty() && name->size() <= 1024)
+                if (name && !name->empty())
                 {
                     ++hits;
                     uniqueNames.insert(*name);
@@ -205,24 +205,33 @@ namespace nextdumper::ue::schema_probe
             int32_t displayConsistentHits = 0;
             int32_t displayMismatchHits = 0;
             int32_t displayNoneHits = 0;
+            int32_t displayUnicodeUnresolved = 0;
             int32_t numberReadable = 0;
             int32_t nonZeroNumberHits = 0;
             int32_t numberIndexHits = 0;
+            int32_t outlinedNumberHits = 0;
+            int32_t matchingOutlinedDisplayNumbers = 0;
             int32_t uniqueNames = 0;
+
+            [[nodiscard]] FNameSchema Schema() const
+            {
+                FNameSchema result;
+                result.comparisonIndex = 0;
+                result.size = size;
+                result.numberLayout = outlineNumber ? FNameNumberLayout::Outlined : FNameNumberLayout::Inline;
+                result.displayLayout = displayLayout;
+                result.displayIndex = casePreserving
+                                          ? (outlineNumber || displayLayout == FNameDisplayLayout::BeforeNumber ? 0x4 : 0x8)
+                                          : -1;
+                result.number = outlineNumber
+                                    ? -1
+                                    : (displayLayout == FNameDisplayLayout::BeforeNumber ? 0x8 : 0x4);
+                return result;
+            }
 
             [[nodiscard]] FNamePhysicalLayout PhysicalLayout() const
             {
-                const int32_t displayIndex = casePreserving
-                                                 ? (outlineNumber || displayLayout == FNameDisplayLayout::BeforeNumber ? 0x4 : 0x8)
-                                                 : -1;
-                const int32_t number = outlineNumber
-                                           ? -1
-                                           : (displayLayout == FNameDisplayLayout::BeforeNumber ? 0x8 : 0x4);
-                return FNamePhysicalLayout{size,
-                                           0,
-                                           number,
-                                           displayIndex,
-                                           outlineNumber ? FNameNumberLayout::Outlined : FNameNumberLayout::Inline};
+                return GetFNamePhysicalLayout(Schema());
             }
         };
         std::vector<FNameLayoutCandidate> fnameCandidates;
@@ -301,27 +310,16 @@ namespace nextdumper::ue::schema_probe
             if (hasUObjectHint && overlapsKnownField(schema.uobject.name, candidate.size))
                 continue;
             // FName 的物理布局只由其自身字段的证据决定；Outer 搜索依赖最终 FName 宽度，须在选定后执行
-            FNameSchema candidateSchema;
-            candidateSchema.comparisonIndex = 0;
-            candidateSchema.size = candidate.size;
-            candidateSchema.numberLayout = candidate.outlineNumber ? FNameNumberLayout::Outlined
-                                                                   : FNameNumberLayout::Inline;
-            candidateSchema.displayLayout = candidate.displayLayout;
-            candidateSchema.displayIndex = candidate.casePreserving
-                                               ? (candidate.outlineNumber ||
-                                                          candidate.displayLayout == FNameDisplayLayout::BeforeNumber
-                                                      ? 0x4
-                                                      : 0x8)
-                                               : -1;
-            candidateSchema.number = candidate.outlineNumber
-                                         ? -1
-                                         : (candidate.displayLayout == FNameDisplayLayout::BeforeNumber ? 0x8 : 0x4);
+            const FNameSchema candidateSchema = candidate.Schema();
             EngineFeatures candidateFeatures{};
             candidateFeatures.casePreservingName = candidate.casePreserving;
             candidateFeatures.outlineNumberName = candidate.outlineNumber;
             candidateFeatures.fnameDisplayLayout = candidate.displayLayout;
+            if (!IsValidFNameLayout(candidateSchema, candidateFeatures))
+                continue;
             const NameStoreReader candidateNames(memory_, binding_.nameRoot.address, binding_.names,
-                                                 binding_.decode, candidateSchema, candidateFeatures);
+                                                 binding_.decode, candidateSchema, candidateFeatures,
+                                                 candidate.outlineNumber);
             std::unordered_set<std::string> candidateNamesSeen;
             for (const auto &[index, object] : samples)
             {
@@ -335,6 +333,11 @@ namespace nextdumper::ue::schema_probe
                     continue;
                 rawComparisonIndex = binding_.decode.nameIndex(rawComparisonIndex, *address);
                 const auto comparisonName = candidateNames.ReadName(rawComparisonIndex);
+                std::optional<uint32_t> comparisonNumber;
+                if (candidate.outlineNumber)
+                    comparisonNumber = candidateNames.ReadOutlinedNumber(rawComparisonIndex);
+                if (comparisonNumber)
+                    ++candidate.outlinedNumberHits;
                 if (comparisonName && !comparisonName->empty())
                 {
                     ++candidate.comparisonHits;
@@ -349,11 +352,24 @@ namespace nextdumper::ue::schema_probe
                     {
                         rawDisplayIndex = binding_.decode.nameIndex(rawDisplayIndex, *displayAddress);
                         const auto displayName = candidateNames.ReadName(rawDisplayIndex);
+                        std::optional<uint32_t> displayNumber;
+                        if (candidate.outlineNumber)
+                            displayNumber = candidateNames.ReadOutlinedNumber(rawDisplayIndex);
+                        if (comparisonNumber && displayNumber && *comparisonNumber == *displayNumber)
+                            ++candidate.matchingOutlinedDisplayNumbers;
                         if (displayName && !displayName->empty())
                         {
                             ++candidate.displayHits;
                             if (comparisonName && asciiEqualIgnoreCase(*displayName, *comparisonName))
                                 ++candidate.displayConsistentHits;
+                            else if (comparisonName &&
+                                     (!std::all_of(displayName->begin(), displayName->end(),
+                                                   [](unsigned char value)
+                                                   { return value < 0x80; }) ||
+                                      !std::all_of(comparisonName->begin(), comparisonName->end(),
+                                                   [](unsigned char value)
+                                                   { return value < 0x80; })))
+                                ++candidate.displayUnicodeUnresolved;
                             else if (asciiEqualIgnoreCase(*displayName, "None"))
                                 ++candidate.displayNoneHits;
                             else
@@ -382,6 +398,8 @@ namespace nextdumper::ue::schema_probe
             if (candidate.casePreserving && !hasPositiveDisplayEvidence(candidate))
                 continue;
             if (candidate.numberIndexHits * 2 > static_cast<int32_t>(samples.size()))
+                continue;
+            if (candidate.outlineNumber && candidate.outlinedNumberHits < 2)
                 continue;
             if (candidate.comparisonHits < 8 || candidate.uniqueNames < 8)
                 continue;
@@ -413,7 +431,9 @@ namespace nextdumper::ue::schema_probe
         const auto fnameScore = [](const FNameLayoutCandidate &candidate)
         {
             return candidate.comparisonHits * 10 + candidate.uniqueNames * 5 +
-                   candidate.numberReadable * 4 + candidate.displayConsistentHits * 2;
+                   candidate.displayConsistentHits * 2 + candidate.nonZeroNumberHits * 2 +
+                   candidate.outlinedNumberHits * 8 +
+                   candidate.matchingOutlinedDisplayNumbers * 4;
         };
         const auto betterFNameEvidence = [](const FNameLayoutCandidate &left, const FNameLayoutCandidate &right)
         {
@@ -423,9 +443,11 @@ namespace nextdumper::ue::schema_probe
                 return left.uniqueNames > right.uniqueNames;
             if (left.displayConsistentHits != right.displayConsistentHits)
                 return left.displayConsistentHits > right.displayConsistentHits;
-            if (left.numberReadable != right.numberReadable)
-                return left.numberReadable > right.numberReadable;
-            return left.nonZeroNumberHits > right.nonZeroNumberHits;
+            if (left.nonZeroNumberHits != right.nonZeroNumberHits)
+                return left.nonZeroNumberHits > right.nonZeroNumberHits;
+            if (left.matchingOutlinedDisplayNumbers != right.matchingOutlinedDisplayNumbers)
+                return left.matchingOutlinedDisplayNumbers > right.matchingOutlinedDisplayNumbers;
+            return left.outlinedNumberHits > right.outlinedNumberHits;
         };
         std::sort(fnameCandidates.begin(), fnameCandidates.end(), [&](const FNameLayoutCandidate &left, const FNameLayoutCandidate &right)
                   {
@@ -434,11 +456,11 @@ namespace nextdumper::ue::schema_probe
                       return leftScore != rightScore ? leftScore > rightScore : betterFNameEvidence(left, right); });
         const auto sameFNameEvidence = [](const FNameLayoutCandidate &left, const FNameLayoutCandidate &right)
         {
-            return left.comparisonHits == right.comparisonHits &&
-                   left.displayHits == right.displayHits && left.displayConsistentHits == right.displayConsistentHits &&
-                   left.displayMismatchHits == right.displayMismatchHits && left.displayNoneHits == right.displayNoneHits &&
-                   left.numberReadable == right.numberReadable && left.nonZeroNumberHits == right.nonZeroNumberHits &&
-                   left.numberIndexHits == right.numberIndexHits && left.uniqueNames == right.uniqueNames;
+            return left.comparisonHits == right.comparisonHits && left.displayConsistentHits == right.displayConsistentHits &&
+                   left.nonZeroNumberHits == right.nonZeroNumberHits &&
+                   left.outlinedNumberHits == right.outlinedNumberHits &&
+                   left.matchingOutlinedDisplayNumbers == right.matchingOutlinedDisplayNumbers &&
+                   left.uniqueNames == right.uniqueNames;
         };
         if (fnameCandidates.size() > 1 && sameFNameEvidence(fnameCandidates[0], fnameCandidates[1]))
         {
@@ -454,18 +476,7 @@ namespace nextdumper::ue::schema_probe
         schema.features.casePreservingName = selectedFName.casePreserving;
         schema.features.outlineNumberName = selectedFName.outlineNumber;
         schema.features.fnameDisplayLayout = selectedFName.displayLayout;
-        schema.fname.size = selectedFName.size;
-        schema.fname.numberLayout = selectedFName.outlineNumber ? FNameNumberLayout::Outlined
-                                                                : FNameNumberLayout::Inline;
-        schema.fname.displayLayout = selectedFName.displayLayout;
-        schema.fname.displayIndex = selectedFName.casePreserving
-                                        ? (selectedFName.outlineNumber || selectedFName.displayLayout == FNameDisplayLayout::BeforeNumber
-                                               ? 0x4
-                                               : 0x8)
-                                        : -1;
-        schema.fname.number = selectedFName.outlineNumber
-                                  ? -1
-                                  : (selectedFName.displayLayout == FNameDisplayLayout::BeforeNumber ? 0x8 : 0x4);
+        schema.fname = selectedFName.Schema();
         const NameStoreReader names(memory_, binding_.nameRoot.address, binding_.names, binding_.decode,
                                     schema.fname, schema.features);
         report.evidence.push_back("resolved FName layout; size=" + std::to_string(schema.fname.size) +
@@ -478,7 +489,13 @@ namespace nextdumper::ue::schema_probe
                                   " display_consistent=" + std::to_string(selectedFName.displayConsistentHits) +
                                   " display_mismatch=" + std::to_string(selectedFName.displayMismatchHits) +
                                   " display_none=" + std::to_string(selectedFName.displayNoneHits) +
+                                  " display_unicode_unresolved=" + std::to_string(selectedFName.displayUnicodeUnresolved) +
                                   " number_readable=" + std::to_string(selectedFName.numberReadable) +
+                                  " nonzero_number_values=" + std::to_string(selectedFName.nonZeroNumberHits) +
+                                  " number_index_matches=" + std::to_string(selectedFName.numberIndexHits) +
+                                  " outlined_number_hits=" + std::to_string(selectedFName.outlinedNumberHits) +
+                                  " matching_outlined_display_numbers=" +
+                                  std::to_string(selectedFName.matchingOutlinedDisplayNumbers) +
                                   " unique_names=" + std::to_string(selectedFName.uniqueNames) +
                                   " source=" + std::string(hasUObjectHint ? "analysis-constrained" : "candidate"));
 

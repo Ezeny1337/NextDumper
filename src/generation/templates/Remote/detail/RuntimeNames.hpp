@@ -198,7 +198,12 @@ namespace NextDumper
                 return ReadStatus::InvalidHeader;
             if (length == 0)
             {
-                const std::int32_t indexOffset = layout.poolStringOffset + (layout.poolStringOffset == 6 ? 2 : 0);
+                if (binding_.fname.numberInline || (header & layout.entryWideMask) != 0 ||
+                    (layout.entryHeaderOffset != 0 && layout.entryHeaderOffset != 4) ||
+                    layout.poolStringOffset != layout.entryHeaderOffset + static_cast<std::int32_t>(sizeof(header)))
+                    return ReadStatus::InvalidHeader;
+                const std::int32_t indexOffset = layout.entryHeaderOffset + static_cast<std::int32_t>(sizeof(header)) +
+                                                 (layout.entryHeaderOffset == 4 ? static_cast<std::int32_t>(sizeof(header)) : 0);
                 TargetAddress baseIndexAddress = 0, numberAddress = 0;
                 std::int32_t baseIndex = -1;
                 std::uint32_t number = 0;
@@ -213,6 +218,22 @@ namespace NextDumper
                 numberedRead = ReadExact(numberAddress, &number, sizeof(number));
                 if (!numberedRead.Ok())
                     return numberedRead.status;
+                if (baseIndex < 0 || baseIndex == index || number == 0)
+                    return ReadStatus::InvalidHeader;
+                TargetAddress baseEntry = 0;
+                std::size_t baseAvailable = 0;
+                numberedRead = LocateNameEntry(baseIndex, baseEntry, baseAvailable);
+                if (numberedRead != ReadStatus::Ok)
+                    return numberedRead;
+                TargetAddress baseHeaderAddress = 0;
+                std::uint16_t baseHeader = 0;
+                if (!Add(baseEntry, static_cast<std::uint32_t>(layout.entryHeaderOffset), baseHeaderAddress))
+                    return ReadStatus::AddressOverflow;
+                numberedRead = ReadExact(baseHeaderAddress, &baseHeader, sizeof(baseHeader));
+                if (!numberedRead.Ok())
+                    return numberedRead;
+                if ((baseHeader >> layout.entryLengthShift) == 0)
+                    return ReadStatus::InvalidHeader;
                 status = ReadNameEntry(baseIndex, name, depth + 1);
                 if (status != ReadStatus::Ok)
                     return status;

@@ -67,9 +67,9 @@ namespace nextdumper::generation
             return result;
         }
         if ((context_.Module().pointerWidth != 4 && context_.Module().pointerWidth != 8) ||
-            (context_.Schema().fname.size != 4 && context_.Schema().fname.size != 8 && context_.Schema().fname.size != 12))
+            !ue::IsValidFNameLayout(context_.Schema().fname, context_.Schema().features))
         {
-            result.error = "target pointer width or FName size is invalid for SDK description generation";
+            result.error = "target pointer width or FName layout is invalid for SDK description generation";
             return result;
         }
         if (std::any_of(reflection_.types.begin(), reflection_.types.end(), [](const ir::TypeIR &type)

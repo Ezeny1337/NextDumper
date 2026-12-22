@@ -12,6 +12,7 @@
 
 #include "nextdumper/common/Hex.hpp"
 #include "nextdumper/common/UeHardcodedNames.hpp"
+#include "nextdumper/decoding/NameTextCodec.hpp"
 
 namespace nextdumper::analysis
 {
@@ -345,36 +346,42 @@ namespace nextdumper::analysis
                 return std::all_of(bytes.begin(), bytes.end(), [](uint8_t value)
                                    { return value >= 0x20 && value <= 0x7E; });
             }
-            if (bytes.size() % sizeof(uint16_t) != 0)
-                return false;
-            for (size_t offset = 0; offset < bytes.size(); offset += sizeof(uint16_t))
-            {
-                uint16_t value = 0;
-                std::memcpy(&value, bytes.data() + offset, sizeof(value));
-                if (value < 0x20 || value == 0x7F || (value >= 0xD800 && value <= 0xDFFF))
-                    return false;
-            }
-            return true;
+            std::string decoded;
+            return decoding::DecodeUtf16LeToUtf8(bytes.data(), bytes.size(), decoded) &&
+                   decoding::IsPrintableUtf8(decoded);
         }
 
         bool DecodesTo(const EntryRead &entry, const NameTextCodec &decoder,
                        std::string_view expected)
         {
-            if (entry.Length == 0 || entry.Wide || entry.Length != expected.size())
+            if (entry.Length == 0)
                 return false;
             std::vector<uint8_t> text = entry.Text;
             if (!decoder.Apply(text.data(), text.size(), entry.Length, entry.Wide))
                 return false;
-            return std::memcmp(text.data(), expected.data(), expected.size()) == 0;
+            if (entry.Wide)
+            {
+                std::string decoded;
+                return decoding::DecodeUtf16LeToUtf8(text.data(), text.size(), decoded) && decoded == expected;
+            }
+            return entry.Length == expected.size() && std::memcmp(text.data(), expected.data(), expected.size()) == 0;
         }
 
         std::optional<std::string> DecodePrintable(const EntryRead &entry, const NameTextCodec &decoder)
         {
-            if (entry.Length == 0 || entry.Wide)
+            if (entry.Length == 0)
                 return std::nullopt;
             std::vector<uint8_t> text = entry.Text;
             if (!decoder.Apply(text.data(), text.size(), entry.Length, entry.Wide))
                 return std::nullopt;
+            if (entry.Wide)
+            {
+                std::string decoded;
+                if (!decoding::DecodeUtf16LeToUtf8(text.data(), text.size(), decoded) ||
+                    !decoding::IsPrintableUtf8(decoded))
+                    return std::nullopt;
+                return decoded;
+            }
             if (!std::all_of(text.begin(), text.end(), [](uint8_t value)
                              { return value >= 0x20 && value <= 0x7E; }))
                 return std::nullopt;
@@ -437,21 +444,35 @@ namespace nextdumper::analysis
             {
                 SequenceMatch match;
                 match.Decoder = decoder;
-                match.Walked = entries.size();
+                match.Walked = static_cast<size_t>(std::count_if(entries.begin(), entries.end(),
+                                                                 [](const WalkedEntry &walked)
+                                                                 { return walked.Entry.Length != 0; }));
                 std::vector<uint8_t> seen(knownIndex.size(), 0);
                 for (const WalkedEntry &walked : entries)
                 {
                     const EntryRead &entry = walked.Entry;
-                    if (entry.Length == 0 || entry.Wide)
+                    if (entry.Length == 0)
                         continue;
                     std::vector<uint8_t> text = entry.Text;
                     if (!decoder.Apply(text.data(), text.size(), entry.Length, entry.Wide))
                         continue;
-                    if (!std::all_of(text.begin(), text.end(), [](uint8_t value)
-                                     { return value >= 0x20 && value <= 0x7E; }))
-                        continue;
+                    std::string wideText;
+                    std::string_view name;
+                    if (entry.Wide)
+                    {
+                        if (!decoding::DecodeUtf16LeToUtf8(text.data(), text.size(), wideText) ||
+                            !decoding::IsPrintableUtf8(wideText))
+                            continue;
+                        name = wideText;
+                    }
+                    else
+                    {
+                        if (!std::all_of(text.begin(), text.end(), [](uint8_t value)
+                                         { return value >= 0x20 && value <= 0x7E; }))
+                            continue;
+                        name = std::string_view(reinterpret_cast<const char *>(text.data()), text.size());
+                    }
                     ++match.Plausible;
-                    const std::string_view name(reinterpret_cast<const char *>(text.data()), text.size());
                     const auto found = knownIndex.find(name);
                     if (found == knownIndex.end() || seen[found->second] != 0)
                         continue;

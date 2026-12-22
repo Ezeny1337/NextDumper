@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "nextdumper/ue/EngineSchema.hpp"
 #include "nextdumper/memory/MemorySource.hpp"
@@ -26,10 +27,12 @@ namespace nextdumper::ue
                         const NameContainerLayout &layout,
                         const DecodePlan &decode,
                         const FNameSchema &fname,
-                        const EngineFeatures &features);
+                        const EngineFeatures &features,
+                        bool allowOutlinedEntries = false);
 
         [[nodiscard]] std::optional<uintptr_t> EntryAt(int32_t index) const;
         [[nodiscard]] std::optional<std::string> ReadName(int32_t index) const;
+        [[nodiscard]] std::optional<uint32_t> ReadOutlinedNumber(int32_t index) const;
         [[nodiscard]] std::optional<std::string> ReadFName(uintptr_t fnameAddress) const;
         [[nodiscard]] std::optional<std::string> ReadComparisonName(uintptr_t fnameAddress) const;
 
@@ -40,6 +43,8 @@ namespace nextdumper::ue
             size_t available = 0;
         };
         [[nodiscard]] std::optional<EntryLocation> LocateEntry(int32_t index) const;
+        [[nodiscard]] std::optional<std::pair<int32_t, uint32_t>> ReadNumberedPayload(int32_t index,
+                                                                                      size_t available) const;
         [[nodiscard]] std::optional<std::string> ReadEntry(uintptr_t entry, size_t depth, size_t available,
                                                            int32_t expectedIndex) const;
         [[nodiscard]] std::optional<std::string> ReadBytesAsUtf8(uintptr_t address, size_t length) const;
@@ -52,7 +57,7 @@ namespace nextdumper::ue
         NameContainerLayout layout_;
         const DecodePlan &decode_;
         FNameSchema fname_;
-        EngineFeatures features_;
+        bool allowOutlinedEntries_ = false;
         mutable uint64_t boundaryGeneration_ = 0;
         mutable std::optional<uint32_t> currentBlock_;
         mutable uint32_t byteCursor_ = 0;

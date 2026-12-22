@@ -113,6 +113,41 @@ namespace nextdumper::ue
                                    schema.numberLayout};
     }
 
+    bool IsValidFNameLayout(const FNameSchema &schema, const EngineFeatures &features)
+    {
+        if ((schema.size != 4 && schema.size != 8 && schema.size != 12) ||
+            (schema.numberLayout != FNameNumberLayout::Inline && schema.numberLayout != FNameNumberLayout::Outlined) ||
+            schema.comparisonIndex < 0 || schema.comparisonIndex % 4 != 0 ||
+            schema.comparisonIndex > schema.size - 4 ||
+            features.casePreservingName != (schema.displayIndex >= 0) ||
+            features.outlineNumberName != (schema.numberLayout == FNameNumberLayout::Outlined) ||
+            features.fnameDisplayLayout != schema.displayLayout)
+            return false;
+        if (features.casePreservingName &&
+            (schema.displayIndex % 4 != 0 || schema.displayIndex > schema.size - 4 ||
+             (schema.displayLayout != FNameDisplayLayout::BeforeNumber &&
+              schema.displayLayout != FNameDisplayLayout::AfterNumber)))
+            return false;
+        if (!features.casePreservingName &&
+            (schema.displayIndex != -1 || schema.displayLayout != FNameDisplayLayout::None))
+            return false;
+        if (schema.numberLayout == FNameNumberLayout::Inline)
+        {
+            if (schema.number < 0 || schema.number % 4 != 0 || schema.number > schema.size - 4)
+                return false;
+        }
+        else if (schema.number != -1)
+            return false;
+
+        const auto overlaps = [](int32_t left, int32_t right)
+        { return left >= 0 && right >= 0 && left < right + 4 && right < left + 4; };
+        if (overlaps(schema.comparisonIndex, schema.number) || overlaps(schema.comparisonIndex, schema.displayIndex) ||
+            overlaps(schema.number, schema.displayIndex))
+            return false;
+        const int32_t end = std::max({schema.comparisonIndex, schema.number, schema.displayIndex}) + 4;
+        return end == schema.size;
+    }
+
     bool EngineSchema::HasSameReflectionLayout(const EngineSchema &other) const
     {
         EngineFeatures leftFeatures = features;
@@ -129,6 +164,8 @@ namespace nextdumper::ue
     {
         const bool base = validation.uobject && validation.fname && validation.structs;
         if (!base)
+            return false;
+        if (!IsValidFNameLayout(fname, features))
             return false;
         if (uobject.internalIndex < 0 || uobject.classPointer < 0 || uobject.name < 0 ||
             uobject.outer < 0 || uobject.flags < 0)

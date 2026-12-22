@@ -203,9 +203,11 @@ namespace NextDumper
         const auto &objects = binding_.objects;
         const auto &names = binding_.names;
         const auto &object = binding_.uobject;
+        const auto &fname = binding_.fname;
         const std::int32_t pointer = binding_.pointerWidth;
-        if ((binding_.pointerWidth != 4 && binding_.pointerWidth != 8) || binding_.fname.size <= 0 ||
-            binding_.fname.comparisonIndex < 0 || binding_.fname.comparisonIndex > binding_.fname.size - 4 ||
+        if ((binding_.pointerWidth != 4 && binding_.pointerWidth != 8) ||
+            (fname.size != 4 && fname.size != 8 && fname.size != 12) ||
+            fname.comparisonIndex < 0 || fname.comparisonIndex % 4 != 0 || fname.comparisonIndex > fname.size - 4 ||
             objects.objectsOffset < 0 || objects.numElementsOffset < 0 || objects.itemObjectOffset < 0 ||
             objects.itemStride <= 0 || objects.itemObjectOffset > objects.itemStride - pointer ||
             objects.itemIndexOffset < 0 || object.classOffset < 0 || object.internalIndexOffset < 0 ||
@@ -214,11 +216,19 @@ namespace NextDumper
         if (objects.itemSerialOffset < -1 ||
             (objects.itemSerialOffset >= 0 && objects.itemSerialOffset > objects.itemStride - 4))
             return false;
-        if (binding_.casePreservingName &&
-            (binding_.fname.displayIndex < 0 || binding_.fname.displayIndex > binding_.fname.size - 4))
+        if (binding_.casePreservingName != (fname.displayIndex >= 0) ||
+            (binding_.casePreservingName &&
+             (fname.displayIndex % 4 != 0 || fname.displayIndex > fname.size - 4)) ||
+            (!binding_.casePreservingName && fname.displayIndex != -1))
             return false;
-        if (binding_.fname.numberInline &&
-            (binding_.fname.number < 0 || binding_.fname.number > binding_.fname.size - 4))
+        if ((fname.numberInline && (fname.number < 0 || fname.number % 4 != 0 || fname.number > fname.size - 4)) ||
+            (!fname.numberInline && fname.number != -1))
+            return false;
+        const auto overlaps = [](std::int32_t left, std::int32_t right)
+        { return left >= 0 && right >= 0 && left < right + 4 && right < left + 4; };
+        if (overlaps(fname.comparisonIndex, fname.number) || overlaps(fname.comparisonIndex, fname.displayIndex) ||
+            overlaps(fname.number, fname.displayIndex) ||
+            std::max({fname.comparisonIndex, fname.number, fname.displayIndex}) + 4 != fname.size)
             return false;
         if (objects.kind != ObjectArrayKind::Fixed && objects.kind != ObjectArrayKind::Chunked)
             return false;

@@ -244,18 +244,30 @@ namespace nextdumper::analysis
                     return false;
                 const int32_t length = static_cast<int32_t>(header >> fields.LengthShift);
                 const bool wide = (header & fields.WideMask) != 0;
-                if (length <= 0 || length > 1024 || wide ||
+                const size_t width = wide ? sizeof(uint16_t) : sizeof(uint8_t);
+                if (length <= 0 || length > 1024 ||
                     static_cast<uint64_t>(fields.StringOffset) > publishedBytes - offset ||
-                    static_cast<uint64_t>(length) > publishedBytes - offset - static_cast<uint64_t>(fields.StringOffset))
+                    static_cast<uint64_t>(length) >
+                        (publishedBytes - offset - static_cast<uint64_t>(fields.StringOffset)) / width)
                     return false;
-                std::vector<uint8_t> text(static_cast<size_t>(length));
+                std::vector<uint8_t> text(static_cast<size_t>(length) * width);
                 const auto textAddress = entry ? AddOffset(*entry, fields.StringOffset) : std::nullopt;
                 if (!textAddress || !ReadExact(memory_, *textAddress, text.data(), text.size()) ||
-                    !decoder_.Apply(text.data(), text.size(), text.size(), false) ||
-                    !std::all_of(text.begin(), text.end(), [](uint8_t value)
-                                 { return value >= 0x20 && value <= 0x7E; }))
+                    !decoder_.Apply(text.data(), text.size(), static_cast<size_t>(length), wide))
                     return false;
-                out.assign(reinterpret_cast<const char *>(text.data()), text.size());
+                if (wide)
+                {
+                    if (!decoding::DecodeUtf16LeToUtf8(text.data(), text.size(), out) ||
+                        !decoding::IsPrintableUtf8(out))
+                        return false;
+                }
+                else
+                {
+                    if (!std::all_of(text.begin(), text.end(), [](uint8_t value)
+                                     { return value >= 0x20 && value <= 0x7E; }))
+                        return false;
+                    out.assign(reinterpret_cast<const char *>(text.data()), text.size());
+                }
                 return true;
             }
 
@@ -279,43 +291,56 @@ namespace nextdumper::analysis
                 const auto indexAddress = AddOffset(entry, fields.EntryIndexOffset);
                 uint32_t entryIndex = 0;
                 if (!indexAddress || !ReadExact(memory_, *indexAddress, &entryIndex, sizeof(entryIndex)) ||
-                    (entryIndex & 1u) != 0 || (entryIndex >> 1) != index)
+                    (entryIndex >> 1) != index)
                     return false;
+                const bool wide = (entryIndex & 1u) != 0;
+                const size_t width = wide ? sizeof(uint16_t) : sizeof(uint8_t);
                 const auto textAddress = AddOffset(entry, fields.StringOffset);
                 if (!textAddress)
                     return false;
-                const auto printable = [](uint8_t value)
-                { return value >= 0x20 && value <= 0x7E; };
                 // 按窗口读取并在本地找结尾零：逐字节读会把一次名称解析放大成上千次远程读取
                 constexpr size_t kTextWindow = 64;
-                std::array<uint8_t, 1024> text{};
-                size_t length = 0;
+                std::array<uint8_t, 1024 * sizeof(uint16_t)> text{};
+                size_t lengthBytes = 0;
                 bool terminated = false;
-                while (!terminated && length < text.size())
+                while (!terminated && lengthBytes < 1024 * width)
                 {
-                    const size_t want = std::min(kTextWindow, text.size() - length);
-                    const auto address = AddOffset(*textAddress, static_cast<int64_t>(length));
-                    if (!address || !ReadExact(memory_, *address, text.data() + length, want))
+                    const size_t want = std::min(kTextWindow * width, 1024 * width - lengthBytes);
+                    const auto address = AddOffset(*textAddress, static_cast<int64_t>(lengthBytes));
+                    if (!address || !ReadExact(memory_, *address, text.data() + lengthBytes, want))
                         return false;
-                    for (size_t position = length; position < length + want; ++position)
+                    for (size_t position = 0; position < want; position += width)
                     {
-                        if (text[position] == 0)
+                        if (text[position] == 0 && (!wide || text[position + 1] == 0))
                         {
-                            length = position;
+                            lengthBytes += position;
                             terminated = true;
                             break;
                         }
-                        if (!printable(text[position]))
+                        if (!wide && (text[position] < 0x20 || text[position] > 0x7E))
                             return false;
                     }
                     if (!terminated)
-                        length += want;
+                        lengthBytes += want;
                 }
-                if (!terminated || length == 0)
+                if (!terminated || lengthBytes == 0)
                     return false;
-                if (!decoder_.Apply(text.data(), length, length, false))
+                if (!decoder_.Apply(text.data(), lengthBytes, lengthBytes / width, wide))
                     return false;
-                out.assign(reinterpret_cast<const char *>(text.data()), length);
+                if (wide)
+                {
+                    if (!decoding::DecodeUtf16LeToUtf8(text.data(), lengthBytes, out) ||
+                        !decoding::IsPrintableUtf8(out))
+                        return false;
+                }
+                else
+                {
+                    if (!std::all_of(text.begin(), text.begin() + static_cast<ptrdiff_t>(lengthBytes),
+                                     [](uint8_t value)
+                                     { return value >= 0x20 && value <= 0x7E; }))
+                        return false;
+                    out.assign(reinterpret_cast<const char *>(text.data()), lengthBytes);
+                }
                 return true;
             }
 

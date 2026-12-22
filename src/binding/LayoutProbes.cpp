@@ -11,6 +11,7 @@
 
 #include "nextdumper/common/Hex.hpp"
 #include "nextdumper/common/UeHardcodedNames.hpp"
+#include "nextdumper/decoding/NameTextCodec.hpp"
 
 namespace nextdumper::binding
 {
@@ -355,23 +356,14 @@ namespace nextdumper::binding
             return false;
         if (!wide)
         {
+            if (!std::all_of(bytes.begin(), bytes.end(), [](uint8_t value)
+                             { return value >= 0x20 && value <= 0x7E; }))
+                return false;
             out.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
             return true;
         }
-
-        out.clear();
-        for (size_t offset = 0; offset < bytes.size(); offset += sizeof(char16_t))
-        {
-            char16_t character = 0;
-            std::memcpy(&character, bytes.data() + offset, sizeof(character));
-            if (character == 0)
-                break;
-            if (character < 0x80)
-                out.push_back(static_cast<char>(character));
-            else
-                out.push_back('?');
-        }
-        return true;
+        return decoding::DecodeUtf16LeToUtf8(bytes.data(), bytes.size(), out) &&
+               decoding::IsPrintableUtf8(out);
     }
 
     std::optional<std::string> NameLayoutProbe::ReadTerminatedString(uintptr_t address, bool wide,
@@ -450,18 +442,16 @@ namespace nextdumper::binding
             if (!decode.nameText(decoded, address, wide))
                 return std::nullopt;
             if (!wide)
-                return std::string(decoded.begin(), decoded.end());
-            std::string text;
-            text.reserve(decoded.size() / width);
-            for (size_t offset = 0; offset + sizeof(char16_t) <= decoded.size(); offset += sizeof(char16_t))
             {
-                char16_t character = 0;
-                std::memcpy(&character, decoded.data() + offset, sizeof(character));
-                if (character < 0x80)
-                    text.push_back(static_cast<char>(character));
-                else
-                    text.push_back('?');
+                if (!std::all_of(decoded.begin(), decoded.end(), [](uint8_t value)
+                                 { return value >= 0x20 && value <= 0x7E; }))
+                    return std::nullopt;
+                return std::string(decoded.begin(), decoded.end());
             }
+            std::string text;
+            if (!decoding::DecodeUtf16LeToUtf8(decoded.data(), decoded.size(), text) ||
+                !decoding::IsPrintableUtf8(text))
+                return std::nullopt;
             return text;
         }
         return std::nullopt;
@@ -759,9 +749,7 @@ namespace nextdumper::binding
                 }
                 std::string text;
                 if (!ReadEntry(entry, layout, decode, text) || text.empty() ||
-                    (sample == 0 && text != "None") ||
-                    !std::all_of(text.begin(), text.end(), [](unsigned char c)
-                                 { return c >= 0x20 && c <= 0x7E; }))
+                    (sample == 0 && text != "None"))
                 {
                     stopReason = "entry-unreadable-or-invalid-text";
                     break;

@@ -3,8 +3,9 @@
 #include <limits>
 #include <algorithm>
 #include <array>
-#include <span>
 #include <vector>
+
+#include "nextdumper/decoding/NameTextCodec.hpp"
 
 namespace nextdumper::ue
 {
@@ -28,29 +29,6 @@ namespace nextdumper::ue
             return AddOffset(address, uIndex * uStride);
         }
 
-        void AppendUtf8(std::string &out, uint32_t codePoint)
-        {
-            if (codePoint <= 0x7F)
-                out.push_back(static_cast<char>(codePoint));
-            else if (codePoint <= 0x7FF)
-            {
-                out.push_back(static_cast<char>(0xC0 | (codePoint >> 6)));
-                out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
-            }
-            else if (codePoint <= 0xFFFF)
-            {
-                out.push_back(static_cast<char>(0xE0 | (codePoint >> 12)));
-                out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
-                out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
-            }
-            else if (codePoint <= 0x10FFFF)
-            {
-                out.push_back(static_cast<char>(0xF0 | (codePoint >> 18)));
-                out.push_back(static_cast<char>(0x80 | ((codePoint >> 12) & 0x3F)));
-                out.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
-                out.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
-            }
-        }
     } // namespace
 
     NameStoreReader::NameStoreReader(const IMemorySource &memory,
@@ -58,8 +36,10 @@ namespace nextdumper::ue
                                      const NameContainerLayout &layout,
                                      const DecodePlan &decode,
                                      const FNameSchema &fname,
-                                     const EngineFeatures &features)
-        : memory_(memory), root_(root), layout_(layout), decode_(decode), fname_(fname), features_(features)
+                                     const EngineFeatures &features,
+                                     bool allowOutlinedEntries)
+        : memory_(memory), root_(root), layout_(layout), decode_(decode), fname_(fname),
+          allowOutlinedEntries_(allowOutlinedEntries || features.outlineNumberName)
     {
     }
 
@@ -214,31 +194,14 @@ namespace nextdumper::ue
     {
         if (length == 0 || length > 1024)
             return std::nullopt;
-        std::vector<char16_t> chars(length);
-        if (!memory_.ReadBytes(address, chars.data(), chars.size() * sizeof(char16_t)).Ok())
+        std::vector<uint8_t> bytes(length * sizeof(char16_t));
+        if (!memory_.ReadBytes(address, bytes.data(), bytes.size()).Ok())
             return std::nullopt;
-        std::span<uint8_t> bytes(reinterpret_cast<uint8_t *>(chars.data()), chars.size() * sizeof(char16_t));
         if (!decode_.nameText(bytes, address, true))
             return std::nullopt;
-
         std::string result;
-        for (size_t index = 0; index < chars.size() && chars[index] != 0; ++index)
-        {
-            uint32_t codePoint = chars[index];
-            if (codePoint >= 0xD800 && codePoint <= 0xDBFF)
-            {
-                if (index + 1 >= chars.size())
-                    return std::nullopt;
-                const uint32_t low = chars[index + 1];
-                if (low < 0xDC00 || low > 0xDFFF)
-                    return std::nullopt;
-                codePoint = 0x10000 + ((codePoint - 0xD800) << 10) + (low - 0xDC00);
-                ++index;
-            }
-            else if (codePoint >= 0xDC00 && codePoint <= 0xDFFF)
-                return std::nullopt;
-            AppendUtf8(result, codePoint);
-        }
+        if (!decoding::DecodeUtf16LeToUtf8(bytes.data(), bytes.size(), result))
+            return std::nullopt;
         return result;
     }
 
@@ -314,37 +277,23 @@ namespace nextdumper::ue
                 }
                 else
                 {
-                    std::vector<char16_t> rawText(raw.size() / sizeof(char16_t));
-                    std::memcpy(rawText.data(), raw.data(), raw.size());
-                    const auto end = std::find(rawText.begin(), rawText.end(), char16_t{0});
-                    if (end != rawText.end())
+                    size_t end = 0;
+                    while (end + sizeof(char16_t) <= raw.size())
                     {
-                        const size_t length = static_cast<size_t>(end - rawText.begin());
-                        if (!stable((length + 1) * width))
+                        if (raw[end] == 0 && raw[end + 1] == 0)
+                            break;
+                        end += sizeof(char16_t);
+                    }
+                    if (end + sizeof(char16_t) <= raw.size())
+                    {
+                        if (!stable(end + sizeof(char16_t)))
                             return std::nullopt;
-                        std::vector<uint8_t> decoded(raw.begin(), raw.begin() + static_cast<ptrdiff_t>(length * width));
+                        std::vector<uint8_t> decoded(raw.begin(), raw.begin() + static_cast<ptrdiff_t>(end));
                         if (!decode_.nameText(decoded, address, true))
                             return std::nullopt;
-                        std::vector<char16_t> text(decoded.size() / sizeof(char16_t));
-                        std::memcpy(text.data(), decoded.data(), decoded.size());
                         std::string result;
-                        for (size_t index = 0; index < length; ++index)
-                        {
-                            uint32_t codePoint = text[index];
-                            if (codePoint >= 0xD800 && codePoint <= 0xDBFF)
-                            {
-                                if (index + 1 >= length)
-                                    return std::nullopt;
-                                const uint32_t low = text[index + 1];
-                                if (low < 0xDC00 || low > 0xDFFF)
-                                    return std::nullopt;
-                                codePoint = 0x10000 + ((codePoint - 0xD800) << 10) + (low - 0xDC00);
-                                ++index;
-                            }
-                            else if (codePoint >= 0xDC00 && codePoint <= 0xDFFF)
-                                return std::nullopt;
-                            AppendUtf8(result, codePoint);
-                        }
+                        if (!decoding::DecodeUtf16LeToUtf8(decoded.data(), decoded.size(), result))
+                            return std::nullopt;
                         return result;
                     }
                 }
@@ -392,25 +341,15 @@ namespace nextdumper::ue
             return std::nullopt;
         if (length == 0)
         {
-            const int32_t indexOffset = pool.entryStringOffset + (pool.entryStringOffset == 6 ? 2 : 0);
-            const auto indexAddress = AddOffset(entry, static_cast<uintptr_t>(indexOffset));
-            const auto numberAddress = indexAddress ? AddOffset(*indexAddress, sizeof(int32_t)) : std::nullopt;
-            if (!indexAddress || !numberAddress || static_cast<size_t>(indexOffset) + 2 * sizeof(int32_t) > available)
+            const auto numbered = ReadNumberedPayload(expectedIndex, available);
+            if (!numbered)
                 return std::nullopt;
-            int32_t rawIndex = 0;
-            uint32_t number = 0;
-            const std::array<memory::ReadRequest, 2> requests{{{*indexAddress, &rawIndex, sizeof(rawIndex)}, {*numberAddress, &number, sizeof(number)}}};
-            std::array<memory::ReadResult, 2> reads{};
-            if (!memory_.ReadBatch(requests, reads) || !reads[0].Ok() || !reads[1].Ok())
-                return std::nullopt;
-            const int32_t index = decode_.nameIndex(rawIndex, *indexAddress);
-            number = decode_.nameNumber(number, *numberAddress);
-            const auto baseEntry = LocateEntry(index);
-            auto base = baseEntry ? ReadEntry(baseEntry->address, depth + 1, baseEntry->available, index) : std::nullopt;
+            const auto baseEntry = LocateEntry(numbered->first);
+            auto base = baseEntry ? ReadEntry(baseEntry->address, depth + 1, baseEntry->available, numbered->first)
+                                  : std::nullopt;
             if (!base)
                 return std::nullopt;
-            if (number > 0)
-                *base += "_" + std::to_string(number - 1);
+            *base += "_" + std::to_string(numbered->second - 1);
             return base;
         }
         const bool wide = (header & pool.entryWideMask) != 0;
@@ -427,6 +366,73 @@ namespace nextdumper::ue
     {
         const auto entry = LocateEntry(index);
         return entry ? ReadEntry(entry->address, 0, entry->available, index) : std::nullopt;
+    }
+
+    std::optional<std::pair<int32_t, uint32_t>> NameStoreReader::ReadNumberedPayload(int32_t index,
+                                                                                     size_t available) const
+    {
+        if (!allowOutlinedEntries_ || layout_.kind != NameContainerKind::Pool)
+            return std::nullopt;
+        const NamePoolLayout &pool = layout_.pool;
+        if ((pool.entryHeaderOffset != 0 && pool.entryHeaderOffset != 4) ||
+            pool.entryStringOffset != pool.entryHeaderOffset + static_cast<int32_t>(sizeof(uint16_t)))
+            return std::nullopt;
+        uint16_t rawHeader = 0;
+        const auto location = LocateEntry(index);
+        if (!location)
+            return std::nullopt;
+        const auto actualHeaderAddress = AddOffset(location->address, static_cast<uintptr_t>(pool.entryHeaderOffset));
+        if (!actualHeaderAddress || !memory_.Read(*actualHeaderAddress, rawHeader))
+            return std::nullopt;
+        const uint16_t header = decode_.nameHeader(rawHeader, *actualHeaderAddress);
+        if ((header >> pool.entryLengthShift) != 0 || (header & pool.entryWideMask) != 0)
+            return std::nullopt;
+        const size_t payloadOffset = static_cast<size_t>(pool.entryHeaderOffset) + sizeof(uint16_t) +
+                                     (pool.entryHeaderOffset == 4 ? sizeof(uint16_t) : 0u);
+        if (pool.blocksBit <= 0 || pool.blocksBit > 31 || pool.entryStride <= 0)
+            return std::nullopt;
+        const size_t entryOffset = static_cast<size_t>(index) & ((size_t{1} << pool.blocksBit) - 1u);
+        if (entryOffset > std::numeric_limits<size_t>::max() / static_cast<size_t>(pool.entryStride))
+            return std::nullopt;
+        const size_t entryOffsetBytes = entryOffset * static_cast<size_t>(pool.entryStride);
+        if (entryOffsetBytes > available || payloadOffset > available - entryOffsetBytes ||
+            2 * sizeof(uint32_t) > available - entryOffsetBytes - payloadOffset)
+            return std::nullopt;
+        const auto indexAddress = AddOffset(location->address, static_cast<uintptr_t>(payloadOffset));
+        const auto numberAddress = indexAddress ? AddOffset(*indexAddress, sizeof(uint32_t)) : std::nullopt;
+        if (!indexAddress || !numberAddress)
+            return std::nullopt;
+        int32_t rawIndex = 0;
+        uint32_t rawNumber = 0;
+        const std::array<memory::ReadRequest, 2> requests{{{*indexAddress, &rawIndex, sizeof(rawIndex)},
+                                                           {*numberAddress, &rawNumber, sizeof(rawNumber)}}};
+        std::array<memory::ReadResult, 2> reads{};
+        if (!memory_.ReadBatch(requests, reads) || !reads[0].Ok() || !reads[1].Ok())
+            return std::nullopt;
+        const int32_t baseIndex = decode_.nameIndex(rawIndex, *indexAddress);
+        const uint32_t number = decode_.nameNumber(rawNumber, *numberAddress);
+        if (baseIndex < 0 || baseIndex == index || number == 0)
+            return std::nullopt;
+        const auto base = LocateEntry(baseIndex);
+        if (!base)
+            return std::nullopt;
+        uint16_t rawBaseHeader = 0;
+        const auto baseHeaderAddress = AddOffset(base->address, static_cast<uintptr_t>(pool.entryHeaderOffset));
+        if (!baseHeaderAddress || !memory_.Read(*baseHeaderAddress, rawBaseHeader) ||
+            (decode_.nameHeader(rawBaseHeader, *baseHeaderAddress) >> pool.entryLengthShift) == 0)
+            return std::nullopt;
+        return std::pair{baseIndex, number};
+    }
+
+    std::optional<uint32_t> NameStoreReader::ReadOutlinedNumber(int32_t index) const
+    {
+        const auto entry = LocateEntry(index);
+        if (!entry)
+            return std::nullopt;
+        const auto numbered = ReadNumberedPayload(index, entry->available);
+        if (!numbered || !ReadName(numbered->first))
+            return std::nullopt;
+        return numbered->second;
     }
 
     std::optional<std::string> NameStoreReader::ReadFName(uintptr_t fnameAddress) const
