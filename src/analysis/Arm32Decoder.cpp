@@ -1,7 +1,9 @@
 #include "nextdumper/analysis/InstructionDecoder.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
+#include <optional>
 
 namespace nextdumper::analysis
 {
@@ -1023,7 +1025,7 @@ namespace nextdumper::analysis
             }
 
             // Thumb 12 位立即数展开：imm12 = i:imm3:imm8
-            static uint32_t ExpandThumbImmediate(uint32_t imm12)
+            static std::optional<uint32_t> ExpandThumbImmediate(uint32_t imm12)
             {
                 if ((imm12 & 0xC00u) == 0)
                 {
@@ -1033,10 +1035,16 @@ namespace nextdumper::analysis
                     case 0x0u:
                         return imm8;
                     case 0x1u:
-                        return imm8 << 16;
+                        if (imm8 == 0)
+                            return std::nullopt;
+                        return (imm8 << 16) | imm8;
                     case 0x2u:
-                        return imm8 << 24;
+                        if (imm8 == 0)
+                            return std::nullopt;
+                        return (imm8 << 24) | (imm8 << 8);
                     default:
+                        if (imm8 == 0)
+                            return std::nullopt;
                         return imm8 * 0x01010101u;
                     }
                 }
@@ -1120,7 +1128,13 @@ namespace nextdumper::analysis
                 const int base = static_cast<int>(first & 0xFu);
                 const uint32_t imm12 = (((first >> 10) & 0x1u) << 11) | (((second >> 12) & 0x7u) << 8) |
                                        (second & 0xFFu);
-                const uint32_t value = ExpandThumbImmediate(imm12);
+                const auto expanded = ExpandThumbImmediate(imm12);
+                if (!expanded)
+                {
+                    Unknown(out);
+                    return true;
+                }
+                const uint32_t value = *expanded;
                 // Rd 为 PC 时这些编码是 CMP/CMN/TST/TEQ，只写标志位
                 if (dest == kArm32ProgramCounter)
                 {
