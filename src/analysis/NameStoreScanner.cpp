@@ -267,6 +267,11 @@ namespace nextdumper::analysis
             ProbeState State = ProbeState::Unresolved;
             std::vector<uintptr_t> Blocks;
             uint64_t Extent = 0;
+            bool BoundaryReadable = false;
+            uint32_t CurrentBlock = 0;
+            uint32_t ByteCursor = 0;
+            int32_t CurrentBlockOffset = -1;
+            int32_t ByteCursorOffset = -1;
         };
 
         struct Candidate
@@ -1129,6 +1134,14 @@ namespace nextdumper::analysis
                         geometry.State = ProbeState::Unknown;
                         return geometry;
                     }
+                    if (boundary)
+                    {
+                        geometry.BoundaryReadable = true;
+                        geometry.CurrentBlock = current;
+                        geometry.ByteCursor = cursor;
+                        geometry.CurrentBlockOffset = validation ? validation->CurrentBlockOffset : -8;
+                        geometry.ByteCursorOffset = validation ? validation->ByteCursorOffset : -4;
+                    }
                 }
                 const uint64_t count = boundary ? static_cast<uint64_t>(current) + 1 : 2;
                 if (count > options_.MaxGeometryBlocks)
@@ -1431,7 +1444,12 @@ namespace nextdumper::analysis
                     }
                     if (!candidate.Accepted || candidate.Incomplete)
                     {
-                        result_.ValidationIncomplete = result_.ValidationIncomplete || candidate.Incomplete || strongUnresolved;
+                        const bool provisionalPool = candidate.Prefix && !candidate.Contract.Complete() &&
+                                                     !candidate.Incomplete && strongUnresolved;
+                        result_.ProvisionalPoolWitnessRequired = result_.ProvisionalPoolWitnessRequired ||
+                                                                 provisionalPool;
+                        result_.ValidationIncomplete = result_.ValidationIncomplete || candidate.Incomplete ||
+                                                       (strongUnresolved && !provisionalPool);
                         if (candidate.Incomplete)
                             ++result_.CandidateReadFailures;
                         if (candidate.Prefix && !candidate.Contract.Complete())
@@ -1491,6 +1509,49 @@ namespace nextdumper::analysis
                                                " block_id_witnesses=unmeasured wide_mask_witnesses=unmeasured";
                     if (candidate.Prefix->Strides.size() > 1)
                         validation.FailureDetail += " stride_witnesses=insufficient";
+                    if (!candidate.Incomplete && !candidate.Storage.Blocks.empty())
+                    {
+                        NameValidation::PoolObservation observation;
+                        observation.Fields = candidate.Prefix->Fields;
+                        observation.EntryStrides.assign(candidate.Prefix->Strides.begin(),
+                                                        candidate.Prefix->Strides.end());
+                        observation.Blocks = candidate.Storage.Blocks;
+                        observation.BoundaryReadable = candidate.Storage.BoundaryReadable;
+                        observation.CurrentBlock = candidate.Storage.CurrentBlock;
+                        observation.ByteCursor = candidate.Storage.ByteCursor;
+                        observation.CurrentBlockOffset = candidate.Storage.CurrentBlockOffset;
+                        observation.ByteCursorOffset = candidate.Storage.ByteCursorOffset;
+                        bool stable = true;
+                        for (size_t blockIndex = 0; blockIndex < observation.Blocks.size(); ++blockIndex)
+                        {
+                            const auto slot = Add(table.Address, blockIndex * sizeof(uintptr_t));
+                            uintptr_t block = 0;
+                            if (!slot || !memory_.ReadFreshBytes(*slot, &block, sizeof(block)).Ok() ||
+                                block != observation.Blocks[blockIndex])
+                            {
+                                stable = false;
+                                break;
+                            }
+                        }
+                        if (stable && observation.BoundaryReadable)
+                        {
+                            const auto boundary = AddSigned(table.Address, observation.CurrentBlockOffset);
+                            std::array<uint32_t, 2> current{};
+                            stable = boundary &&
+                                     memory_.ReadFreshBytes(*boundary, current.data(), sizeof(current)).Ok() &&
+                                     current[0] == observation.CurrentBlock && current[1] == observation.ByteCursor;
+                        }
+                        if (stable && !memory_.Changed())
+                        {
+                            validation.ProvisionalPool = std::move(observation);
+                            result_.ProvisionalPoolWitnessRequired = true;
+                        }
+                        else
+                        {
+                            validation.RequiredReadFailed = true;
+                            result_.ValidationIncomplete = true;
+                        }
+                    }
                     result_.Contracts.push_back(std::move(contract));
                     result_.Validations.push_back(std::move(validation));
                 }
@@ -1522,7 +1583,7 @@ namespace nextdumper::analysis
                     result_.Error = "memory-source-terminated";
                 // 未解析计数器包含弱首块观测，只有高于该阈值的强候选才会被计入 ValidationIncomplete
                 result_.ContractsAmbiguous = result_.ValidatedCandidates > 1;
-                if (!result_.IsComplete())
+                if (!result_.IsCompleteWithoutProvisionalPoolWitnesses())
                 {
                     for (size_t index = 0; index < result_.Contracts.size(); ++index)
                     {

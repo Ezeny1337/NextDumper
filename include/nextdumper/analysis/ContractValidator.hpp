@@ -16,6 +16,20 @@ namespace nextdumper::analysis
     using decoding::NameTextFamily;
     using decoding::NameTextFamilyName;
 
+    struct NamePoolObjectWitness
+    {
+        uintptr_t Object = 0;
+        uintptr_t Item = 0;
+        uintptr_t NameAddress = 0;
+        uintptr_t Entry = 0;
+        int32_t ObjectIndex = -1;
+        int32_t InternalIndexOffset = -1;
+        int32_t RawNameIndex = -1;
+        uint32_t Block = 0;
+        bool Wide = false;
+        std::string Text;
+    };
+
     struct NameValidationOptions
     {
         std::vector<uintptr_t> RootHints;
@@ -28,6 +42,10 @@ namespace nextdumper::analysis
         size_t MaxRootCandidates = 256;
         // 验证池族发布区间的块指针预算，与可寻址块数分别约束
         size_t MaxPublishedBlocks = 8192;
+        std::vector<NamePoolObjectWitness> PoolObjectWitnesses;
+        uint32_t PoolObjectsTested = 0;
+        int32_t PoolUObjectNameOffset = -1;
+        int32_t PoolInternalIndexOffset = -1;
     };
 
     struct NameValidation
@@ -80,6 +98,19 @@ namespace nextdumper::analysis
         std::string Failure;
         std::string FailureDetail;
         std::string FirstEntryHex;
+        // provisional 快照只供独立 witness 搜索，不具备 binding 资格
+        struct PoolObservation
+        {
+            NamePoolFields Fields;
+            std::vector<int32_t> EntryStrides;
+            std::vector<uintptr_t> Blocks;
+            bool BoundaryReadable = false;
+            uint32_t CurrentBlock = 0;
+            uint32_t ByteCursor = 0;
+            int32_t CurrentBlockOffset = -1;
+            int32_t ByteCursorOffset = -1;
+        };
+        std::optional<PoolObservation> ProvisionalPool;
 
         [[nodiscard]] bool IsValidated() const
         {

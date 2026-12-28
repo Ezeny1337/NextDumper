@@ -6,6 +6,7 @@
 #include <functional>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -1012,12 +1013,148 @@ namespace nextdumper::analysis
                                                           return step.Kind == EvidenceKind::WidthTest && step.Site != 0 &&
                                                                  step.Value == fields.WideMask;
                                                       });
-            if (validation.NarrowSamples == 0 || (validation.WideSamples == 0 && !codeWidthWitness))
+            std::set<uintptr_t> objectNameWitnessSites;
+            std::set<uintptr_t> wideNameEntryWitnessSites;
+            for (const EvidenceStep &step : contract.Evidence)
+            {
+                if (step.Site == 0)
+                    continue;
+                if (step.Kind == EvidenceKind::ObjectNameIndexWitness)
+                    objectNameWitnessSites.insert(step.Site);
+                else if (step.Kind == EvidenceKind::NameWidthDataWitness && step.Value == fields.WideMask)
+                    wideNameEntryWitnessSites.insert(step.Site);
+            }
+            bool objectNameWidthWitness = false;
+            if (!options.PoolObjectWitnesses.empty())
+            {
+                const size_t minimumResolved = static_cast<size_t>(options.PoolObjectsTested);
+                const size_t minimumUnique = std::min<size_t>(
+                    8, std::max<size_t>(4, static_cast<size_t>(options.PoolObjectsTested) / 4));
+                std::set<uintptr_t> mappedWideEntries;
+                std::set<uintptr_t> mappedNarrowEntries;
+                std::set<uintptr_t> objectNames;
+                std::set<uintptr_t> blocks;
+                std::set<std::string> uniqueNames;
+                std::set<std::string> knownNames;
+                size_t indexAliases = 0;
+                bool witnessesValid = validation.BoundaryReadable && options.PoolObjectsTested != 0 &&
+                                      options.PoolUObjectNameOffset >= 0 &&
+                                      options.PoolInternalIndexOffset >= 0 &&
+                                      options.PoolObjectWitnesses.size() == minimumResolved &&
+                                      objectNameWitnessSites.size() == options.PoolObjectWitnesses.size();
+                for (const NamePoolObjectWitness &sample : options.PoolObjectWitnesses)
+                {
+                    const auto expectedNameAddress = AddOffset(sample.Object, options.PoolUObjectNameOffset);
+                    const auto indexAddress = AddOffset(sample.Object, options.PoolInternalIndexOffset);
+                    uintptr_t object = 0;
+                    int32_t objectIndex = -1;
+                    int32_t rawIndex = -1;
+                    if (!sample.Object || !sample.Item || !expectedNameAddress || !indexAddress ||
+                        *expectedNameAddress != sample.NameAddress || sample.InternalIndexOffset != options.PoolInternalIndexOffset ||
+                        sample.ObjectIndex < 0 || sample.RawNameIndex < 0 ||
+                        !memory.ReadFreshBytes(sample.Item, &object, sizeof(object)).Ok() || object != sample.Object ||
+                        !memory.ReadFreshBytes(*indexAddress, &objectIndex, sizeof(objectIndex)).Ok() ||
+                        objectIndex != sample.ObjectIndex ||
+                        !memory.ReadFreshBytes(sample.NameAddress, &rawIndex, sizeof(rawIndex)).Ok() ||
+                        rawIndex != sample.RawNameIndex ||
+                        !objectNameWitnessSites.contains(sample.NameAddress))
+                    {
+                        witnessesValid = false;
+                        break;
+                    }
+                    const auto indexEvidence = std::find_if(contract.Evidence.begin(), contract.Evidence.end(),
+                                                            [&](const EvidenceStep &step)
+                                                            { return step.Kind == EvidenceKind::ObjectNameIndexWitness &&
+                                                                     step.Site == sample.NameAddress &&
+                                                                     step.Value == static_cast<uint32_t>(sample.RawNameIndex); });
+                    if (indexEvidence == contract.Evidence.end())
+                    {
+                        witnessesValid = false;
+                        break;
+                    }
+                    const uint32_t id = static_cast<uint32_t>(rawIndex);
+                    const uint32_t blockIndex = id >> fields.BlocksBit;
+                    const uint32_t within = id & ((uint32_t{1} << fields.BlocksBit) - 1u);
+                    if (blockIndex != sample.Block)
+                    {
+                        witnessesValid = false;
+                        break;
+                    }
+                    const uint64_t offset = static_cast<uint64_t>(within) * fields.EntryStride;
+                    const uint64_t limit = blockIndex == validation.CurrentBlock ? validation.ByteCursor : blockSize;
+                    uintptr_t block = 0;
+                    const auto blockSlot = AddOffset(*blocksAddress,
+                                                     static_cast<int64_t>(blockIndex) * sizeof(uintptr_t));
+                    if (blockIndex > validation.CurrentBlock || blockIndex >= validation.AllocatedBlocks ||
+                        offset >= limit || !blockSlot ||
+                        !memory.ReadFreshBytes(*blockSlot, &block, sizeof(block)).Ok() || block == 0 ||
+                        (blockIndex == 0 && block != validation.Block0))
+                    {
+                        witnessesValid = false;
+                        break;
+                    }
+                    const auto entryAddressValue = AddOffset(block, static_cast<int64_t>(offset));
+                    EntryRead entry;
+                    std::string failure;
+                    if (!entryAddressValue || !ReadEntry(memory, fields, *entryAddressValue, entry, failure, limit - offset) ||
+                        *entryAddressValue != sample.Entry || entry.Wide != sample.Wide)
+                    {
+                        witnessesValid = false;
+                        break;
+                    }
+                    const auto decoded = DecodePrintable(entry, decoder);
+                    if (!decoded || *decoded != sample.Text)
+                    {
+                        witnessesValid = false;
+                        break;
+                    }
+                    objectNames.insert(sample.NameAddress);
+                    indexAliases += sample.RawNameIndex == sample.ObjectIndex ? 1u : 0u;
+                    blocks.insert(blockIndex);
+                    uniqueNames.insert(*decoded);
+                    if (entry.Wide)
+                    {
+                        if (!wideNameEntryWitnessSites.contains(*entryAddressValue))
+                        {
+                            witnessesValid = false;
+                            break;
+                        }
+                        mappedWideEntries.insert(*entryAddressValue);
+                    }
+                    else if (wideNameEntryWitnessSites.contains(*entryAddressValue))
+                    {
+                        witnessesValid = false;
+                        break;
+                    }
+                    else
+                        mappedNarrowEntries.insert(*entryAddressValue);
+                    if (std::find(std::begin(common::kUeHardcodedNames), std::end(common::kUeHardcodedNames),
+                                  std::string_view(*decoded)) != std::end(common::kUeHardcodedNames))
+                        knownNames.insert(*decoded);
+                }
+                witnessesValid = witnessesValid && objectNames.size() >= minimumResolved &&
+                                 uniqueNames.size() >= minimumUnique && blocks.size() >= 2 &&
+                                 mappedNarrowEntries.size() >= 2 && mappedWideEntries.size() >= 2 &&
+                                 knownNames.size() >= 2 && indexAliases * 10 < objectNames.size() * 9 &&
+                                 wideNameEntryWitnessSites.size() == mappedWideEntries.size() &&
+                                 std::all_of(wideNameEntryWitnessSites.begin(), wideNameEntryWitnessSites.end(),
+                                             [&](uintptr_t entry)
+                                             { return mappedWideEntries.contains(entry); });
+                if (!witnessesValid)
+                {
+                    Fail(validation, "object-name-witness-invalid-or-unmapped");
+                    return false;
+                }
+                objectNameWidthWitness = true;
+            }
+            if ((validation.NarrowSamples == 0 && !objectNameWidthWitness) ||
+                (validation.WideSamples == 0 && !codeWidthWitness && !objectNameWidthWitness))
             {
                 Fail(validation, "name-width-evidence-incomplete",
                      "narrow_samples=" + std::to_string(validation.NarrowSamples) +
                          " wide_samples=" + std::to_string(validation.WideSamples) +
-                         " code_width_witness=" + std::to_string(codeWidthWitness));
+                         " code_width_witness=" + std::to_string(codeWidthWitness) +
+                         " object_name_width_witness=" + std::to_string(objectNameWidthWitness));
                 return false;
             }
             validation.DecoderValidated = true;

@@ -69,12 +69,18 @@ namespace nextdumper::analysis
         bool ContractsAmbiguous = false;
         bool AddressSpaceChanged = false;
         std::string Error;
+        bool ProvisionalPoolWitnessRequired = false;
 
-        [[nodiscard]] bool IsComplete() const
+        [[nodiscard]] bool IsCompleteWithoutProvisionalPoolWitnesses() const
         {
             return Error.empty() && ScannedBytes == PlannedBytes && ScanReadFailures == 0 &&
                    CandidateReadFailures == 0 && !BudgetExhausted && !ResourceLimitReached &&
                    !ValidationIncomplete && !AddressSpaceChanged && !Cancelled;
+        }
+
+        [[nodiscard]] bool IsComplete() const
+        {
+            return IsCompleteWithoutProvisionalPoolWitnesses() && !ProvisionalPoolWitnessRequired;
         }
     };
 

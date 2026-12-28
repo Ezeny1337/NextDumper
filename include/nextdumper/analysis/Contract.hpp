@@ -28,6 +28,8 @@ namespace nextdumper::analysis
         UnresolvedRoot,
         DataReference,
         DataTable,
+        ObjectNameIndexWitness,
+        NameWidthDataWitness,
     };
 
     struct EvidenceStep

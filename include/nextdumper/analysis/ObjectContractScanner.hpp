@@ -3,10 +3,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "nextdumper/analysis/Contract.hpp"
+#include "nextdumper/analysis/ContractValidator.hpp"
 #include "nextdumper/analysis/ImageModel.hpp"
 #include "nextdumper/decoding/NameTextCodec.hpp"
 
@@ -40,6 +42,30 @@ namespace nextdumper::analysis
         size_t PrefixItems = 32;
         // 限制每个候选的块指针探测
         size_t MaxChunkPointers = 64;
+        // 限制 provisional NamePool 布局与 UObject Name offset 的组合数
+        size_t MaxNamePoolWitnessCandidates = 32768;
+    };
+
+    // 对象名关联证据只用于提升 NamePool 布局，不直接构成 UObject binding
+    struct NamePoolWitness
+    {
+        size_t ContractIndex = 0;
+        uintptr_t Root = 0;
+        uintptr_t ObjectRoot = 0;
+        uintptr_t StorageRoot = 0;
+        NamePoolFields Fields;
+        NameTextCodec Decoder;
+        int32_t UObjectNameOffset = -1;
+        int32_t InternalIndexOffset = -1;
+        uint32_t ObjectsTested = 0;
+        uint32_t NamesResolved = 0;
+        uint32_t UniqueNames = 0;
+        uint32_t BlocksWitnessed = 0;
+        uint32_t NarrowEntries = 0;
+        uint32_t WideEntries = 0;
+        std::vector<NamePoolObjectWitness> Objects;
+        std::vector<EvidenceStep> Evidence;
+        bool FreshConfirmed = false;
     };
 
     struct ObjectOuterCandidateEvidence
@@ -253,6 +279,9 @@ namespace nextdumper::analysis
         bool SeedBudgetExhausted = false;
         bool ContractsAmbiguous = false;
         bool UObjectLayoutsAmbiguous = false;
+        std::vector<NamePoolWitness> NamePoolWitnesses;
+        bool NamePoolWitnessSearchComplete = true;
+        bool NamePoolWitnessAmbiguous = false;
         bool HeaderValidationIncomplete = false;
         bool AddressSpaceChanged = false;
         std::string Error;
@@ -276,4 +305,10 @@ namespace nextdumper::analysis
                                                                const NameStoreView &names,
                                                                const NameTextCodec &nameDecoder,
                                                                const ObjectContractScanOptions &options = {});
+
+    [[nodiscard]] ObjectContractScanResult ScanObjectContracts(const ImageModel &image,
+                                                               const NameStoreView &names,
+                                                               const NameTextCodec &nameDecoder,
+                                                               const ObjectContractScanOptions &options,
+                                                               std::span<const NameValidation> nameValidations);
 } // namespace nextdumper::analysis
