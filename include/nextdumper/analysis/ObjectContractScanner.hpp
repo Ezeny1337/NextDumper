@@ -68,6 +68,22 @@ namespace nextdumper::analysis
         bool FreshConfirmed = false;
     };
 
+    struct NamePoolWitnessDiagnostics
+    {
+        uint64_t SearchesStarted = 0;
+        uint64_t EligiblePoolContracts = 0;
+        uint64_t CandidateCombinationsTested = 0;
+        uint64_t RejectResolvedCoverage = 0;
+        uint64_t RejectUniqueNames = 0;
+        uint64_t RejectBlockCoverage = 0;
+        uint64_t RejectNarrowEntries = 0;
+        uint64_t RejectWideEntries = 0;
+        uint64_t RejectKnownNames = 0;
+        uint64_t RejectInternalIndexAlias = 0;
+        uint64_t FreshConfirmationFailures = 0;
+        uint64_t WitnessesAccepted = 0;
+    };
+
     struct ObjectOuterCandidateEvidence
     {
         int32_t Offset = -1;
@@ -280,6 +296,7 @@ namespace nextdumper::analysis
         bool ContractsAmbiguous = false;
         bool UObjectLayoutsAmbiguous = false;
         std::vector<NamePoolWitness> NamePoolWitnesses;
+        NamePoolWitnessDiagnostics NamePoolWitnessStats;
         bool NamePoolWitnessSearchComplete = true;
         bool NamePoolWitnessAmbiguous = false;
         bool HeaderValidationIncomplete = false;

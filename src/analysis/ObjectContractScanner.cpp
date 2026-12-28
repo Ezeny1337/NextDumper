@@ -1528,7 +1528,7 @@ namespace nextdumper::analysis
             const LimitedMemoryView &memory, const StoreObservation &store, const HeaderCandidate &header,
             const ScanStats &full, std::span<const NameValidation> validations,
             size_t &remainingCandidates,
-            bool &searchComplete, bool &ambiguous)
+            bool &searchComplete, bool &ambiguous, NamePoolWitnessDiagnostics &diagnostics)
         {
             constexpr size_t kMaxNamePoolWitnessSamples = 64;
             std::vector<NamePoolWitness> witnesses;
@@ -1542,6 +1542,7 @@ namespace nextdumper::analysis
                                                          });
             if (!hasProvisionalPools)
                 return witnesses;
+            ++diagnostics.SearchesStarted;
             const uint64_t generation = memory.AddressSpaceGeneration();
             std::vector<const ObjectSample *> witnessObjects;
             const size_t witnessSampleCount = std::min(full.Samples.size(), kMaxNamePoolWitnessSamples);
@@ -1563,6 +1564,7 @@ namespace nextdumper::analysis
                 if (validation.Family != NameStoreFamily::Pool || !validation.Decoder ||
                     !validation.RootUsable || !validation.ProvisionalPool || validation.BlocksAddress == 0)
                     continue;
+                ++diagnostics.EligiblePoolContracts;
                 const NameValidation::PoolObservation &observation = *validation.ProvisionalPool;
                 if (observation.Blocks.empty() || observation.Fields.HeaderOffset < 0 ||
                     observation.Fields.StringOffset < observation.Fields.HeaderOffset + 2 ||
@@ -1625,6 +1627,7 @@ namespace nextdumper::analysis
                                     return witnesses;
                                 }
                                 --remainingCandidates;
+                                ++diagnostics.CandidateCombinationsTested;
                                 size_t aliases = 0;
                                 std::set<std::string> knownObjectNames;
                                 std::set<std::string> uniqueNames;
@@ -1681,10 +1684,43 @@ namespace nextdumper::analysis
                                 const size_t minimumUnique = std::min<size_t>(
                                     8, std::max<size_t>(4, witnessObjects.size() / 4));
                                 // 所有抽样对象都必须形成跨块且窄宽混合的实际 UObject 名称关联
-                                if (samples.size() < minimumResolved || uniqueNames.size() < minimumUnique ||
-                                    blocks.size() < 2 || narrowEntrySites.size() < 2 || wideEntrySites.size() < 2 ||
-                                    knownObjectNames.size() < 2 ||
-                                    aliases * 10 >= samples.size() * 9)
+                                bool rejected = false;
+                                if (samples.size() < minimumResolved)
+                                {
+                                    ++diagnostics.RejectResolvedCoverage;
+                                    rejected = true;
+                                }
+                                if (uniqueNames.size() < minimumUnique)
+                                {
+                                    ++diagnostics.RejectUniqueNames;
+                                    rejected = true;
+                                }
+                                if (blocks.size() < 2)
+                                {
+                                    ++diagnostics.RejectBlockCoverage;
+                                    rejected = true;
+                                }
+                                if (narrowEntrySites.size() < 2)
+                                {
+                                    ++diagnostics.RejectNarrowEntries;
+                                    rejected = true;
+                                }
+                                if (wideEntrySites.size() < 2)
+                                {
+                                    ++diagnostics.RejectWideEntries;
+                                    rejected = true;
+                                }
+                                if (knownObjectNames.size() < 2)
+                                {
+                                    ++diagnostics.RejectKnownNames;
+                                    rejected = true;
+                                }
+                                if (aliases * 10 >= samples.size() * 9)
+                                {
+                                    ++diagnostics.RejectInternalIndexAlias;
+                                    rejected = true;
+                                }
+                                if (rejected)
                                     continue;
 
                                 bool freshConfirmed = memory.AddressSpaceGeneration() == generation;
@@ -1764,6 +1800,7 @@ namespace nextdumper::analysis
                                 freshConfirmed = freshConfirmed && memory.AddressSpaceGeneration() == generation;
                                 if (!freshConfirmed)
                                 {
+                                    ++diagnostics.FreshConfirmationFailures;
                                     searchComplete = false;
                                     continue;
                                 }
@@ -1824,6 +1861,7 @@ namespace nextdumper::analysis
                                     continue;
                                 witness.FreshConfirmed = true;
                                 witnesses.push_back(std::move(witness));
+                                ++diagnostics.WitnessesAccepted;
                             }
                         }
                     }
@@ -1858,7 +1896,8 @@ namespace nextdumper::analysis
                                                size_t &remainingNamePoolWitnessCandidates,
                                                std::vector<NamePoolWitness> &namePoolWitnesses,
                                                bool &namePoolWitnessSearchComplete,
-                                               bool &namePoolWitnessAmbiguous)
+                                               bool &namePoolWitnessAmbiguous,
+                                               NamePoolWitnessDiagnostics &namePoolWitnessDiagnostics)
         {
             using Snapshot = ObjectFieldProbe::Snapshot;
             UObjectLayoutContract contract;
@@ -1941,7 +1980,7 @@ namespace nextdumper::analysis
                 bool ambiguous = false;
                 std::vector<NamePoolWitness> witnesses = FindProvisionalNamePoolWitnesses(
                     memory, store, header, full, nameValidations, remainingNamePoolWitnessCandidates,
-                    searchComplete, ambiguous);
+                    searchComplete, ambiguous, namePoolWitnessDiagnostics);
                 namePoolWitnessSearchComplete = namePoolWitnessSearchComplete && searchComplete;
                 namePoolWitnessAmbiguous = namePoolWitnessAmbiguous || ambiguous;
                 if (witnesses.size() == 1)
@@ -3199,9 +3238,9 @@ namespace nextdumper::analysis
             UObjectLayoutContract uobject =
                 CalibrateUObject(memory, names, work[calibration.StoreIndex].Store, calibration.Header,
                                  *calibration.Full, seed, options, structuralFieldBudget, nameValidations,
-                                 remainingNamePoolWitnessCandidates,
-                                 result.NamePoolWitnesses, result.NamePoolWitnessSearchComplete,
-                                 result.NamePoolWitnessAmbiguous);
+                                  remainingNamePoolWitnessCandidates,
+                                  result.NamePoolWitnesses, result.NamePoolWitnessSearchComplete,
+                                  result.NamePoolWitnessAmbiguous, result.NamePoolWitnessStats);
             result.StructuralFieldReads += seed.FieldReads;
             result.StructuralBudgetExhausted = result.StructuralBudgetExhausted || seed.FieldBudgetExhausted;
             result.StructuralValidationIncomplete = result.StructuralValidationIncomplete || !seed.FieldSearchComplete;

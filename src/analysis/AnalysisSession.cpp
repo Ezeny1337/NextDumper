@@ -702,6 +702,8 @@ namespace nextdumper::analysis
             std::map<size_t, std::pair<NameStoreContract, NameValidation>> pendingPoolPromotions;
             std::map<size_t, ::nextdumper::analysis::NamePoolWitness> pendingPoolWitnesses;
             std::set<size_t> confirmedPoolContracts;
+            uint64_t poolObjectWitnessRejected = 0;
+            uint64_t poolFinalValidationRejected = 0;
             if (objectScan.NamePoolWitnessAmbiguous)
                 nameContractsAmbiguous = true;
             if (objectScan.NamePoolWitnessSearchComplete && !objectScan.NamePoolWitnessAmbiguous &&
@@ -807,7 +809,10 @@ namespace nextdumper::analysis
                     candidate.Evidence.insert(candidate.Evidence.end(), witness.Evidence.begin(), witness.Evidence.end());
                     candidate.State = ContractState::Observed;
                     if (!validateObjectWitnesses())
+                    {
+                        ++poolObjectWitnessRejected;
                         continue;
+                    }
                     const uint64_t generation = memory_.AddressSpaceGeneration();
                     NameValidationOptions confirmationOptions;
                     confirmationOptions.PoolObjectWitnesses = witness.Objects;
@@ -826,7 +831,10 @@ namespace nextdumper::analysis
                         !confirmed.Decoder || confirmed.Decoder->Family != witness.Decoder.Family ||
                         confirmed.Decoder->Key != witness.Decoder.Key || !validateObjectWitnesses() ||
                         memory_.AddressSpaceGeneration() != generation)
+                    {
+                        ++poolFinalValidationRejected;
                         continue;
+                    }
                     candidate.State = ContractState::Validated;
                     pendingPoolContracts.insert(witness.ContractIndex);
                     pendingPoolPromotions.emplace(witness.ContractIndex,
@@ -868,11 +876,25 @@ namespace nextdumper::analysis
                 result.Diagnostics.push_back(
                     {DiagnosticSeverity::Warning,
                      "ANALYSIS_NAME_POOL_WITNESS",
-                     "status=observed required_candidates=" + std::to_string(provisionalPoolContracts.size()) +
-                         " pending_candidates=" + std::to_string(pendingPoolContracts.size()) +
-                         " base_scan_complete=" + std::to_string(nameScanCompleteWithoutPoolWitnesses) +
-                         " search_complete=" + std::to_string(objectScan.NamePoolWitnessSearchComplete) +
-                         " ambiguous=" + std::to_string(objectScan.NamePoolWitnessAmbiguous)});
+                      "status=observed required_candidates=" + std::to_string(provisionalPoolContracts.size()) +
+                          " pending_candidates=" + std::to_string(pendingPoolContracts.size()) +
+                          " base_scan_complete=" + std::to_string(nameScanCompleteWithoutPoolWitnesses) +
+                          " search_complete=" + std::to_string(objectScan.NamePoolWitnessSearchComplete) +
+                          " ambiguous=" + std::to_string(objectScan.NamePoolWitnessAmbiguous) +
+                          " search_started=" + std::to_string(objectScan.NamePoolWitnessStats.SearchesStarted) +
+                          " eligible_pool_contracts=" + std::to_string(objectScan.NamePoolWitnessStats.EligiblePoolContracts) +
+                          " combinations_tested=" + std::to_string(objectScan.NamePoolWitnessStats.CandidateCombinationsTested) +
+                          " reject_resolved=" + std::to_string(objectScan.NamePoolWitnessStats.RejectResolvedCoverage) +
+                          " reject_unique=" + std::to_string(objectScan.NamePoolWitnessStats.RejectUniqueNames) +
+                          " reject_blocks=" + std::to_string(objectScan.NamePoolWitnessStats.RejectBlockCoverage) +
+                          " reject_narrow=" + std::to_string(objectScan.NamePoolWitnessStats.RejectNarrowEntries) +
+                          " reject_wide=" + std::to_string(objectScan.NamePoolWitnessStats.RejectWideEntries) +
+                          " reject_known=" + std::to_string(objectScan.NamePoolWitnessStats.RejectKnownNames) +
+                          " reject_index_alias=" + std::to_string(objectScan.NamePoolWitnessStats.RejectInternalIndexAlias) +
+                          " fresh_failures=" + std::to_string(objectScan.NamePoolWitnessStats.FreshConfirmationFailures) +
+                          " witnesses_accepted=" + std::to_string(objectScan.NamePoolWitnessStats.WitnessesAccepted) +
+                          " object_recheck_rejected=" + std::to_string(poolObjectWitnessRejected) +
+                          " final_validation_rejected=" + std::to_string(poolFinalValidationRejected)});
             }
             for (const ::nextdumper::analysis::NamePoolWitness &witness : objectScan.NamePoolWitnesses)
             {
