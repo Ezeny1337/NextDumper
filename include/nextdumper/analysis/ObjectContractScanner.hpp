@@ -3,8 +3,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "nextdumper/analysis/Contract.hpp"
@@ -68,11 +70,133 @@ namespace nextdumper::analysis
         bool FreshConfirmed = false;
     };
 
+enum class NamePoolWitnessRejectGate : uint32_t
+    {
+        ResolvedCoverage = 1u << 0,
+        UniqueNames = 1u << 1,
+        BlockCoverage = 1u << 2,
+        NarrowEntries = 1u << 3,
+        WideEntries = 1u << 4,
+        KnownNames = 1u << 5,
+        InternalIndexAlias = 1u << 6,
+    };
+
+    enum class NamePoolWitnessFreshFailure : uint8_t
+    {
+        None,
+        GenerationChanged,
+        RootRead,
+        RootMismatch,
+        CountRead,
+        CountMismatch,
+        ChunkIndex,
+        ChunkPointer,
+        Address,
+        ObjectIdentity,
+        InternalIndex,
+        Vtable,
+        Function,
+        NameId,
+        NameResolve,
+        ReadBudget,
+    };
+
+    struct NamePoolWitnessNearMiss
+    {
+        size_t ContractIndex = 0;
+        uintptr_t Root = 0;
+        uintptr_t ObjectRoot = 0;
+        int32_t EntryStride = 0;
+        int32_t EntryHeaderOffset = -1;
+        int32_t EntryStringOffset = -1;
+        int32_t EntryLengthShift = 0;
+        int32_t BlocksBit = -1;
+        uint16_t WideMask = 0;
+        uint8_t DecoderFamily = 0;
+        uint32_t DecoderKey = 0;
+        int32_t UObjectNameOffset = -1;
+        uint32_t ObjectsTested = 0;
+        uint32_t NameFieldReadFailures = 0;
+        uint32_t InvalidNameIds = 0;
+        uint32_t NameIdResolveFailures = 0;
+        uint32_t ResolveBlockOrBoundaryFailures = 0;
+        uint32_t ResolveBlockPointerFailures = 0;
+        uint32_t ResolveEntryAddressFailures = 0;
+        uint32_t ResolveHeaderReadFailures = 0;
+        uint32_t ResolveEntryBoundsFailures = 0;
+        uint32_t ResolveTextAddressFailures = 0;
+        uint32_t ResolveTextReadOrDecodeFailures = 0;
+        uint32_t ResolveWideTextValidationFailures = 0;
+        uint32_t ResolveNarrowTextValidationFailures = 0;
+        uint32_t NamesResolved = 0;
+        uint32_t UniqueNames = 0;
+        uint32_t MinimumUniqueNames = 0;
+        uint32_t BlocksWitnessed = 0;
+        uint32_t NarrowEntries = 0;
+        uint32_t WideEntries = 0;
+        uint32_t KnownNames = 0;
+        std::string KnownNamesPreview;
+        uint32_t InternalIndexAliases = 0;
+        uint32_t InternalIndexAliasLimit = 0;
+        uint32_t RejectGateMask = 0;
+        bool FreshConfirmationAttempted = false;
+        bool FreshConfirmed = false;
+        NamePoolWitnessFreshFailure FreshFailure = NamePoolWitnessFreshFailure::None;
+    };
+
+    struct NamePoolWitnessOffsetSummary
+    {
+        size_t ContractIndex = 0;
+        uintptr_t Root = 0;
+        uintptr_t ObjectRoot = 0;
+        int32_t UObjectNameOffset = -1;
+        uint64_t CombinationsTested = 0;
+        uint64_t CombinationsWithAnyResolvedName = 0;
+        uint64_t CombinationsFullyResolved = 0;
+        uint32_t MaximumResolvedNames = 0;
+        uint32_t MaximumUniqueNames = 0;
+        uint32_t MaximumBlocksWitnessed = 0;
+        uint32_t MaximumNarrowEntries = 0;
+        uint32_t MaximumWideEntries = 0;
+        uint32_t MaximumKnownNames = 0;
+        NamePoolWitnessNearMiss BestCandidate;
+        bool HasBestCandidate = false;
+    };
+
     struct NamePoolWitnessDiagnostics
     {
+        // 聚合计数按 helper invocation 累加；Reject* 为并列失败项，同一组合可命中多个。
+        uint64_t SearchInvocations = 0;
         uint64_t SearchesStarted = 0;
+        uint64_t InvocationsWithoutEligiblePool = 0;
+        uint64_t ProvisionalPoolValidationsSeen = 0;
+        uint64_t PoolValidationsWithoutDecoder = 0;
+        uint64_t PoolValidationsWithoutUsableRoot = 0;
+        uint64_t PoolValidationsWithoutBlocksAddress = 0;
         uint64_t EligiblePoolContracts = 0;
+        uint64_t PoolContractsWithoutBlocks = 0;
+        uint64_t PoolContractsWithInvalidObservationShape = 0;
+        uint64_t PoolContractsWithoutBoundary = 0;
+        uint64_t PoolContractsWithoutValidStride = 0;
+        uint64_t IncompleteFieldShapes = 0;
+        uint64_t InsufficientObjectSamples = 0;
+        uint64_t OffsetsSkippedForInternalIndex = 0;
+        uint64_t CandidateBudgetExhaustions = 0;
         uint64_t CandidateCombinationsTested = 0;
+        uint64_t CandidateCombinationsRejected = 0;
+        uint64_t CandidatesPassedEvidenceGates = 0;
+        uint64_t NameFieldReadFailures = 0;
+        uint64_t InvalidNameIds = 0;
+        uint64_t NameIdResolveFailures = 0;
+        uint64_t ResolveBlockOrBoundaryFailures = 0;
+        uint64_t ResolveBlockPointerFailures = 0;
+        uint64_t ResolveEntryAddressFailures = 0;
+        uint64_t ResolveHeaderReadFailures = 0;
+        uint64_t ResolveEntryBoundsFailures = 0;
+        uint64_t ResolveTextAddressFailures = 0;
+        uint64_t ResolveTextReadOrDecodeFailures = 0;
+        uint64_t ResolveWideTextValidationFailures = 0;
+        uint64_t ResolveNarrowTextValidationFailures = 0;
         uint64_t RejectResolvedCoverage = 0;
         uint64_t RejectUniqueNames = 0;
         uint64_t RejectBlockCoverage = 0;
@@ -80,8 +204,21 @@ namespace nextdumper::analysis
         uint64_t RejectWideEntries = 0;
         uint64_t RejectKnownNames = 0;
         uint64_t RejectInternalIndexAlias = 0;
+        uint64_t FreshConfirmationAttempts = 0;
         uint64_t FreshConfirmationFailures = 0;
+        uint64_t FreshConfirmationReadBudgetAborts = 0;
+        std::array<uint64_t, static_cast<size_t>(NamePoolWitnessFreshFailure::ReadBudget) + 1>
+            FreshFailureCounts{};
+        uint64_t SearchReadBudgetAborts = 0;
+        uint64_t SearchGenerationChanges = 0;
+        uint64_t WitnessConstructionFailures = 0;
+        uint64_t UObjectNameConflicts = 0;
+        uint64_t ValidationLookupMisses = 0;
+        uint64_t MultipleWitnessCalibrations = 0;
         uint64_t WitnessesAccepted = 0;
+        std::vector<NamePoolWitnessNearMiss> NearMisses;
+        std::vector<NamePoolWitnessOffsetSummary> NameOffsets;
+        std::map<std::tuple<size_t, uintptr_t, uintptr_t, int32_t>, size_t> NameOffsetSummaryIndices;
     };
 
     struct ObjectOuterCandidateEvidence
@@ -297,6 +434,7 @@ namespace nextdumper::analysis
         bool UObjectLayoutsAmbiguous = false;
         std::vector<NamePoolWitness> NamePoolWitnesses;
         NamePoolWitnessDiagnostics NamePoolWitnessStats;
+        size_t CalibrationsSkippedForProvisionalPool = 0;
         bool NamePoolWitnessSearchComplete = true;
         bool NamePoolWitnessAmbiguous = false;
         bool HeaderValidationIncomplete = false;

@@ -7,6 +7,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "nextdumper/analysis/CodeRanges.hpp"
@@ -51,6 +52,257 @@ namespace nextdumper::analysis
                 return "length";
             }
             return "unknown";
+        }
+
+        enum class ObjectWitnessRecheckFailure : uint8_t
+        {
+            None,
+            ShapeMismatch,
+            RootAddressInvalid,
+            RootStorageReadFailed,
+            RootStorageMismatch,
+            RootCountReadFailed,
+            RootCountMismatch,
+            ObjectIndexOutOfRange,
+            ChunkIndexInvalid,
+            ChunkSlotAddressInvalid,
+            ChunkPointerReadFailed,
+            ChunkPointerNull,
+            ItemAddressInvalid,
+            ItemMismatch,
+            IndexAddressInvalid,
+            ObjectReadFailed,
+            ObjectMismatch,
+            InternalIndexReadFailed,
+            InternalIndexMismatch,
+            NameIdReadFailed,
+            NameIdMismatch,
+            VtableReadFailed,
+            VtableNull,
+            FunctionReadFailed,
+            FunctionNull,
+            FunctionNotExecutable,
+        };
+
+        const char *ObjectWitnessRecheckFailureName(ObjectWitnessRecheckFailure failure)
+        {
+            switch (failure)
+            {
+            case ObjectWitnessRecheckFailure::None:
+                return "none";
+            case ObjectWitnessRecheckFailure::ShapeMismatch:
+                return "shape-mismatch";
+            case ObjectWitnessRecheckFailure::RootAddressInvalid:
+                return "root-address-invalid";
+            case ObjectWitnessRecheckFailure::RootStorageReadFailed:
+                return "root-storage-read-failed";
+            case ObjectWitnessRecheckFailure::RootStorageMismatch:
+                return "root-storage-mismatch";
+            case ObjectWitnessRecheckFailure::RootCountReadFailed:
+                return "root-count-read-failed";
+            case ObjectWitnessRecheckFailure::RootCountMismatch:
+                return "root-count-mismatch";
+            case ObjectWitnessRecheckFailure::ObjectIndexOutOfRange:
+                return "object-index-out-of-range";
+            case ObjectWitnessRecheckFailure::ChunkIndexInvalid:
+                return "chunk-index-invalid";
+            case ObjectWitnessRecheckFailure::ChunkSlotAddressInvalid:
+                return "chunk-slot-address-invalid";
+            case ObjectWitnessRecheckFailure::ChunkPointerReadFailed:
+                return "chunk-pointer-read-failed";
+            case ObjectWitnessRecheckFailure::ChunkPointerNull:
+                return "chunk-pointer-null";
+            case ObjectWitnessRecheckFailure::ItemAddressInvalid:
+                return "item-address-invalid";
+            case ObjectWitnessRecheckFailure::ItemMismatch:
+                return "item-mismatch";
+            case ObjectWitnessRecheckFailure::IndexAddressInvalid:
+                return "index-address-invalid";
+            case ObjectWitnessRecheckFailure::ObjectReadFailed:
+                return "object-read-failed";
+            case ObjectWitnessRecheckFailure::ObjectMismatch:
+                return "object-mismatch";
+            case ObjectWitnessRecheckFailure::InternalIndexReadFailed:
+                return "internal-index-read-failed";
+            case ObjectWitnessRecheckFailure::InternalIndexMismatch:
+                return "internal-index-mismatch";
+            case ObjectWitnessRecheckFailure::NameIdReadFailed:
+                return "name-id-read-failed";
+            case ObjectWitnessRecheckFailure::NameIdMismatch:
+                return "name-id-mismatch";
+            case ObjectWitnessRecheckFailure::VtableReadFailed:
+                return "vtable-read-failed";
+            case ObjectWitnessRecheckFailure::VtableNull:
+                return "vtable-null";
+            case ObjectWitnessRecheckFailure::FunctionReadFailed:
+                return "function-read-failed";
+            case ObjectWitnessRecheckFailure::FunctionNull:
+                return "function-null";
+            case ObjectWitnessRecheckFailure::FunctionNotExecutable:
+                return "function-not-executable";
+            }
+            return "unknown";
+        }
+
+        const char *NamePoolWitnessFreshFailureName(NamePoolWitnessFreshFailure failure)
+        {
+            switch (failure)
+            {
+            case NamePoolWitnessFreshFailure::None:
+                return "none";
+            case NamePoolWitnessFreshFailure::GenerationChanged:
+                return "generation-changed";
+            case NamePoolWitnessFreshFailure::RootRead:
+                return "root-read";
+            case NamePoolWitnessFreshFailure::RootMismatch:
+                return "root-mismatch";
+            case NamePoolWitnessFreshFailure::CountRead:
+                return "count-read";
+            case NamePoolWitnessFreshFailure::CountMismatch:
+                return "count-mismatch";
+            case NamePoolWitnessFreshFailure::ChunkIndex:
+                return "chunk-index";
+            case NamePoolWitnessFreshFailure::ChunkPointer:
+                return "chunk-pointer";
+            case NamePoolWitnessFreshFailure::Address:
+                return "address";
+            case NamePoolWitnessFreshFailure::ObjectIdentity:
+                return "object-identity";
+            case NamePoolWitnessFreshFailure::InternalIndex:
+                return "internal-index";
+            case NamePoolWitnessFreshFailure::Vtable:
+                return "vtable";
+            case NamePoolWitnessFreshFailure::Function:
+                return "function";
+            case NamePoolWitnessFreshFailure::NameId:
+                return "name-id";
+            case NamePoolWitnessFreshFailure::NameResolve:
+                return "name-resolve";
+            case NamePoolWitnessFreshFailure::ReadBudget:
+                return "read-budget";
+            }
+            return "unknown";
+        }
+
+        std::string NamePoolNearMissDetail(const NamePoolWitnessNearMiss &candidate)
+        {
+            std::string rejectedGates;
+            const auto appendGate = [&](NamePoolWitnessRejectGate gate, std::string_view name)
+            {
+                if ((candidate.RejectGateMask & static_cast<uint32_t>(gate)) == 0)
+                    return;
+                if (!rejectedGates.empty())
+                    rejectedGates += "|";
+                rejectedGates += name;
+            };
+            appendGate(NamePoolWitnessRejectGate::ResolvedCoverage, "resolved");
+            appendGate(NamePoolWitnessRejectGate::UniqueNames, "unique");
+            appendGate(NamePoolWitnessRejectGate::BlockCoverage, "blocks");
+            appendGate(NamePoolWitnessRejectGate::NarrowEntries, "narrow");
+            appendGate(NamePoolWitnessRejectGate::WideEntries, "wide");
+            appendGate(NamePoolWitnessRejectGate::KnownNames, "known");
+            appendGate(NamePoolWitnessRejectGate::InternalIndexAlias, "index-alias");
+            return "contract=" + std::to_string(candidate.ContractIndex) +
+                   " root=" + common::Hex(candidate.Root) +
+                   " object_root=" + common::Hex(candidate.ObjectRoot) +
+                   " stride=" + std::to_string(candidate.EntryStride) +
+                   " header_offset=" + std::to_string(candidate.EntryHeaderOffset) +
+                   " string_offset=" + std::to_string(candidate.EntryStringOffset) +
+                   " length_shift=" + std::to_string(candidate.EntryLengthShift) +
+                   " blocks_bit=" + std::to_string(candidate.BlocksBit) +
+                   " wide_mask=" + std::to_string(candidate.WideMask) +
+                   " decoder_family=" +
+                       std::string(NameTextFamilyName(static_cast<NameTextFamily>(candidate.DecoderFamily))) +
+                   " decoder_key=" + std::to_string(candidate.DecoderKey) +
+                   " name_offset=" + std::to_string(candidate.UObjectNameOffset) +
+                   " objects_tested=" + std::to_string(candidate.ObjectsTested) +
+                   " field_read_failures=" + std::to_string(candidate.NameFieldReadFailures) +
+                   " invalid_name_ids=" + std::to_string(candidate.InvalidNameIds) +
+                   " name_id_resolve_failures=" + std::to_string(candidate.NameIdResolveFailures) +
+                   " resolve_block_boundary=" + std::to_string(candidate.ResolveBlockOrBoundaryFailures) +
+                   " resolve_block_pointer=" + std::to_string(candidate.ResolveBlockPointerFailures) +
+                   " resolve_entry_address=" + std::to_string(candidate.ResolveEntryAddressFailures) +
+                   " resolve_header_read=" + std::to_string(candidate.ResolveHeaderReadFailures) +
+                   " resolve_entry_bounds=" + std::to_string(candidate.ResolveEntryBoundsFailures) +
+                   " resolve_text_address=" + std::to_string(candidate.ResolveTextAddressFailures) +
+                   " resolve_text_decode=" + std::to_string(candidate.ResolveTextReadOrDecodeFailures) +
+                   " resolve_wide_validation=" + std::to_string(candidate.ResolveWideTextValidationFailures) +
+                   " resolve_narrow_validation=" + std::to_string(candidate.ResolveNarrowTextValidationFailures) +
+                   " names_resolved=" + std::to_string(candidate.NamesResolved) +
+                   "/" + std::to_string(candidate.ObjectsTested) +
+                   " unique_names=" + std::to_string(candidate.UniqueNames) + "/" +
+                       std::to_string(candidate.MinimumUniqueNames) +
+                   " blocks=" + std::to_string(candidate.BlocksWitnessed) + "/2" +
+                   " narrow_entry_sites=" + std::to_string(candidate.NarrowEntries) + "/2" +
+                   " wide_entry_sites=" + std::to_string(candidate.WideEntries) + "/2" +
+                   " known_names=" + std::to_string(candidate.KnownNames) + "/2" +
+                   " known_name_samples=" +
+                       (candidate.KnownNamesPreview.empty() ? std::string("none") : candidate.KnownNamesPreview) +
+                   " index_aliases=" + std::to_string(candidate.InternalIndexAliases) + "/" +
+                       std::to_string(candidate.InternalIndexAliasLimit) +
+                   " fresh_attempted=" + std::to_string(candidate.FreshConfirmationAttempted) +
+                   " fresh_confirmed=" + std::to_string(candidate.FreshConfirmed) +
+                   " fresh_failure=" + NamePoolWitnessFreshFailureName(candidate.FreshFailure) +
+                   " reject_gates=" + (rejectedGates.empty() ? std::string("none") : rejectedGates);
+        }
+
+        std::string NamePoolProvisionalDetail(const NameValidation &validation)
+        {
+            if (!validation.ProvisionalPool)
+                return "contract=" + std::to_string(validation.ContractIndex) + " snapshot=missing";
+            const NameValidation::PoolObservation &observation = *validation.ProvisionalPool;
+            std::string entryStrides;
+            for (const int32_t stride : observation.EntryStrides)
+            {
+                if (!entryStrides.empty())
+                    entryStrides += ",";
+                entryStrides += std::to_string(stride);
+            }
+            return "contract=" + std::to_string(validation.ContractIndex) +
+                   " root=" + common::Hex(validation.Root) +
+                   " blocks_address=" + common::Hex(validation.BlocksAddress) +
+                   " first_block=" + common::Hex(validation.Block0) +
+                   " blocks_snapshot=" + std::to_string(observation.Blocks.size()) +
+                   " boundary_readable=" + std::to_string(observation.BoundaryReadable) +
+                   " current_block=" + std::to_string(observation.CurrentBlock) +
+                   " byte_cursor=" + std::to_string(observation.ByteCursor) +
+                   " current_block_offset=" + std::to_string(observation.CurrentBlockOffset) +
+                   " byte_cursor_offset=" + std::to_string(observation.ByteCursorOffset) +
+                   " entry_stride=" + std::to_string(observation.Fields.EntryStride) +
+                   " header_offset=" + std::to_string(observation.Fields.HeaderOffset) +
+                   " string_offset=" + std::to_string(observation.Fields.StringOffset) +
+                   " length_shift=" + std::to_string(observation.Fields.LengthShift) +
+                   " blocks_bit=" + std::to_string(observation.Fields.BlocksBit) +
+                   " wide_mask=" + std::to_string(observation.Fields.WideMask) +
+                   " candidate_strides=" +
+                       (entryStrides.empty() ? std::string("none") : entryStrides);
+        }
+
+        std::string DiagnosticCounterList(const std::map<std::string, uint64_t> &counters)
+        {
+            std::string value;
+            for (const auto &[name, count] : counters)
+            {
+                if (count == 0)
+                    continue;
+                if (!value.empty())
+                    value += ",";
+                value += name + ":" + std::to_string(count);
+            }
+            return value.empty() ? "none" : value;
+        }
+
+        std::string DiagnosticToken(std::string value)
+        {
+            if (value.size() > 160)
+                value.resize(160);
+            for (char &character : value)
+            {
+                if (character == ' ' || character == '\t' || character == '\r' || character == '\n' ||
+                    character == '=' || character == ',')
+                    character = '_';
+            }
+            return value.empty() ? "unspecified" : value;
         }
 
         bool SameDomainContract(const NameStoreContract &left, const NameStoreContract &right)
@@ -693,52 +945,125 @@ namespace nextdumper::analysis
             result.Coverage.ObjectArrayScanComplete = objectScan.IsObjectArrayComplete();
             result.Coverage.ObjectScanComplete = objectScan.IsComplete();
             std::set<size_t> provisionalPoolContracts;
+            size_t provisionalSnapshotCount = 0;
+            std::vector<std::string> provisionalPoolDetails;
             for (const NameValidation &validation : result.NameValidations)
             {
                 if (validation.Family == NameStoreFamily::Pool && validation.ProvisionalPool)
+                {
                     provisionalPoolContracts.insert(validation.ContractIndex);
+                    ++provisionalSnapshotCount;
+                    if (provisionalPoolDetails.size() < 16)
+                        provisionalPoolDetails.push_back(NamePoolProvisionalDetail(validation));
+                }
             }
             std::set<size_t> pendingPoolContracts;
             std::map<size_t, std::pair<NameStoreContract, NameValidation>> pendingPoolPromotions;
             std::map<size_t, ::nextdumper::analysis::NamePoolWitness> pendingPoolWitnesses;
             std::set<size_t> confirmedPoolContracts;
-            uint64_t poolObjectWitnessRejected = 0;
-            uint64_t poolFinalValidationRejected = 0;
+            std::map<std::string, uint64_t> poolWitnessRejections;
+            std::map<std::string, uint64_t> finalValidatorFailureDetails;
+            uint64_t poolObjectWitnessRecheckAttempts = 0;
+            uint64_t poolFinalValidationAttempts = 0;
             if (objectScan.NamePoolWitnessAmbiguous)
                 nameContractsAmbiguous = true;
-            if (objectScan.NamePoolWitnessSearchComplete && !objectScan.NamePoolWitnessAmbiguous &&
-                !objectScan.ContractsAmbiguous && !objectScan.AddressSpaceChanged)
+            const bool promotionGateOpen = objectScan.NamePoolWitnessSearchComplete &&
+                                           !objectScan.NamePoolWitnessAmbiguous &&
+                                           !objectScan.ContractsAmbiguous && !objectScan.AddressSpaceChanged;
+            if (!objectScan.NamePoolWitnessSearchComplete)
+                ++poolWitnessRejections["promotion_gate_search_incomplete"];
+            if (objectScan.NamePoolWitnessAmbiguous)
+                ++poolWitnessRejections["promotion_gate_witness_ambiguous"];
+            if (objectScan.ContractsAmbiguous)
+                ++poolWitnessRejections["promotion_gate_object_contracts_ambiguous"];
+            if (objectScan.AddressSpaceChanged)
+                ++poolWitnessRejections["promotion_gate_address_space_changed"];
+            if (promotionGateOpen)
             {
                 for (const ::nextdumper::analysis::NamePoolWitness &witness : objectScan.NamePoolWitnesses)
                 {
-                    if (!witness.FreshConfirmed || witness.ContractIndex >= result.NameStores.size() ||
-                        witness.ContractIndex >= result.NameValidations.size())
+                    if (!witness.FreshConfirmed)
+                    {
+                        ++poolWitnessRejections["witness_not_fresh_confirmed"];
                         continue;
+                    }
+                    if (witness.ContractIndex >= result.NameStores.size())
+                    {
+                        ++poolWitnessRejections["witness_store_index_out_of_range"];
+                        continue;
+                    }
+                    if (witness.ContractIndex >= result.NameValidations.size())
+                    {
+                        ++poolWitnessRejections["witness_validation_index_out_of_range"];
+                        continue;
+                    }
                     const NameValidation &observed = result.NameValidations[witness.ContractIndex];
-                    if (!observed.ProvisionalPool || observed.Root != witness.Root ||
-                        result.NameStores[witness.ContractIndex].Family != NameStoreFamily::Pool)
+                    if (!observed.ProvisionalPool)
+                    {
+                        ++poolWitnessRejections["witness_provisional_snapshot_missing"];
                         continue;
-                    const auto objectSource = std::find_if(objectScan.Contracts.begin(), objectScan.Contracts.end(),
-                                                           [&](const ObjectArrayContract &contract)
-                                                           {
-                                                               return contract.Root == witness.ObjectRoot &&
-                                                                      contract.PublicationSafe &&
-                                                                      contract.ObjectArray.Complete() &&
-                                                                      std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
-                                                                                  [&](const EvidenceStep &step)
-                                                                                  { return step.Kind == EvidenceKind::TableLoad &&
-                                                                                           step.Value == witness.StorageRoot; });
-                                                           });
+                    }
+                    if (observed.Root != witness.Root)
+                    {
+                        ++poolWitnessRejections["witness_name_root_mismatch"];
+                        continue;
+                    }
+                    if (result.NameStores[witness.ContractIndex].Family != NameStoreFamily::Pool)
+                    {
+                        ++poolWitnessRejections["witness_store_family_mismatch"];
+                        continue;
+                    }
+                    const auto hasRoot = [&](const ObjectArrayContract &contract)
+                    { return contract.Root == witness.ObjectRoot; };
+                    const auto rootSource = std::find_if(objectScan.Contracts.begin(), objectScan.Contracts.end(),
+                                                         hasRoot);
+                    if (rootSource == objectScan.Contracts.end())
+                    {
+                        ++poolWitnessRejections["object_source_root_missing"];
+                        continue;
+                    }
+                    const auto publicationSafeSource = std::find_if(
+                        objectScan.Contracts.begin(), objectScan.Contracts.end(),
+                        [&](const ObjectArrayContract &contract)
+                        { return hasRoot(contract) && contract.PublicationSafe; });
+                    if (publicationSafeSource == objectScan.Contracts.end())
+                    {
+                        ++poolWitnessRejections["object_source_not_publication_safe"];
+                        continue;
+                    }
+                    const auto completeObjectSource = std::find_if(
+                        objectScan.Contracts.begin(), objectScan.Contracts.end(),
+                        [&](const ObjectArrayContract &contract)
+                        { return hasRoot(contract) && contract.PublicationSafe && contract.ObjectArray.Complete(); });
+                    if (completeObjectSource == objectScan.Contracts.end())
+                    {
+                        ++poolWitnessRejections["object_source_layout_incomplete"];
+                        continue;
+                    }
+                    const auto objectSource = std::find_if(
+                        objectScan.Contracts.begin(), objectScan.Contracts.end(),
+                        [&](const ObjectArrayContract &contract)
+                        {
+                            return hasRoot(contract) && contract.PublicationSafe && contract.ObjectArray.Complete() &&
+                                   std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
+                                               [&](const EvidenceStep &step)
+                                               { return step.Kind == EvidenceKind::TableLoad &&
+                                                        step.Value == witness.StorageRoot; });
+                        });
                     if (objectSource == objectScan.Contracts.end())
+                    {
+                        ++poolWitnessRejections["object_source_storage_evidence_missing"];
                         continue;
+                    }
                     const ObjectArrayFields &objectFields = objectSource->ObjectArray;
                     const auto validateObjectWitnesses = [&]()
                     {
                         if (witness.Objects.size() != witness.NamesResolved || witness.Objects.size() < 8 ||
                             objectFields.ItemStride <= 0 || objectFields.ItemIndexOffset < 0 ||
+                            (!objectFields.Fixed && objectFields.ElementsPerChunk <= 0) ||
                             objectFields.ItemObjectOffset != 0 ||
                             objectFields.ItemIndexOffset != witness.InternalIndexOffset)
-                            return false;
+                            return ObjectWitnessRecheckFailure::ShapeMismatch;
                         const auto fieldAddress = [](uintptr_t base, int32_t offset) -> std::optional<uintptr_t>
                         {
                             if (offset < 0 || static_cast<uintptr_t>(offset) > UINTPTR_MAX - base)
@@ -749,16 +1074,20 @@ namespace nextdumper::analysis
                         const auto countAddress = fieldAddress(witness.ObjectRoot, objectFields.NumElementsOffset);
                         uintptr_t storage = 0;
                         int32_t count = 0;
-                        if (!storageAddress || !countAddress ||
-                            !memory_.ReadFreshBytes(*storageAddress, &storage, sizeof(storage)).Ok() ||
-                            storage != witness.StorageRoot ||
-                            !memory_.ReadFreshBytes(*countAddress, &count, sizeof(count)).Ok() ||
-                            count != static_cast<int32_t>(objectSource->Observation.Count))
-                            return false;
+                        if (!storageAddress || !countAddress)
+                            return ObjectWitnessRecheckFailure::RootAddressInvalid;
+                        if (!memory_.ReadFreshBytes(*storageAddress, &storage, sizeof(storage)).Ok())
+                            return ObjectWitnessRecheckFailure::RootStorageReadFailed;
+                        if (storage != witness.StorageRoot)
+                            return ObjectWitnessRecheckFailure::RootStorageMismatch;
+                        if (!memory_.ReadFreshBytes(*countAddress, &count, sizeof(count)).Ok())
+                            return ObjectWitnessRecheckFailure::RootCountReadFailed;
+                        if (count != static_cast<int32_t>(objectSource->Observation.Count))
+                            return ObjectWitnessRecheckFailure::RootCountMismatch;
                         for (const NamePoolObjectWitness &sample : witness.Objects)
                         {
                             if (sample.ObjectIndex < 0 || sample.ObjectIndex >= count)
-                                return false;
+                                return ObjectWitnessRecheckFailure::ObjectIndexOutOfRange;
                             const int32_t chunkIndex = objectFields.Fixed
                                                            ? 0
                                                            : sample.ObjectIndex / objectFields.ElementsPerChunk;
@@ -770,20 +1099,22 @@ namespace nextdumper::analysis
                             {
                                 if (chunkIndex < 0 ||
                                     static_cast<uint32_t>(chunkIndex) >= objectSource->Observation.Chunks)
-                                    return false;
+                                    return ObjectWitnessRecheckFailure::ChunkIndexInvalid;
                                 const uint64_t chunkOffset = static_cast<uint64_t>(chunkIndex) * sizeof(uintptr_t);
                                 if (chunkOffset > UINTPTR_MAX || chunkOffset > UINTPTR_MAX - storage)
-                                    return false;
+                                    return ObjectWitnessRecheckFailure::ChunkSlotAddressInvalid;
                                 const uintptr_t chunkSlot = storage + static_cast<uintptr_t>(chunkOffset);
-                                if (!memory_.ReadFreshBytes(chunkSlot, &chunk, sizeof(chunk)).Ok() || chunk == 0)
-                                    return false;
+                                if (!memory_.ReadFreshBytes(chunkSlot, &chunk, sizeof(chunk)).Ok())
+                                    return ObjectWitnessRecheckFailure::ChunkPointerReadFailed;
+                                if (chunk == 0)
+                                    return ObjectWitnessRecheckFailure::ChunkPointerNull;
                             }
                             if (within < 0)
-                                return false;
+                                return ObjectWitnessRecheckFailure::ItemAddressInvalid;
                             const uint64_t itemOffset = static_cast<uint64_t>(within) *
                                                         static_cast<uint64_t>(objectFields.ItemStride);
                             if (itemOffset > UINTPTR_MAX || itemOffset > UINTPTR_MAX - chunk)
-                                return false;
+                                return ObjectWitnessRecheckFailure::ItemAddressInvalid;
                             const uintptr_t item = chunk + static_cast<uintptr_t>(itemOffset);
                             const auto indexAddress = fieldAddress(sample.Object, witness.InternalIndexOffset);
                             uintptr_t object = 0;
@@ -791,26 +1122,45 @@ namespace nextdumper::analysis
                             int32_t rawNameIndex = -1;
                             uintptr_t vtable = 0;
                             uintptr_t function = 0;
-                            if (item != sample.Item || !indexAddress ||
-                                !memory_.ReadFreshBytes(item, &object, sizeof(object)).Ok() || object != sample.Object ||
-                                !memory_.ReadFreshBytes(*indexAddress, &objectIndex, sizeof(objectIndex)).Ok() ||
-                                objectIndex != sample.ObjectIndex ||
-                                !memory_.ReadFreshBytes(sample.NameAddress, &rawNameIndex, sizeof(rawNameIndex)).Ok() ||
-                                rawNameIndex != sample.RawNameIndex ||
-                                !memory_.ReadFreshBytes(sample.Object, &vtable, sizeof(vtable)).Ok() || vtable == 0 ||
-                                !memory_.ReadFreshBytes(vtable, &function, sizeof(function)).Ok() || function == 0 ||
-                                !memory_.IsExecutable(function, sizeof(uintptr_t)))
-                                return false;
+                            if (item != sample.Item)
+                                return ObjectWitnessRecheckFailure::ItemMismatch;
+                            if (!indexAddress)
+                                return ObjectWitnessRecheckFailure::IndexAddressInvalid;
+                            if (!memory_.ReadFreshBytes(item, &object, sizeof(object)).Ok())
+                                return ObjectWitnessRecheckFailure::ObjectReadFailed;
+                            if (object != sample.Object)
+                                return ObjectWitnessRecheckFailure::ObjectMismatch;
+                            if (!memory_.ReadFreshBytes(*indexAddress, &objectIndex, sizeof(objectIndex)).Ok())
+                                return ObjectWitnessRecheckFailure::InternalIndexReadFailed;
+                            if (objectIndex != sample.ObjectIndex)
+                                return ObjectWitnessRecheckFailure::InternalIndexMismatch;
+                            if (!memory_.ReadFreshBytes(sample.NameAddress, &rawNameIndex, sizeof(rawNameIndex)).Ok())
+                                return ObjectWitnessRecheckFailure::NameIdReadFailed;
+                            if (rawNameIndex != sample.RawNameIndex)
+                                return ObjectWitnessRecheckFailure::NameIdMismatch;
+                            if (!memory_.ReadFreshBytes(sample.Object, &vtable, sizeof(vtable)).Ok())
+                                return ObjectWitnessRecheckFailure::VtableReadFailed;
+                            if (vtable == 0)
+                                return ObjectWitnessRecheckFailure::VtableNull;
+                            if (!memory_.ReadFreshBytes(vtable, &function, sizeof(function)).Ok())
+                                return ObjectWitnessRecheckFailure::FunctionReadFailed;
+                            if (function == 0)
+                                return ObjectWitnessRecheckFailure::FunctionNull;
+                            if (!memory_.IsExecutable(function, sizeof(uintptr_t)))
+                                return ObjectWitnessRecheckFailure::FunctionNotExecutable;
                         }
-                        return true;
+                        return ObjectWitnessRecheckFailure::None;
                     };
                     auto candidate = result.NameStores[witness.ContractIndex];
                     candidate.NamePool = witness.Fields;
                     candidate.Evidence.insert(candidate.Evidence.end(), witness.Evidence.begin(), witness.Evidence.end());
                     candidate.State = ContractState::Observed;
-                    if (!validateObjectWitnesses())
+                    ++poolObjectWitnessRecheckAttempts;
+                    const ObjectWitnessRecheckFailure objectWitnessFailure = validateObjectWitnesses();
+                    if (objectWitnessFailure != ObjectWitnessRecheckFailure::None)
                     {
-                        ++poolObjectWitnessRejected;
+                        ++poolWitnessRejections[std::string("object_recheck_") +
+                                                ObjectWitnessRecheckFailureName(objectWitnessFailure)];
                         continue;
                     }
                     const uint64_t generation = memory_.AddressSpaceGeneration();
@@ -819,33 +1169,93 @@ namespace nextdumper::analysis
                     confirmationOptions.PoolObjectsTested = witness.ObjectsTested;
                     confirmationOptions.PoolUObjectNameOffset = witness.UObjectNameOffset;
                     confirmationOptions.PoolInternalIndexOffset = witness.InternalIndexOffset;
+                    ++poolFinalValidationAttempts;
                     NameValidation confirmed = ValidateNameStoreAt(memory_, candidate, observed.Root,
                                                                    witness.ContractIndex, confirmationOptions);
-                    if (!confirmed.IsBindable() || confirmed.Root != observed.Root || confirmed.Block0 != observed.Block0 ||
-                        !observed.ProvisionalPool->BoundaryReadable ||
-                        confirmed.CurrentBlock != observed.ProvisionalPool->CurrentBlock ||
-                        confirmed.ByteCursor != observed.ProvisionalPool->ByteCursor ||
-                        confirmed.CurrentBlockOffset != observed.ProvisionalPool->CurrentBlockOffset ||
-                        confirmed.ByteCursorOffset != observed.ProvisionalPool->ByteCursorOffset ||
-                        memory_.AddressSpaceGeneration() != generation ||
-                        !confirmed.Decoder || confirmed.Decoder->Family != witness.Decoder.Family ||
-                        confirmed.Decoder->Key != witness.Decoder.Key || !validateObjectWitnesses() ||
-                        memory_.AddressSpaceGeneration() != generation)
+                    std::string finalRejectReason;
+                    if (!confirmed.IsBindable())
                     {
-                        ++poolFinalValidationRejected;
+                        finalRejectReason = "final_validation_not_bindable";
+                        const std::string failureDetail = DiagnosticToken(confirmed.Failure) + ":" +
+                                                          DiagnosticToken(confirmed.FailureDetail);
+                        if (!finalValidatorFailureDetails.contains(failureDetail) &&
+                            finalValidatorFailureDetails.size() >= 16)
+                            ++finalValidatorFailureDetails["other"];
+                        else
+                            ++finalValidatorFailureDetails[failureDetail];
+                    }
+                    else if (confirmed.Root != observed.Root)
+                        finalRejectReason = "final_root_mismatch";
+                    else if (confirmed.Block0 != observed.Block0)
+                        finalRejectReason = "final_block0_mismatch";
+                    else if (!observed.ProvisionalPool->BoundaryReadable)
+                        finalRejectReason = "provisional_boundary_unreadable";
+                    else if (confirmed.CurrentBlock != observed.ProvisionalPool->CurrentBlock)
+                        finalRejectReason = "final_current_block_mismatch";
+                    else if (confirmed.ByteCursor != observed.ProvisionalPool->ByteCursor)
+                        finalRejectReason = "final_byte_cursor_mismatch";
+                    else if (confirmed.CurrentBlockOffset != observed.ProvisionalPool->CurrentBlockOffset)
+                        finalRejectReason = "final_current_block_offset_mismatch";
+                    else if (confirmed.ByteCursorOffset != observed.ProvisionalPool->ByteCursorOffset)
+                        finalRejectReason = "final_byte_cursor_offset_mismatch";
+                    else if (memory_.AddressSpaceGeneration() != generation)
+                        finalRejectReason = "final_generation_changed_before_decoder_check";
+                    else if (!confirmed.Decoder)
+                        finalRejectReason = "final_decoder_missing";
+                    else if (confirmed.Decoder->Family != witness.Decoder.Family)
+                        finalRejectReason = "final_decoder_family_mismatch";
+                    else if (confirmed.Decoder->Key != witness.Decoder.Key)
+                        finalRejectReason = "final_decoder_key_mismatch";
+                    else
+                    {
+                        ++poolObjectWitnessRecheckAttempts;
+                        const ObjectWitnessRecheckFailure finalObjectFailure = validateObjectWitnesses();
+                        if (finalObjectFailure != ObjectWitnessRecheckFailure::None)
+                            finalRejectReason = std::string("final_object_recheck_") +
+                                                ObjectWitnessRecheckFailureName(finalObjectFailure);
+                        else if (memory_.AddressSpaceGeneration() != generation)
+                            finalRejectReason = "final_generation_changed_after_object_recheck";
+                    }
+                    if (!finalRejectReason.empty())
+                    {
+                        ++poolWitnessRejections[finalRejectReason];
                         continue;
                     }
                     candidate.State = ContractState::Validated;
-                    pendingPoolContracts.insert(witness.ContractIndex);
-                    pendingPoolPromotions.emplace(witness.ContractIndex,
-                                                  std::make_pair(std::move(candidate), std::move(confirmed)));
-                    pendingPoolWitnesses.emplace(witness.ContractIndex, witness);
+                    const bool insertedContract = pendingPoolContracts.insert(witness.ContractIndex).second;
+                    const bool insertedPromotion = pendingPoolPromotions.emplace(
+                        witness.ContractIndex,
+                        std::make_pair(std::move(candidate), std::move(confirmed))).second;
+                    const bool insertedWitness = pendingPoolWitnesses.emplace(witness.ContractIndex, witness).second;
+                    if (!insertedContract || !insertedPromotion || !insertedWitness)
+                        ++poolWitnessRejections["pending_duplicate_contract"];
+                }
+            }
+            if (!nameScanCompleteWithoutPoolWitnesses)
+                ++poolWitnessRejections["closure_base_scan_incomplete"];
+            if (provisionalPoolWitnessRequired && provisionalPoolContracts.empty())
+                ++poolWitnessRejections["closure_required_without_provisional_contract"];
+            if (provisionalPoolWitnessRequired)
+            {
+                for (const size_t contractIndex : provisionalPoolContracts)
+                {
+                    if (!pendingPoolContracts.contains(contractIndex))
+                        ++poolWitnessRejections["closure_required_contract_not_pending"];
+                }
+                for (const size_t contractIndex : pendingPoolContracts)
+                {
+                    if (!provisionalPoolContracts.contains(contractIndex))
+                        ++poolWitnessRejections["closure_unexpected_pending_contract"];
                 }
             }
             const bool provisionalPoolsResolved = !provisionalPoolWitnessRequired ||
                                                   (!provisionalPoolContracts.empty() &&
                                                    pendingPoolContracts == provisionalPoolContracts);
             const bool promotionSetClosed = nameScanCompleteWithoutPoolWitnesses && provisionalPoolsResolved;
+            if (!promotionSetClosed)
+                ++poolWitnessRejections["promotion_set_not_closed"];
+            if (!provisionalPoolWitnessRequired && !provisionalPoolContracts.empty())
+                ++poolWitnessRejections["closure_required_flag_missing_for_provisional_contracts"];
             if (promotionSetClosed)
             {
                 for (auto &[contractIndex, promotion] : pendingPoolPromotions)
@@ -871,30 +1281,263 @@ namespace nextdumper::analysis
                 }
             }
             result.Coverage.NameScanComplete = promotionSetClosed;
-            if (provisionalPoolWitnessRequired && !promotionSetClosed)
+            if (provisionalPoolWitnessRequired || !provisionalPoolContracts.empty() ||
+                objectScan.NamePoolWitnessStats.ProvisionalPoolValidationsSeen != 0 ||
+                objectScan.CalibrationsSkippedForProvisionalPool != 0 ||
+                !objectScan.NamePoolWitnesses.empty() || !nameScanCompleteWithoutPoolWitnesses)
             {
+                std::string freshFailureCounts;
+                const size_t offsetSummaryCount = objectScan.NamePoolWitnessStats.NameOffsets.size();
+                const size_t offsetSummaryLogCount = std::min<size_t>(offsetSummaryCount, 16);
+                for (size_t index = 1; index < objectScan.NamePoolWitnessStats.FreshFailureCounts.size(); ++index)
+                {
+                    const uint64_t count = objectScan.NamePoolWitnessStats.FreshFailureCounts[index];
+                    if (count == 0)
+                        continue;
+                    if (!freshFailureCounts.empty())
+                        freshFailureCounts += ",";
+                    freshFailureCounts +=
+                        std::string(NamePoolWitnessFreshFailureName(static_cast<NamePoolWitnessFreshFailure>(index))) +
+                        ":" + std::to_string(count);
+                }
+                if (freshFailureCounts.empty())
+                    freshFailureCounts = "none";
                 result.Diagnostics.push_back(
-                    {DiagnosticSeverity::Warning,
+                    {DiagnosticSeverity::Info,
+                     "ANALYSIS_NAME_POOL_WITNESS_SEARCH",
+                     "search_invocations=" + std::to_string(objectScan.NamePoolWitnessStats.SearchInvocations) +
+                         " searches_started=" + std::to_string(objectScan.NamePoolWitnessStats.SearchesStarted) +
+                         " invocations_without_eligible_pool=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.InvocationsWithoutEligiblePool) +
+                         " pool_validations_seen=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.ProvisionalPoolValidationsSeen) +
+                         " pool_without_decoder=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.PoolValidationsWithoutDecoder) +
+                         " pool_without_usable_root=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.PoolValidationsWithoutUsableRoot) +
+                         " pool_without_blocks_address=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.PoolValidationsWithoutBlocksAddress) +
+                         " eligible_pool_contracts=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.EligiblePoolContracts) +
+                         " pool_without_blocks=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.PoolContractsWithoutBlocks) +
+                         " invalid_observation_shape=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.PoolContractsWithInvalidObservationShape) +
+                         " pool_without_boundary=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.PoolContractsWithoutBoundary) +
+                         " pool_without_valid_stride=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.PoolContractsWithoutValidStride) +
+                         " incomplete_field_shapes=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.IncompleteFieldShapes) +
+                         " insufficient_object_samples=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.InsufficientObjectSamples) +
+                         " skipped_internal_index_offsets=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.OffsetsSkippedForInternalIndex) +
+                         " candidate_budget_exhaustions=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.CandidateBudgetExhaustions) +
+                         " combinations_tested=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.CandidateCombinationsTested) +
+                         " combinations_rejected=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.CandidateCombinationsRejected) +
+                         " passed_evidence_gates=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.CandidatesPassedEvidenceGates) +
+                         " field_read_failures=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.NameFieldReadFailures) +
+                         " invalid_name_ids=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.InvalidNameIds) +
+                         " name_id_resolve_failures=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.NameIdResolveFailures) +
+                         " resolve_block_boundary=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.ResolveBlockOrBoundaryFailures) +
+                         " resolve_block_pointer=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.ResolveBlockPointerFailures) +
+                         " resolve_entry_address=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.ResolveEntryAddressFailures) +
+                         " resolve_header_read=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.ResolveHeaderReadFailures) +
+                         " resolve_entry_bounds=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.ResolveEntryBoundsFailures) +
+                         " resolve_text_address=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.ResolveTextAddressFailures) +
+                         " resolve_text_decode=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.ResolveTextReadOrDecodeFailures) +
+                         " resolve_wide_validation=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.ResolveWideTextValidationFailures) +
+                         " resolve_narrow_validation=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.ResolveNarrowTextValidationFailures) +
+                         " reject_resolved=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.RejectResolvedCoverage) +
+                         " reject_unique=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.RejectUniqueNames) +
+                         " reject_blocks=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.RejectBlockCoverage) +
+                         " reject_narrow=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.RejectNarrowEntries) +
+                         " reject_wide=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.RejectWideEntries) +
+                         " reject_known=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.RejectKnownNames) +
+                         " reject_index_alias=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.RejectInternalIndexAlias) +
+                         " fresh_attempts=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.FreshConfirmationAttempts) +
+                         " fresh_failures=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.FreshConfirmationFailures) +
+                         " fresh_read_budget_aborts=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.FreshConfirmationReadBudgetAborts) +
+                         " fresh_failure_reasons=" + freshFailureCounts +
+                         " search_read_budget_aborts=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.SearchReadBudgetAborts) +
+                         " generation_changes=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.SearchGenerationChanges) +
+                         " witness_construction_failures=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.WitnessConstructionFailures) +
+                         " uobject_name_conflicts=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.UObjectNameConflicts) +
+                         " validation_lookup_misses=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.ValidationLookupMisses) +
+                         " multiple_witness_calibrations=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.MultipleWitnessCalibrations) +
+                         " witnesses_accepted=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.WitnessesAccepted) +
+                         " calibrations_skipped_for_pool=" +
+                         std::to_string(objectScan.CalibrationsSkippedForProvisionalPool) +
+                         " reject_counts_nonexclusive=1" +
+                         " provisional_snapshots_total=" + std::to_string(provisionalSnapshotCount) +
+                         " provisional_snapshots_logged=" + std::to_string(provisionalPoolDetails.size()) +
+                         " near_miss_records_logged=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.NearMisses.size()) +
+                         " name_offsets_total=" + std::to_string(offsetSummaryCount) +
+                         " name_offsets_logged=" + std::to_string(offsetSummaryLogCount) +
+                         " search_complete=" + std::to_string(objectScan.NamePoolWitnessSearchComplete)});
+                for (const std::string &detail : provisionalPoolDetails)
+                {
+                    result.Diagnostics.push_back(
+                        {DiagnosticSeverity::Info, "ANALYSIS_NAME_POOL_PROVISIONAL",
+                         detail});
+                }
+                for (size_t index = 0; index < objectScan.NamePoolWitnessStats.NearMisses.size(); ++index)
+                {
+                    result.Diagnostics.push_back(
+                        {DiagnosticSeverity::Info, "ANALYSIS_NAME_POOL_NEAR_MISS",
+                         "rank=" + std::to_string(index + 1) + " " +
+                             NamePoolNearMissDetail(objectScan.NamePoolWitnessStats.NearMisses[index])});
+                }
+                std::vector<const NamePoolWitnessOffsetSummary *> rankedOffsets;
+                rankedOffsets.reserve(objectScan.NamePoolWitnessStats.NameOffsets.size());
+                for (const NamePoolWitnessOffsetSummary &offset : objectScan.NamePoolWitnessStats.NameOffsets)
+                {
+                    if (offset.HasBestCandidate)
+                        rankedOffsets.push_back(&offset);
+                }
+                const auto failedGateCount = [](uint32_t mask)
+                {
+                    uint32_t count = 0;
+                    while (mask != 0)
+                    {
+                        count += mask & 1u;
+                        mask >>= 1;
+                    }
+                    return count;
+                };
+                const auto witnessDeficit = [](const NamePoolWitnessNearMiss &candidate)
+                {
+                    const uint64_t resolved = candidate.ObjectsTested - candidate.NamesResolved;
+                    const uint64_t unique = candidate.MinimumUniqueNames > candidate.UniqueNames
+                                                ? candidate.MinimumUniqueNames - candidate.UniqueNames
+                                                : 0;
+                    const uint64_t blocks = candidate.BlocksWitnessed < 2 ? 2 - candidate.BlocksWitnessed : 0;
+                    const uint64_t narrow = candidate.NarrowEntries < 2 ? 2 - candidate.NarrowEntries : 0;
+                    const uint64_t wide = candidate.WideEntries < 2 ? 2 - candidate.WideEntries : 0;
+                    const uint64_t known = candidate.KnownNames < 2 ? 2 - candidate.KnownNames : 0;
+                    const uint64_t aliases = candidate.InternalIndexAliases > candidate.InternalIndexAliasLimit
+                                                 ? candidate.InternalIndexAliases - candidate.InternalIndexAliasLimit
+                                                 : 0;
+                    return resolved + unique + blocks + narrow + wide + known + aliases;
+                };
+                std::stable_sort(rankedOffsets.begin(), rankedOffsets.end(),
+                                 [&](const NamePoolWitnessOffsetSummary *left,
+                                     const NamePoolWitnessOffsetSummary *right)
+                                 {
+                                     const NamePoolWitnessNearMiss &leftCandidate = left->BestCandidate;
+                                     const NamePoolWitnessNearMiss &rightCandidate = right->BestCandidate;
+                                     const uint32_t leftFailed = failedGateCount(leftCandidate.RejectGateMask);
+                                     const uint32_t rightFailed = failedGateCount(rightCandidate.RejectGateMask);
+                                     if (leftFailed != rightFailed)
+                                         return leftFailed < rightFailed;
+                                     const uint64_t leftDeficit = witnessDeficit(leftCandidate);
+                                     const uint64_t rightDeficit = witnessDeficit(rightCandidate);
+                                     if (leftDeficit != rightDeficit)
+                                         return leftDeficit < rightDeficit;
+                                     if (leftCandidate.NamesResolved != rightCandidate.NamesResolved)
+                                         return leftCandidate.NamesResolved > rightCandidate.NamesResolved;
+                                     if (leftCandidate.UniqueNames != rightCandidate.UniqueNames)
+                                         return leftCandidate.UniqueNames > rightCandidate.UniqueNames;
+                                     if (leftCandidate.BlocksWitnessed != rightCandidate.BlocksWitnessed)
+                                         return leftCandidate.BlocksWitnessed > rightCandidate.BlocksWitnessed;
+                                     if (leftCandidate.NarrowEntries != rightCandidate.NarrowEntries)
+                                         return leftCandidate.NarrowEntries > rightCandidate.NarrowEntries;
+                                     if (leftCandidate.WideEntries != rightCandidate.WideEntries)
+                                         return leftCandidate.WideEntries > rightCandidate.WideEntries;
+                                     if (leftCandidate.KnownNames != rightCandidate.KnownNames)
+                                         return leftCandidate.KnownNames > rightCandidate.KnownNames;
+                                     if (leftCandidate.InternalIndexAliases != rightCandidate.InternalIndexAliases)
+                                         return leftCandidate.InternalIndexAliases < rightCandidate.InternalIndexAliases;
+                                     if (leftCandidate.ContractIndex != rightCandidate.ContractIndex)
+                                         return leftCandidate.ContractIndex < rightCandidate.ContractIndex;
+                                     if (leftCandidate.Root != rightCandidate.Root)
+                                         return leftCandidate.Root < rightCandidate.Root;
+                                     if (leftCandidate.ObjectRoot != rightCandidate.ObjectRoot)
+                                         return leftCandidate.ObjectRoot < rightCandidate.ObjectRoot;
+                                     return leftCandidate.UObjectNameOffset < rightCandidate.UObjectNameOffset;
+                                 });
+                constexpr size_t kMaxLoggedOffsets = 16;
+                const size_t loggedOffsets = std::min(rankedOffsets.size(), kMaxLoggedOffsets);
+                for (size_t index = 0; index < loggedOffsets; ++index)
+                {
+                    const NamePoolWitnessOffsetSummary &offset = *rankedOffsets[index];
+                    result.Diagnostics.push_back(
+                        {DiagnosticSeverity::Info, "ANALYSIS_NAME_POOL_OFFSET",
+                         "rank=" + std::to_string(index + 1) +
+                             " contract=" + std::to_string(offset.ContractIndex) +
+                             " root=" + common::Hex(offset.Root) +
+                             " object_root=" + common::Hex(offset.ObjectRoot) +
+                             " name_offset=" + std::to_string(offset.UObjectNameOffset) +
+                             " combinations=" + std::to_string(offset.CombinationsTested) +
+                             " any_resolved=" + std::to_string(offset.CombinationsWithAnyResolvedName) +
+                             " fully_resolved=" + std::to_string(offset.CombinationsFullyResolved) +
+                             " max_resolved=" + std::to_string(offset.MaximumResolvedNames) +
+                             " max_unique=" + std::to_string(offset.MaximumUniqueNames) +
+                             " max_blocks=" + std::to_string(offset.MaximumBlocksWitnessed) +
+                             " max_narrow_sites=" + std::to_string(offset.MaximumNarrowEntries) +
+                             " max_wide_sites=" + std::to_string(offset.MaximumWideEntries) +
+                             " max_known=" + std::to_string(offset.MaximumKnownNames) +
+                             " best=" + NamePoolNearMissDetail(offset.BestCandidate)});
+                }
+                const bool allProvisionalPoolsConfirmed = !provisionalPoolContracts.empty() &&
+                                                          confirmedPoolContracts == provisionalPoolContracts;
+                result.Diagnostics.push_back(
+                    {promotionSetClosed ? DiagnosticSeverity::Info : DiagnosticSeverity::Warning,
                      "ANALYSIS_NAME_POOL_WITNESS",
-                      "status=observed required_candidates=" + std::to_string(provisionalPoolContracts.size()) +
-                          " pending_candidates=" + std::to_string(pendingPoolContracts.size()) +
-                          " base_scan_complete=" + std::to_string(nameScanCompleteWithoutPoolWitnesses) +
-                          " search_complete=" + std::to_string(objectScan.NamePoolWitnessSearchComplete) +
-                          " ambiguous=" + std::to_string(objectScan.NamePoolWitnessAmbiguous) +
-                          " search_started=" + std::to_string(objectScan.NamePoolWitnessStats.SearchesStarted) +
-                          " eligible_pool_contracts=" + std::to_string(objectScan.NamePoolWitnessStats.EligiblePoolContracts) +
-                          " combinations_tested=" + std::to_string(objectScan.NamePoolWitnessStats.CandidateCombinationsTested) +
-                          " reject_resolved=" + std::to_string(objectScan.NamePoolWitnessStats.RejectResolvedCoverage) +
-                          " reject_unique=" + std::to_string(objectScan.NamePoolWitnessStats.RejectUniqueNames) +
-                          " reject_blocks=" + std::to_string(objectScan.NamePoolWitnessStats.RejectBlockCoverage) +
-                          " reject_narrow=" + std::to_string(objectScan.NamePoolWitnessStats.RejectNarrowEntries) +
-                          " reject_wide=" + std::to_string(objectScan.NamePoolWitnessStats.RejectWideEntries) +
-                          " reject_known=" + std::to_string(objectScan.NamePoolWitnessStats.RejectKnownNames) +
-                          " reject_index_alias=" + std::to_string(objectScan.NamePoolWitnessStats.RejectInternalIndexAlias) +
-                          " fresh_failures=" + std::to_string(objectScan.NamePoolWitnessStats.FreshConfirmationFailures) +
-                          " witnesses_accepted=" + std::to_string(objectScan.NamePoolWitnessStats.WitnessesAccepted) +
-                          " object_recheck_rejected=" + std::to_string(poolObjectWitnessRejected) +
-                          " final_validation_rejected=" + std::to_string(poolFinalValidationRejected)});
+                     "status=" + std::string(allProvisionalPoolsConfirmed
+                                                  ? "validated"
+                                                  : (promotionSetClosed ? "closed-no-promotion" : "observed")) +
+                         " required_flag=" + std::to_string(provisionalPoolWitnessRequired) +
+                         " provisional_candidates=" + std::to_string(provisionalPoolContracts.size()) +
+                         " witnesses_seen=" + std::to_string(objectScan.NamePoolWitnesses.size()) +
+                         " object_recheck_attempts=" + std::to_string(poolObjectWitnessRecheckAttempts) +
+                         " final_validation_attempts=" + std::to_string(poolFinalValidationAttempts) +
+                         " pending_candidates=" + std::to_string(pendingPoolContracts.size()) +
+                         " confirmed_candidates=" + std::to_string(confirmedPoolContracts.size()) +
+                         " base_scan_complete=" + std::to_string(nameScanCompleteWithoutPoolWitnesses) +
+                         " search_complete=" + std::to_string(objectScan.NamePoolWitnessSearchComplete) +
+                         " witness_ambiguous=" + std::to_string(objectScan.NamePoolWitnessAmbiguous) +
+                         " object_contracts_ambiguous=" + std::to_string(objectScan.ContractsAmbiguous) +
+                         " address_space_changed=" + std::to_string(objectScan.AddressSpaceChanged) +
+                         " promotion_gate_open=" + std::to_string(promotionGateOpen) +
+                         " promotion_set_closed=" + std::to_string(promotionSetClosed) +
+                         " rejection_counts=" + DiagnosticCounterList(poolWitnessRejections) +
+                         " validator_failure_details=" + DiagnosticCounterList(finalValidatorFailureDetails)});
             }
             for (const ::nextdumper::analysis::NamePoolWitness &witness : objectScan.NamePoolWitnesses)
             {

@@ -1392,6 +1392,20 @@ namespace nextdumper::analysis
             bool Wide = false;
         };
 
+        enum class ProvisionalPoolResolveFailure : uint8_t
+        {
+            None,
+            BlockOrPublishedBoundary,
+            BlockPointer,
+            EntryAddress,
+            HeaderRead,
+            EntryBounds,
+            TextAddress,
+            TextReadOrDecode,
+            WideTextValidation,
+            NarrowTextValidation,
+        };
+
         // provisional reader 只读取观察快照中的块，并按候选 ID 解码单个实际条目
         class ProvisionalPoolReader
         {
@@ -1402,8 +1416,11 @@ namespace nextdumper::analysis
             {
             }
 
-            bool Resolve(int32_t rawIndex, ProvisionalPoolName &out, bool fresh = false)
+            bool Resolve(int32_t rawIndex, ProvisionalPoolName &out, bool fresh = false,
+                         ProvisionalPoolResolveFailure *failure = nullptr)
             {
+                if (failure)
+                    *failure = ProvisionalPoolResolveFailure::None;
                 if (rawIndex < 0)
                     return false;
                 const uint32_t stable = static_cast<uint32_t>(rawIndex);
@@ -1412,9 +1429,11 @@ namespace nextdumper::analysis
                     const auto cached = cache_.find(stable);
                     if (cached != cache_.end())
                     {
-                        if (!cached->second)
+                        if (failure)
+                            *failure = cached->second.Failure;
+                        if (!cached->second.Name)
                             return false;
-                        out = *cached->second;
+                        out = *cached->second.Name;
                         return true;
                     }
                 }
@@ -1425,14 +1444,16 @@ namespace nextdumper::analysis
                 const auto &observation = *validation_.ProvisionalPool;
                 if (!observation.BoundaryReadable || blockIndex >= observation.Blocks.size() ||
                     blockIndex > observation.CurrentBlock)
-                    return Remember(stable, std::nullopt, out, fresh);
+                    return Remember(stable, std::nullopt, out, fresh,
+                                    ProvisionalPoolResolveFailure::BlockOrPublishedBoundary, failure);
 
                 const auto slot = AddOffset(validation_.BlocksAddress,
                                             static_cast<int64_t>(blockIndex) * sizeof(uintptr_t));
                 uintptr_t block = 0;
                 if (!slot || !Read(*slot, &block, sizeof(block), fresh) ||
                     block == 0 || block != observation.Blocks[blockIndex])
-                    return Remember(stable, std::nullopt, out, fresh);
+                    return Remember(stable, std::nullopt, out, fresh, ProvisionalPoolResolveFailure::BlockPointer,
+                                    failure);
 
                 const uint64_t blockSize = (uint64_t{1} << fields_.BlocksBit) *
                                            static_cast<uint64_t>(fields_.EntryStride);
@@ -1444,13 +1465,18 @@ namespace nextdumper::analysis
                     entryOffset >= publishedBytes ||
                     static_cast<uint64_t>(fields_.HeaderOffset) > publishedBytes - entryOffset ||
                     sizeof(uint16_t) > publishedBytes - entryOffset - static_cast<uint64_t>(fields_.HeaderOffset))
-                    return Remember(stable, std::nullopt, out, fresh);
+                    return Remember(stable, std::nullopt, out, fresh, ProvisionalPoolResolveFailure::EntryBounds,
+                                    failure);
 
                 const auto entry = AddOffset(block, static_cast<int64_t>(entryOffset));
                 const auto headerAddress = entry ? AddOffset(*entry, fields_.HeaderOffset) : std::nullopt;
                 uint16_t header = 0;
-                if (!headerAddress || !Read(*headerAddress, &header, sizeof(header), fresh))
-                    return Remember(stable, std::nullopt, out, fresh);
+                if (!entry || !headerAddress)
+                    return Remember(stable, std::nullopt, out, fresh, ProvisionalPoolResolveFailure::EntryAddress,
+                                    failure);
+                if (!Read(*headerAddress, &header, sizeof(header), fresh))
+                    return Remember(stable, std::nullopt, out, fresh, ProvisionalPoolResolveFailure::HeaderRead,
+                                    failure);
                 const size_t length = header >> fields_.LengthShift;
                 const bool wide = (header & fields_.WideMask) != 0;
                 const size_t width = wide ? sizeof(uint16_t) : sizeof(uint8_t);
@@ -1458,33 +1484,39 @@ namespace nextdumper::analysis
                 if (length == 0 || length > 1024 ||
                     static_cast<uint64_t>(fields_.StringOffset) > publishedBytes - entryOffset ||
                     textBytes > publishedBytes - entryOffset - static_cast<uint64_t>(fields_.StringOffset))
-                    return Remember(stable, std::nullopt, out, fresh);
+                    return Remember(stable, std::nullopt, out, fresh, ProvisionalPoolResolveFailure::EntryBounds,
+                                    failure);
 
                 const auto textAddress = entry ? AddOffset(*entry, fields_.StringOffset) : std::nullopt;
                 if (!textAddress)
-                    return Remember(stable, std::nullopt, out, fresh);
+                    return Remember(stable, std::nullopt, out, fresh, ProvisionalPoolResolveFailure::TextAddress,
+                                    failure);
                 std::vector<uint8_t> text(static_cast<size_t>(textBytes));
                 if (!Read(*textAddress, text.data(), text.size(), fresh) ||
                     !decoder_.Apply(text.data(), text.size(), length, wide))
-                    return Remember(stable, std::nullopt, out, fresh);
+                    return Remember(stable, std::nullopt, out, fresh, ProvisionalPoolResolveFailure::TextReadOrDecode,
+                                    failure);
 
                 if (wide)
                 {
                     if (!decoding::DecodeUtf16LeToUtf8(text.data(), text.size(), decoded.Text) ||
                         !decoding::IsPrintableUtf8(decoded.Text))
-                        return Remember(stable, std::nullopt, out, fresh);
+                        return Remember(stable, std::nullopt, out, fresh,
+                                        ProvisionalPoolResolveFailure::WideTextValidation, failure);
                 }
                 else
                 {
                     if (!std::all_of(text.begin(), text.end(), [](uint8_t value)
                                      { return value >= 0x20 && value <= 0x7E; }))
-                        return Remember(stable, std::nullopt, out, fresh);
+                        return Remember(stable, std::nullopt, out, fresh,
+                                        ProvisionalPoolResolveFailure::NarrowTextValidation, failure);
                     decoded.Text.assign(reinterpret_cast<const char *>(text.data()), text.size());
                 }
                 decoded.Block = blockIndex;
                 decoded.Entry = *entry;
                 decoded.Wide = wide;
-                return Remember(stable, std::move(decoded), out, fresh);
+                return Remember(stable, std::move(decoded), out, fresh, ProvisionalPoolResolveFailure::None,
+                                failure);
             }
 
         private:
@@ -1497,11 +1529,20 @@ namespace nextdumper::analysis
                 return result.Ok();
             }
 
+            struct CachedResolution
+            {
+                std::optional<ProvisionalPoolName> Name;
+                ProvisionalPoolResolveFailure Failure = ProvisionalPoolResolveFailure::None;
+            };
+
             bool Remember(uint32_t stable, std::optional<ProvisionalPoolName> value,
-                          ProvisionalPoolName &out, bool fresh)
+                          ProvisionalPoolName &out, bool fresh, ProvisionalPoolResolveFailure failureReason,
+                          ProvisionalPoolResolveFailure *failure)
             {
                 if (!fresh)
-                    cache_.emplace(stable, value);
+                    cache_.emplace(stable, CachedResolution{value, failureReason});
+                if (failure)
+                    *failure = failureReason;
                 if (!value)
                     return false;
                 out = std::move(*value);
@@ -1512,7 +1553,7 @@ namespace nextdumper::analysis
             const NameValidation &validation_;
             NamePoolFields fields_;
             NameTextCodec decoder_;
-            std::unordered_map<uint32_t, std::optional<ProvisionalPoolName>> cache_;
+            std::unordered_map<uint32_t, CachedResolution> cache_;
         };
 
         struct ProvisionalNameSample
@@ -1524,6 +1565,160 @@ namespace nextdumper::analysis
             ProvisionalPoolName Name;
         };
 
+        void RecordProvisionalPoolResolveFailure(ProvisionalPoolResolveFailure failure,
+                                                 uint32_t &blockBoundary, uint32_t &blockPointer,
+                                                 uint32_t &entryAddress, uint32_t &headerRead,
+                                                 uint32_t &entryBounds, uint32_t &textAddress,
+                                                 uint32_t &textReadOrDecode, uint32_t &wideTextValidation,
+                                                 uint32_t &narrowTextValidation,
+                                                 NamePoolWitnessDiagnostics &diagnostics)
+        {
+            switch (failure)
+            {
+            case ProvisionalPoolResolveFailure::BlockOrPublishedBoundary:
+                ++blockBoundary;
+                ++diagnostics.ResolveBlockOrBoundaryFailures;
+                break;
+            case ProvisionalPoolResolveFailure::BlockPointer:
+                ++blockPointer;
+                ++diagnostics.ResolveBlockPointerFailures;
+                break;
+            case ProvisionalPoolResolveFailure::EntryAddress:
+                ++entryAddress;
+                ++diagnostics.ResolveEntryAddressFailures;
+                break;
+            case ProvisionalPoolResolveFailure::HeaderRead:
+                ++headerRead;
+                ++diagnostics.ResolveHeaderReadFailures;
+                break;
+            case ProvisionalPoolResolveFailure::EntryBounds:
+                ++entryBounds;
+                ++diagnostics.ResolveEntryBoundsFailures;
+                break;
+            case ProvisionalPoolResolveFailure::TextAddress:
+                ++textAddress;
+                ++diagnostics.ResolveTextAddressFailures;
+                break;
+            case ProvisionalPoolResolveFailure::TextReadOrDecode:
+                ++textReadOrDecode;
+                ++diagnostics.ResolveTextReadOrDecodeFailures;
+                break;
+            case ProvisionalPoolResolveFailure::WideTextValidation:
+                ++wideTextValidation;
+                ++diagnostics.ResolveWideTextValidationFailures;
+                break;
+            case ProvisionalPoolResolveFailure::NarrowTextValidation:
+                ++narrowTextValidation;
+                ++diagnostics.ResolveNarrowTextValidationFailures;
+                break;
+            case ProvisionalPoolResolveFailure::None:
+                break;
+            }
+        }
+
+        constexpr uint32_t NamePoolWitnessGateMask(NamePoolWitnessRejectGate gate)
+        {
+            return static_cast<uint32_t>(gate);
+        }
+
+        uint32_t NamePoolWitnessGateCount(uint32_t mask)
+        {
+            uint32_t count = 0;
+            while (mask != 0)
+            {
+                count += mask & 1u;
+                mask >>= 1;
+            }
+            return count;
+        }
+
+        uint64_t NamePoolWitnessDeficit(const NamePoolWitnessNearMiss &candidate)
+        {
+            const uint64_t resolved = candidate.ObjectsTested - candidate.NamesResolved;
+            const uint64_t unique = candidate.MinimumUniqueNames > candidate.UniqueNames
+                                        ? candidate.MinimumUniqueNames - candidate.UniqueNames
+                                        : 0;
+            const uint64_t blocks = candidate.BlocksWitnessed < 2 ? 2 - candidate.BlocksWitnessed : 0;
+            const uint64_t narrow = candidate.NarrowEntries < 2 ? 2 - candidate.NarrowEntries : 0;
+            const uint64_t wide = candidate.WideEntries < 2 ? 2 - candidate.WideEntries : 0;
+            const uint64_t known = candidate.KnownNames < 2 ? 2 - candidate.KnownNames : 0;
+            const uint64_t aliases = candidate.InternalIndexAliases > candidate.InternalIndexAliasLimit
+                                         ? candidate.InternalIndexAliases - candidate.InternalIndexAliasLimit
+                                         : 0;
+            return resolved + unique + blocks + narrow + wide + known + aliases;
+        }
+
+        bool BetterNamePoolWitnessNearMiss(const NamePoolWitnessNearMiss &left,
+                                           const NamePoolWitnessNearMiss &right)
+        {
+            const uint32_t leftFailed = NamePoolWitnessGateCount(left.RejectGateMask);
+            const uint32_t rightFailed = NamePoolWitnessGateCount(right.RejectGateMask);
+            if (leftFailed != rightFailed)
+                return leftFailed < rightFailed;
+            const uint64_t leftDeficit = NamePoolWitnessDeficit(left);
+            const uint64_t rightDeficit = NamePoolWitnessDeficit(right);
+            if (leftDeficit != rightDeficit)
+                return leftDeficit < rightDeficit;
+            if (left.NamesResolved != right.NamesResolved)
+                return left.NamesResolved > right.NamesResolved;
+            if (left.UniqueNames != right.UniqueNames)
+                return left.UniqueNames > right.UniqueNames;
+            if (left.BlocksWitnessed != right.BlocksWitnessed)
+                return left.BlocksWitnessed > right.BlocksWitnessed;
+            if (left.NarrowEntries != right.NarrowEntries)
+                return left.NarrowEntries > right.NarrowEntries;
+            if (left.WideEntries != right.WideEntries)
+                return left.WideEntries > right.WideEntries;
+            if (left.KnownNames != right.KnownNames)
+                return left.KnownNames > right.KnownNames;
+            if (left.InternalIndexAliases != right.InternalIndexAliases)
+                return left.InternalIndexAliases < right.InternalIndexAliases;
+            return std::tie(left.ContractIndex, left.Root, left.ObjectRoot, left.BlocksBit, left.WideMask,
+                            left.EntryStride, left.UObjectNameOffset) <
+                   std::tie(right.ContractIndex, right.Root, right.ObjectRoot, right.BlocksBit, right.WideMask,
+                            right.EntryStride, right.UObjectNameOffset);
+        }
+
+        void RememberNamePoolWitnessNearMiss(NamePoolWitnessDiagnostics &diagnostics,
+                                             NamePoolWitnessNearMiss candidate)
+        {
+            constexpr size_t kMaxLoggedNearMisses = 8;
+            const auto key = std::make_tuple(candidate.ContractIndex, candidate.Root, candidate.ObjectRoot,
+                                             candidate.UObjectNameOffset);
+            const auto [summaryIndex, inserted] = diagnostics.NameOffsetSummaryIndices.try_emplace(
+                key, diagnostics.NameOffsets.size());
+            if (inserted)
+            {
+                NamePoolWitnessOffsetSummary summary;
+                summary.ContractIndex = candidate.ContractIndex;
+                summary.Root = candidate.Root;
+                summary.ObjectRoot = candidate.ObjectRoot;
+                summary.UObjectNameOffset = candidate.UObjectNameOffset;
+                diagnostics.NameOffsets.push_back(std::move(summary));
+            }
+            NamePoolWitnessOffsetSummary &summary = diagnostics.NameOffsets[summaryIndex->second];
+            ++summary.CombinationsTested;
+            summary.CombinationsWithAnyResolvedName += candidate.NamesResolved != 0;
+            summary.CombinationsFullyResolved += candidate.NamesResolved == candidate.ObjectsTested;
+            summary.MaximumResolvedNames = std::max(summary.MaximumResolvedNames, candidate.NamesResolved);
+            summary.MaximumUniqueNames = std::max(summary.MaximumUniqueNames, candidate.UniqueNames);
+            summary.MaximumBlocksWitnessed = std::max(summary.MaximumBlocksWitnessed, candidate.BlocksWitnessed);
+            summary.MaximumNarrowEntries = std::max(summary.MaximumNarrowEntries, candidate.NarrowEntries);
+            summary.MaximumWideEntries = std::max(summary.MaximumWideEntries, candidate.WideEntries);
+            summary.MaximumKnownNames = std::max(summary.MaximumKnownNames, candidate.KnownNames);
+            if (!summary.HasBestCandidate || BetterNamePoolWitnessNearMiss(candidate, summary.BestCandidate))
+            {
+                summary.BestCandidate = candidate;
+                summary.HasBestCandidate = true;
+            }
+
+            diagnostics.NearMisses.push_back(candidate);
+            std::stable_sort(diagnostics.NearMisses.begin(), diagnostics.NearMisses.end(),
+                             BetterNamePoolWitnessNearMiss);
+            if (diagnostics.NearMisses.size() > kMaxLoggedNearMisses)
+                diagnostics.NearMisses.resize(kMaxLoggedNearMisses);
+        }
+
         std::vector<NamePoolWitness> FindProvisionalNamePoolWitnesses(
             const LimitedMemoryView &memory, const StoreObservation &store, const HeaderCandidate &header,
             const ScanStats &full, std::span<const NameValidation> validations,
@@ -1532,6 +1727,16 @@ namespace nextdumper::analysis
         {
             constexpr size_t kMaxNamePoolWitnessSamples = 64;
             std::vector<NamePoolWitness> witnesses;
+            ++diagnostics.SearchInvocations;
+            for (const NameValidation &validation : validations)
+            {
+                if (validation.Family != NameStoreFamily::Pool || !validation.ProvisionalPool)
+                    continue;
+                ++diagnostics.ProvisionalPoolValidationsSeen;
+                diagnostics.PoolValidationsWithoutDecoder += !validation.Decoder;
+                diagnostics.PoolValidationsWithoutUsableRoot += !validation.RootUsable;
+                diagnostics.PoolValidationsWithoutBlocksAddress += validation.BlocksAddress == 0;
+            }
             const bool hasProvisionalPools = std::any_of(validations.begin(), validations.end(),
                                                          [](const NameValidation &validation)
                                                          {
@@ -1541,8 +1746,17 @@ namespace nextdumper::analysis
                                                                     validation.BlocksAddress != 0;
                                                          });
             if (!hasProvisionalPools)
+            {
+                ++diagnostics.InvocationsWithoutEligiblePool;
                 return witnesses;
+            }
             ++diagnostics.SearchesStarted;
+            diagnostics.EligiblePoolContracts += static_cast<uint64_t>(std::count_if(
+                validations.begin(), validations.end(), [](const NameValidation &validation)
+                {
+                    return validation.Family == NameStoreFamily::Pool && validation.Decoder &&
+                           validation.RootUsable && validation.ProvisionalPool && validation.BlocksAddress != 0;
+                }));
             const uint64_t generation = memory.AddressSpaceGeneration();
             std::vector<const ObjectSample *> witnessObjects;
             const size_t witnessSampleCount = std::min(full.Samples.size(), kMaxNamePoolWitnessSamples);
@@ -1556,6 +1770,7 @@ namespace nextdumper::analysis
             }
             if (witnessObjects.size() < 8)
             {
+                ++diagnostics.InsufficientObjectSamples;
                 searchComplete = false;
                 return witnesses;
             }
@@ -1564,14 +1779,22 @@ namespace nextdumper::analysis
                 if (validation.Family != NameStoreFamily::Pool || !validation.Decoder ||
                     !validation.RootUsable || !validation.ProvisionalPool || validation.BlocksAddress == 0)
                     continue;
-                ++diagnostics.EligiblePoolContracts;
                 const NameValidation::PoolObservation &observation = *validation.ProvisionalPool;
-                if (observation.Blocks.empty() || observation.Fields.HeaderOffset < 0 ||
+                if (observation.Blocks.empty())
+                {
+                    ++diagnostics.PoolContractsWithoutBlocks;
+                    continue;
+                }
+                if (observation.Fields.HeaderOffset < 0 ||
                     observation.Fields.StringOffset < observation.Fields.HeaderOffset + 2 ||
                     observation.Fields.LengthShift < 1 || observation.Fields.LengthShift > 15)
+                {
+                    ++diagnostics.PoolContractsWithInvalidObservationShape;
                     continue;
+                }
                 if (!observation.BoundaryReadable)
                 {
+                    ++diagnostics.PoolContractsWithoutBoundary;
                     searchComplete = false;
                     continue;
                 }
@@ -1585,7 +1808,10 @@ namespace nextdumper::analysis
                 std::sort(strides.begin(), strides.end());
                 strides.erase(std::unique(strides.begin(), strides.end()), strides.end());
                 if (strides.empty())
+                {
+                    ++diagnostics.PoolContractsWithoutValidStride;
                     continue;
+                }
 
                 std::vector<int32_t> blockBits;
                 if (observation.Fields.BlocksBit >= 8 && observation.Fields.BlocksBit <= 24)
@@ -1615,20 +1841,39 @@ namespace nextdumper::analysis
                             fields.BlocksBit = blocksBit;
                             fields.WideMask = wideMask;
                             if (!fields.Complete())
+                            {
+                                ++diagnostics.IncompleteFieldShapes;
                                 continue;
+                            }
                             ProvisionalPoolReader reader(memory, validation, fields, *validation.Decoder);
                             for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t)); offset <= 0x70; offset += 4)
                             {
                                 if (Overlaps(offset, 4, store.Layout.IndexOffset, 4))
+                                {
+                                    ++diagnostics.OffsetsSkippedForInternalIndex;
                                     continue;
+                                }
                                 if (remainingCandidates == 0)
                                 {
+                                    ++diagnostics.CandidateBudgetExhaustions;
                                     searchComplete = false;
                                     return witnesses;
                                 }
                                 --remainingCandidates;
                                 ++diagnostics.CandidateCombinationsTested;
                                 size_t aliases = 0;
+                                uint32_t fieldReadFailures = 0;
+                                uint32_t invalidNameIds = 0;
+                                uint32_t nameIdResolveFailures = 0;
+                                uint32_t resolveBlockBoundaryFailures = 0;
+                                uint32_t resolveBlockPointerFailures = 0;
+                                uint32_t resolveEntryAddressFailures = 0;
+                                uint32_t resolveHeaderReadFailures = 0;
+                                uint32_t resolveEntryBoundsFailures = 0;
+                                uint32_t resolveTextAddressFailures = 0;
+                                uint32_t resolveTextReadOrDecodeFailures = 0;
+                                uint32_t resolveWideTextValidationFailures = 0;
+                                uint32_t resolveNarrowTextValidationFailures = 0;
                                 std::set<std::string> knownObjectNames;
                                 std::set<std::string> uniqueNames;
                                 std::map<uint32_t, uint32_t> blocks;
@@ -1639,26 +1884,47 @@ namespace nextdumper::analysis
                                 {
                                     if (memory.Exhausted())
                                     {
+                                        ++diagnostics.SearchReadBudgetAborts;
                                         searchComplete = false;
                                         return witnesses;
                                     }
                                     const ObjectSample &sample = *samplePointer;
                                     const auto address = AddOffset(sample.Address, offset);
                                     int32_t rawIndex = -1;
-                                    if (!address || !ReadInt32(memory, *address, rawIndex) || rawIndex < 0)
+                                    if (!address || !ReadInt32(memory, *address, rawIndex))
                                     {
+                                        ++fieldReadFailures;
+                                        ++diagnostics.NameFieldReadFailures;
                                         if (memory.Exhausted())
                                         {
+                                            ++diagnostics.SearchReadBudgetAborts;
                                             searchComplete = false;
                                             return witnesses;
                                         }
                                         continue;
                                     }
-                                    ProvisionalPoolName name;
-                                    if (!reader.Resolve(rawIndex, name))
+                                    if (rawIndex < 0)
                                     {
+                                        ++invalidNameIds;
+                                        ++diagnostics.InvalidNameIds;
+                                        continue;
+                                    }
+                                    ProvisionalPoolName name;
+                                    ProvisionalPoolResolveFailure resolveFailure = ProvisionalPoolResolveFailure::None;
+                                    if (!reader.Resolve(rawIndex, name, false, &resolveFailure))
+                                    {
+                                        ++nameIdResolveFailures;
+                                        ++diagnostics.NameIdResolveFailures;
+                                        RecordProvisionalPoolResolveFailure(
+                                            resolveFailure, resolveBlockBoundaryFailures,
+                                            resolveBlockPointerFailures, resolveEntryAddressFailures,
+                                            resolveHeaderReadFailures, resolveEntryBoundsFailures,
+                                            resolveTextAddressFailures, resolveTextReadOrDecodeFailures,
+                                            resolveWideTextValidationFailures, resolveNarrowTextValidationFailures,
+                                            diagnostics);
                                         if (memory.Exhausted())
                                         {
+                                            ++diagnostics.SearchReadBudgetAborts;
                                             searchComplete = false;
                                             return witnesses;
                                         }
@@ -1676,6 +1942,7 @@ namespace nextdumper::analysis
                                     samples.push_back({sample.Address, *address, sample.Index, rawIndex, std::move(name)});
                                     if (memory.Exhausted())
                                     {
+                                        ++diagnostics.SearchReadBudgetAborts;
                                         searchComplete = false;
                                         return witnesses;
                                     }
@@ -1684,57 +1951,150 @@ namespace nextdumper::analysis
                                 const size_t minimumUnique = std::min<size_t>(
                                     8, std::max<size_t>(4, witnessObjects.size() / 4));
                                 // 所有抽样对象都必须形成跨块且窄宽混合的实际 UObject 名称关联
-                                bool rejected = false;
+                                NamePoolWitnessNearMiss nearMiss;
+                                nearMiss.ContractIndex = validation.ContractIndex;
+                                nearMiss.Root = validation.Root;
+                                nearMiss.ObjectRoot = header.Root;
+                                nearMiss.EntryStride = stride;
+                                nearMiss.BlocksBit = blocksBit;
+                                nearMiss.WideMask = wideMask;
+                                nearMiss.UObjectNameOffset = offset;
+                                nearMiss.ObjectsTested = static_cast<uint32_t>(witnessObjects.size());
+                                nearMiss.NameFieldReadFailures = fieldReadFailures;
+                                nearMiss.InvalidNameIds = invalidNameIds;
+                                nearMiss.NameIdResolveFailures = nameIdResolveFailures;
+                                nearMiss.ResolveBlockOrBoundaryFailures = resolveBlockBoundaryFailures;
+                                nearMiss.ResolveBlockPointerFailures = resolveBlockPointerFailures;
+                                nearMiss.ResolveEntryAddressFailures = resolveEntryAddressFailures;
+                                nearMiss.ResolveHeaderReadFailures = resolveHeaderReadFailures;
+                                nearMiss.ResolveEntryBoundsFailures = resolveEntryBoundsFailures;
+                                nearMiss.ResolveTextAddressFailures = resolveTextAddressFailures;
+                                nearMiss.ResolveTextReadOrDecodeFailures = resolveTextReadOrDecodeFailures;
+                                nearMiss.ResolveWideTextValidationFailures = resolveWideTextValidationFailures;
+                                nearMiss.ResolveNarrowTextValidationFailures = resolveNarrowTextValidationFailures;
+                                nearMiss.NamesResolved = static_cast<uint32_t>(samples.size());
+                                nearMiss.UniqueNames = static_cast<uint32_t>(uniqueNames.size());
+                                nearMiss.MinimumUniqueNames = static_cast<uint32_t>(minimumUnique);
+                                nearMiss.BlocksWitnessed = static_cast<uint32_t>(blocks.size());
+                                nearMiss.NarrowEntries = static_cast<uint32_t>(narrowEntrySites.size());
+                                nearMiss.WideEntries = static_cast<uint32_t>(wideEntrySites.size());
+                                nearMiss.KnownNames = static_cast<uint32_t>(knownObjectNames.size());
+                                for (auto name = knownObjectNames.begin(); name != knownObjectNames.end() &&
+                                                                nearMiss.KnownNamesPreview.size() < 160;
+                                     ++name)
+                                {
+                                    if (!nearMiss.KnownNamesPreview.empty())
+                                        nearMiss.KnownNamesPreview += "|";
+                                    nearMiss.KnownNamesPreview += *name;
+                                }
+                                nearMiss.InternalIndexAliases = static_cast<uint32_t>(aliases);
+                                nearMiss.InternalIndexAliasLimit = samples.empty()
+                                                                       ? 0
+                                                                       : static_cast<uint32_t>((9 * samples.size() - 1) / 10);
                                 if (samples.size() < minimumResolved)
                                 {
                                     ++diagnostics.RejectResolvedCoverage;
-                                    rejected = true;
+                                    nearMiss.RejectGateMask |=
+                                        NamePoolWitnessGateMask(NamePoolWitnessRejectGate::ResolvedCoverage);
                                 }
                                 if (uniqueNames.size() < minimumUnique)
                                 {
                                     ++diagnostics.RejectUniqueNames;
-                                    rejected = true;
+                                    nearMiss.RejectGateMask |=
+                                        NamePoolWitnessGateMask(NamePoolWitnessRejectGate::UniqueNames);
                                 }
                                 if (blocks.size() < 2)
                                 {
                                     ++diagnostics.RejectBlockCoverage;
-                                    rejected = true;
+                                    nearMiss.RejectGateMask |=
+                                        NamePoolWitnessGateMask(NamePoolWitnessRejectGate::BlockCoverage);
                                 }
                                 if (narrowEntrySites.size() < 2)
                                 {
                                     ++diagnostics.RejectNarrowEntries;
-                                    rejected = true;
+                                    nearMiss.RejectGateMask |=
+                                        NamePoolWitnessGateMask(NamePoolWitnessRejectGate::NarrowEntries);
                                 }
                                 if (wideEntrySites.size() < 2)
                                 {
                                     ++diagnostics.RejectWideEntries;
-                                    rejected = true;
+                                    nearMiss.RejectGateMask |=
+                                        NamePoolWitnessGateMask(NamePoolWitnessRejectGate::WideEntries);
                                 }
                                 if (knownObjectNames.size() < 2)
                                 {
                                     ++diagnostics.RejectKnownNames;
-                                    rejected = true;
+                                    nearMiss.RejectGateMask |=
+                                        NamePoolWitnessGateMask(NamePoolWitnessRejectGate::KnownNames);
                                 }
-                                if (aliases * 10 >= samples.size() * 9)
+                                if (!samples.empty() && aliases * 10 >= samples.size() * 9)
                                 {
                                     ++diagnostics.RejectInternalIndexAlias;
-                                    rejected = true;
+                                    nearMiss.RejectGateMask |=
+                                        NamePoolWitnessGateMask(NamePoolWitnessRejectGate::InternalIndexAlias);
                                 }
-                                if (rejected)
+                                nearMiss.EntryHeaderOffset = fields.HeaderOffset;
+                                nearMiss.EntryStringOffset = fields.StringOffset;
+                                nearMiss.EntryLengthShift = fields.LengthShift;
+                                nearMiss.DecoderFamily = static_cast<uint8_t>(validation.Decoder->Family);
+                                nearMiss.DecoderKey = validation.Decoder->Key;
+                                if (nearMiss.RejectGateMask != 0)
+                                {
+                                    ++diagnostics.CandidateCombinationsRejected;
+                                    RememberNamePoolWitnessNearMiss(diagnostics, nearMiss);
                                     continue;
+                                }
+                                ++diagnostics.CandidatesPassedEvidenceGates;
 
-                                bool freshConfirmed = memory.AddressSpaceGeneration() == generation;
+                                const auto recordFreshFailure = [&](NamePoolWitnessFreshFailure failure)
+                                {
+                                    if (nearMiss.FreshFailure == NamePoolWitnessFreshFailure::None)
+                                    {
+                                        nearMiss.FreshFailure = failure;
+                                        ++diagnostics.FreshFailureCounts[static_cast<size_t>(failure)];
+                                    }
+                                    else if (failure == NamePoolWitnessFreshFailure::ReadBudget &&
+                                             nearMiss.FreshFailure != NamePoolWitnessFreshFailure::ReadBudget)
+                                    {
+                                        --diagnostics.FreshFailureCounts[
+                                            static_cast<size_t>(nearMiss.FreshFailure)];
+                                        nearMiss.FreshFailure = failure;
+                                        ++diagnostics.FreshFailureCounts[static_cast<size_t>(failure)];
+                                    }
+                                };
+                                nearMiss.FreshConfirmationAttempted = true;
+                                ++diagnostics.FreshConfirmationAttempts;
+                                const bool generationChanged = memory.AddressSpaceGeneration() != generation;
+                                bool freshConfirmed = !generationChanged;
+                                if (!freshConfirmed)
+                                {
+                                    recordFreshFailure(NamePoolWitnessFreshFailure::GenerationChanged);
+                                }
                                 uintptr_t freshStorage = 0;
                                 int32_t freshCount = 0;
-                                freshConfirmed = freshConfirmed &&
-                                                 memory.ReadFreshBytes(header.ObjectsAddress, &freshStorage,
-                                                                       sizeof(freshStorage))
-                                                     .Ok() &&
-                                                 freshStorage == store.Root &&
-                                                 memory.ReadFreshBytes(header.CountAddress, &freshCount,
-                                                                       sizeof(freshCount))
-                                                     .Ok() &&
-                                                 freshCount == header.Count;
+                                if (freshConfirmed &&
+                                    !memory.ReadFreshBytes(header.ObjectsAddress, &freshStorage,
+                                                           sizeof(freshStorage)).Ok())
+                                {
+                                    recordFreshFailure(NamePoolWitnessFreshFailure::RootRead);
+                                    freshConfirmed = false;
+                                }
+                                if (freshConfirmed && freshStorage != store.Root)
+                                {
+                                    recordFreshFailure(NamePoolWitnessFreshFailure::RootMismatch);
+                                    freshConfirmed = false;
+                                }
+                                if (freshConfirmed &&
+                                    !memory.ReadFreshBytes(header.CountAddress, &freshCount, sizeof(freshCount)).Ok())
+                                {
+                                    recordFreshFailure(NamePoolWitnessFreshFailure::CountRead);
+                                    freshConfirmed = false;
+                                }
+                                if (freshConfirmed && freshCount != header.Count)
+                                {
+                                    recordFreshFailure(NamePoolWitnessFreshFailure::CountMismatch);
+                                    freshConfirmed = false;
+                                }
                                 for (const ProvisionalNameSample &sample : samples)
                                 {
                                     if (!freshConfirmed)
@@ -1748,6 +2108,7 @@ namespace nextdumper::analysis
                                                                : sample.ObjectIndex % header.ElementsPerChunk;
                                     if (chunkIndex >= store.Chunks.size())
                                     {
+                                        recordFreshFailure(NamePoolWitnessFreshFailure::ChunkIndex);
                                         freshConfirmed = false;
                                         break;
                                     }
@@ -1757,10 +2118,16 @@ namespace nextdumper::analysis
                                                                          static_cast<int64_t>(chunkIndex) *
                                                                              sizeof(uintptr_t));
                                         uintptr_t chunk = 0;
-                                        if (!chunkSlot ||
-                                            !memory.ReadFreshBytes(*chunkSlot, &chunk, sizeof(chunk)).Ok() ||
+                                        if (!chunkSlot)
+                                        {
+                                            recordFreshFailure(NamePoolWitnessFreshFailure::Address);
+                                            freshConfirmed = false;
+                                            break;
+                                        }
+                                        if (!memory.ReadFreshBytes(*chunkSlot, &chunk, sizeof(chunk)).Ok() ||
                                             chunk != store.Chunks[chunkIndex])
                                         {
+                                            recordFreshFailure(NamePoolWitnessFreshFailure::ChunkPointer);
                                             freshConfirmed = false;
                                             break;
                                         }
@@ -1774,36 +2141,87 @@ namespace nextdumper::analysis
                                     uintptr_t function = 0;
                                     int32_t rawIndex = -1;
                                     ProvisionalPoolName freshName;
-                                    if (!item || !indexAddress ||
-                                        !memory.ReadFreshBytes(*item, &storedObject, sizeof(storedObject)).Ok() ||
-                                        storedObject != sample.Object ||
-                                        !memory.ReadFreshBytes(*indexAddress, &storedIndex, sizeof(storedIndex)).Ok() ||
-                                        storedIndex != sample.ObjectIndex ||
-                                        !memory.ReadFreshBytes(sample.Object, &vtable, sizeof(vtable)).Ok() ||
-                                        vtable == 0 || !memory.ReadFreshBytes(vtable, &function, sizeof(function)).Ok() ||
-                                        function == 0 || !memory.IsExecutable(function, sizeof(uintptr_t)) ||
-                                        !memory.ReadFreshBytes(sample.NameAddress, &rawIndex, sizeof(rawIndex)).Ok() ||
-                                        rawIndex != sample.RawIndex ||
-                                        !reader.Resolve(rawIndex, freshName, true) ||
+                                    if (!item || !indexAddress)
+                                    {
+                                        recordFreshFailure(NamePoolWitnessFreshFailure::Address);
+                                        freshConfirmed = false;
+                                        break;
+                                    }
+                                    if (!memory.ReadFreshBytes(*item, &storedObject, sizeof(storedObject)).Ok() ||
+                                        storedObject != sample.Object)
+                                    {
+                                        recordFreshFailure(NamePoolWitnessFreshFailure::ObjectIdentity);
+                                        freshConfirmed = false;
+                                        break;
+                                    }
+                                    if (!memory.ReadFreshBytes(*indexAddress, &storedIndex, sizeof(storedIndex)).Ok() ||
+                                        storedIndex != sample.ObjectIndex)
+                                    {
+                                        recordFreshFailure(NamePoolWitnessFreshFailure::InternalIndex);
+                                        freshConfirmed = false;
+                                        break;
+                                    }
+                                    if (!memory.ReadFreshBytes(sample.Object, &vtable, sizeof(vtable)).Ok() || vtable == 0)
+                                    {
+                                        recordFreshFailure(NamePoolWitnessFreshFailure::Vtable);
+                                        freshConfirmed = false;
+                                        break;
+                                    }
+                                    if (!memory.ReadFreshBytes(vtable, &function, sizeof(function)).Ok() ||
+                                        function == 0 || !memory.IsExecutable(function, sizeof(uintptr_t)))
+                                    {
+                                        recordFreshFailure(NamePoolWitnessFreshFailure::Function);
+                                        freshConfirmed = false;
+                                        break;
+                                    }
+                                    if (!memory.ReadFreshBytes(sample.NameAddress, &rawIndex, sizeof(rawIndex)).Ok() ||
+                                        rawIndex != sample.RawIndex)
+                                    {
+                                        recordFreshFailure(NamePoolWitnessFreshFailure::NameId);
+                                        freshConfirmed = false;
+                                        break;
+                                    }
+                                    if (!reader.Resolve(rawIndex, freshName, true) ||
                                         freshName.Text != sample.Name.Text || freshName.Block != sample.Name.Block ||
                                         freshName.Wide != sample.Name.Wide)
                                     {
+                                        recordFreshFailure(NamePoolWitnessFreshFailure::NameResolve);
                                         freshConfirmed = false;
                                         break;
                                     }
                                     if (memory.Exhausted())
                                     {
+                                        ++diagnostics.FreshConfirmationReadBudgetAborts;
+                                        ++diagnostics.FreshConfirmationFailures;
+                                        recordFreshFailure(NamePoolWitnessFreshFailure::ReadBudget);
+                                        RememberNamePoolWitnessNearMiss(diagnostics, nearMiss);
                                         searchComplete = false;
                                         return witnesses;
                                     }
                                 }
-                                freshConfirmed = freshConfirmed && memory.AddressSpaceGeneration() == generation;
+                                if (memory.Exhausted())
+                                {
+                                    ++diagnostics.FreshConfirmationReadBudgetAborts;
+                                    ++diagnostics.FreshConfirmationFailures;
+                                    recordFreshFailure(NamePoolWitnessFreshFailure::ReadBudget);
+                                    RememberNamePoolWitnessNearMiss(diagnostics, nearMiss);
+                                    searchComplete = false;
+                                    return witnesses;
+                                }
+                                if (memory.AddressSpaceGeneration() != generation)
+                                {
+                                    recordFreshFailure(NamePoolWitnessFreshFailure::GenerationChanged);
+                                    freshConfirmed = false;
+                                }
                                 if (!freshConfirmed)
                                 {
                                     ++diagnostics.FreshConfirmationFailures;
+                                    RememberNamePoolWitnessNearMiss(diagnostics, nearMiss);
                                     searchComplete = false;
                                     continue;
                                 }
+                                nearMiss.FreshConfirmed = true;
+                                RememberNamePoolWitnessNearMiss(diagnostics, nearMiss);
 
                                 NamePoolWitness witness;
                                 witness.ContractIndex = validation.ContractIndex;
@@ -1858,7 +2276,10 @@ namespace nextdumper::analysis
                                                                     sample.Name.Entry, wideMask});
                                 }
                                 if (witness.Objects.size() != samples.size())
+                                {
+                                    ++diagnostics.WitnessConstructionFailures;
                                     continue;
+                                }
                                 witness.FreshConfirmed = true;
                                 witnesses.push_back(std::move(witness));
                                 ++diagnostics.WitnessesAccepted;
@@ -1866,6 +2287,16 @@ namespace nextdumper::analysis
                         }
                     }
                 }
+            }
+            if (memory.Exhausted())
+            {
+                ++diagnostics.SearchReadBudgetAborts;
+                searchComplete = false;
+            }
+            if (memory.AddressSpaceGeneration() != generation)
+            {
+                ++diagnostics.SearchGenerationChanges;
+                searchComplete = false;
             }
             std::vector<NamePoolWitness> uniqueWitnesses;
             for (NamePoolWitness &witness : witnesses)
@@ -1994,6 +2425,7 @@ namespace nextdumper::analysis
                     {
                         if (contract.UObject.Name >= 0 && contract.UObject.Name != witness.UObjectNameOffset)
                         {
+                            ++namePoolWitnessDiagnostics.UObjectNameConflicts;
                             contract.State = ContractState::Ambiguous;
                             namePoolWitnessAmbiguous = true;
                         }
@@ -2009,11 +2441,13 @@ namespace nextdumper::analysis
                     }
                     else
                     {
+                        ++namePoolWitnessDiagnostics.ValidationLookupMisses;
                         namePoolWitnessSearchComplete = false;
                     }
                 }
                 else if (witnesses.size() > 1)
                 {
+                    ++namePoolWitnessDiagnostics.MultipleWitnessCalibrations;
                     contract.State = ContractState::Ambiguous;
                 }
             }
@@ -3231,7 +3665,10 @@ namespace nextdumper::analysis
                                                         [](const NameValidation &validation)
                                                         { return validation.ProvisionalPool.has_value(); });
         if (provisionalPoolPresent && calibrations.empty())
+        {
             result.NamePoolWitnessSearchComplete = false;
+            ++result.CalibrationsSkippedForProvisionalPool;
+        }
         for (CalibrationWork &calibration : calibrations)
         {
             ObjectSeedEvidence &seed = calibration.Seed;
