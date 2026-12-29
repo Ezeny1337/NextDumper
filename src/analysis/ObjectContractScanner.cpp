@@ -1909,6 +1909,7 @@ namespace nextdumper::analysis
                     }
                 }
                 const bool wideMaskUniquelyAnchoredByPrefix = hasKnownNarrowPrefix &&
+                                                              observation.Fields.LengthShift > 1 &&
                                                               prefixCompatibleMaskCount == 1 && wideMasks.size() == 1 &&
                                                               wideMasks.front() == prefixUniqueWideMask;
 
