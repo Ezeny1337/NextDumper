@@ -285,7 +285,7 @@ namespace nextdumper::analysis
             appendGate(NamePoolWitnessRejectGate::BlockCoverage, "blocks");
             appendGate(NamePoolWitnessRejectGate::NarrowEntries, "narrow");
             appendGate(NamePoolWitnessRejectGate::WideEntries, "wide");
-            appendGate(NamePoolWitnessRejectGate::KnownNames, "known");
+            appendGate(NamePoolWitnessRejectGate::IndependentAnchor, "anchor");
             appendGate(NamePoolWitnessRejectGate::InternalIndexAlias, "index-alias");
             std::string nameSamples;
             if (includeNameSamples)
@@ -332,9 +332,13 @@ namespace nextdumper::analysis
                    " blocks=" + std::to_string(candidate.BlocksWitnessed) + "/2" +
                    " narrow_entry_sites=" + std::to_string(candidate.NarrowEntries) + "/2" +
                    " wide_entry_sites=" + std::to_string(candidate.WideEntries) + "/2" +
-                   " known_names=" + std::to_string(candidate.KnownNames) + "/2" +
+                   " object_known_name_anchors=" + std::to_string(candidate.KnownNames) +
                    " known_name_samples=" +
                    (candidate.KnownNamesPreview.empty() ? std::string("none") : candidate.KnownNamesPreview) +
+                   " narrow_prefix_headers=" + std::to_string(candidate.NarrowPrefixHeadersTested) +
+                   " prefix_compatible=" + std::to_string(candidate.NarrowPrefixHeadersCompatible) +
+                   " wide_mask_unique_from_prefix=" +
+                   std::to_string(candidate.WideMaskUniquelyAnchoredByPrefix) +
                    " index_aliases=" + std::to_string(candidate.InternalIndexAliases) + "/" +
                    std::to_string(candidate.InternalIndexAliasLimit) +
                    " fresh_attempted=" + std::to_string(candidate.FreshConfirmationAttempted) +
@@ -361,6 +365,14 @@ namespace nextdumper::analysis
                     entryStrides += ",";
                 entryStrides += std::to_string(stride);
             }
+            std::string knownNarrowPrefix;
+            for (const NamePoolNarrowPrefixWitness &prefix : observation.KnownNarrowPrefix)
+            {
+                if (!knownNarrowPrefix.empty())
+                    knownNarrowPrefix += ";";
+                knownNarrowPrefix += std::to_string(prefix.EntryOffset) + ":" +
+                                     std::to_string(prefix.Header) + ":" + DiagnosticNameText(prefix.Text);
+            }
             return "contract=" + std::to_string(validation.ContractIndex) +
                    " capture_status=" + ProvisionalPoolCaptureStatusName(validation.ProvisionalCaptureStatus) +
                    " address_space_changed=" +
@@ -381,7 +393,10 @@ namespace nextdumper::analysis
                    " blocks_bit=" + std::to_string(observation.Fields.BlocksBit) +
                    " wide_mask=" + std::to_string(observation.Fields.WideMask) +
                    " candidate_strides=" +
-                   (entryStrides.empty() ? std::string("none") : entryStrides);
+                   (entryStrides.empty() ? std::string("none") : entryStrides) +
+                   " known_narrow_prefix_count=" + std::to_string(observation.KnownNarrowPrefix.size()) +
+                   " known_narrow_prefix=" +
+                   (knownNarrowPrefix.empty() ? std::string("none") : knownNarrowPrefix);
         }
 
         std::string DiagnosticCounterList(const std::map<std::string, uint64_t> &counters)
@@ -1296,6 +1311,7 @@ namespace nextdumper::analysis
                     confirmationOptions.PoolObjectsTested = witness.ObjectsTested;
                     confirmationOptions.PoolUObjectNameOffset = witness.UObjectNameOffset;
                     confirmationOptions.PoolInternalIndexOffset = witness.InternalIndexOffset;
+                    confirmationOptions.PoolNarrowPrefixWitnesses = witness.KnownNarrowPrefix;
                     ++poolFinalValidationAttempts;
                     NameValidation confirmed = ValidateNameStoreAt(memory_, candidate, observed.Root,
                                                                    witness.ContractIndex, confirmationOptions);
@@ -1451,10 +1467,16 @@ namespace nextdumper::analysis
                          std::to_string(objectScan.NamePoolWitnessStats.PoolContractsWithoutBlocks) +
                          " invalid_observation_shape=" +
                          std::to_string(objectScan.NamePoolWitnessStats.PoolContractsWithInvalidObservationShape) +
+                         " pool_without_prefix_compatible_wide_mask=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.PoolContractsWithoutPrefixCompatibleWideMask) +
                          " pool_without_boundary=" +
                          std::to_string(objectScan.NamePoolWitnessStats.PoolContractsWithoutBoundary) +
                          " pool_without_valid_stride=" +
                          std::to_string(objectScan.NamePoolWitnessStats.PoolContractsWithoutValidStride) +
+                         " prefix_stride_rejections=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.PoolStridesRejectedByKnownNarrowPrefix) +
+                         " pools_without_prefix_compatible_stride=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.PoolContractsWithoutPrefixCompatibleStride) +
                          " incomplete_field_shapes=" +
                          std::to_string(objectScan.NamePoolWitnessStats.IncompleteFieldShapes) +
                          " insufficient_object_samples=" +
@@ -1463,6 +1485,10 @@ namespace nextdumper::analysis
                          std::to_string(objectScan.NamePoolWitnessStats.OffsetsSkippedForInternalIndex) +
                          " candidate_budget_exhaustions=" +
                          std::to_string(objectScan.NamePoolWitnessStats.CandidateBudgetExhaustions) +
+                         " wide_masks_rejected_by_narrow_prefix=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.WideMasksRejectedByKnownNarrowPrefix) +
+                         " wide_masks_compatible_with_narrow_prefix=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.WideMasksCompatibleWithKnownNarrowPrefix) +
                          " combinations_tested=" +
                          std::to_string(objectScan.NamePoolWitnessStats.CandidateCombinationsTested) +
                          " combinations_rejected=" +
@@ -1503,8 +1529,8 @@ namespace nextdumper::analysis
                          std::to_string(objectScan.NamePoolWitnessStats.RejectNarrowEntries) +
                          " reject_wide=" +
                          std::to_string(objectScan.NamePoolWitnessStats.RejectWideEntries) +
-                         " reject_known=" +
-                         std::to_string(objectScan.NamePoolWitnessStats.RejectKnownNames) +
+                         " reject_anchor=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.RejectIndependentAnchor) +
                          " reject_index_alias=" +
                          std::to_string(objectScan.NamePoolWitnessStats.RejectInternalIndexAlias) +
                          " fresh_attempts=" +
@@ -1577,7 +1603,9 @@ namespace nextdumper::analysis
                     const uint64_t blocks = candidate.BlocksWitnessed < 2 ? 2 - candidate.BlocksWitnessed : 0;
                     const uint64_t narrow = candidate.NarrowEntries < 2 ? 2 - candidate.NarrowEntries : 0;
                     const uint64_t wide = candidate.WideEntries < 2 ? 2 - candidate.WideEntries : 0;
-                    const uint64_t known = candidate.KnownNames < 2 ? 2 - candidate.KnownNames : 0;
+                    const uint64_t known = !candidate.WideMaskUniquelyAnchoredByPrefix && candidate.KnownNames < 2
+                                               ? 2 - candidate.KnownNames
+                                               : 0;
                     const uint64_t aliases = candidate.InternalIndexAliases > candidate.InternalIndexAliasLimit
                                                  ? candidate.InternalIndexAliases - candidate.InternalIndexAliasLimit
                                                  : 0;

@@ -16,6 +16,17 @@ namespace nextdumper::analysis
     using decoding::NameTextFamily;
     using decoding::NameTextFamilyName;
 
+    struct NamePoolNarrowPrefixWitness
+    {
+        // offset 相对首 block，header 是捕获时的原始 16 位值
+        uint64_t EntryOffset = 0;
+        uint16_t Header = 0;
+        // 通过已选 decoder 解析的窄文本
+        std::string Text;
+    };
+
+    inline constexpr size_t kNamePoolNarrowPrefixWitnessCount = 8;
+
     struct NamePoolObjectWitness
     {
         uintptr_t Object = 0;
@@ -46,6 +57,8 @@ namespace nextdumper::analysis
         uint32_t PoolObjectsTested = 0;
         int32_t PoolUObjectNameOffset = -1;
         int32_t PoolInternalIndexOffset = -1;
+        // 最终确认时 fresh 复核候选宽度 mask 的窄 known-prefix 证据
+        std::vector<NamePoolNarrowPrefixWitness> PoolNarrowPrefixWitnesses;
     };
 
     enum class ProvisionalPoolCaptureStatus : uint8_t
@@ -123,6 +136,8 @@ namespace nextdumper::analysis
             NamePoolFields Fields;
             std::vector<int32_t> EntryStrides;
             std::vector<uintptr_t> Blocks;
+            // 首块已复核为窄文本的固定前缀，用其原始 header 位排除宽度候选
+            std::vector<NamePoolNarrowPrefixWitness> KnownNarrowPrefix;
             bool BoundaryReadable = false;
             uint32_t CurrentBlock = 0;
             uint32_t ByteCursor = 0;

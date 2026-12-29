@@ -24,6 +24,7 @@ namespace nextdumper::analysis
         constexpr size_t kProbeBytes = 132;
         constexpr size_t kArraySamples = 16;
         constexpr size_t kKnownSamples = 8;
+        static_assert(kKnownSamples == kNamePoolNarrowPrefixWitnessCount);
         constexpr uint64_t kMaxBlockBytes = 64ull * 1024 * 1024;
 
         enum class ProbeState : uint8_t
@@ -219,6 +220,8 @@ namespace nextdumper::analysis
             uintptr_t SourceTable = 0;
             std::set<int32_t> Strides;
             std::array<uint64_t, kKnownSamples> EntryOffsets{};
+            std::array<uint16_t, kKnownSamples> Headers{};
+            std::array<std::string, kKnownSamples> Names{};
             std::vector<uint8_t> Snapshot;
         };
 
@@ -229,7 +232,8 @@ namespace nextdumper::analysis
                    left.Fields.StringOffset == right.Fields.StringOffset &&
                    left.Fields.LengthShift == right.Fields.LengthShift &&
                    left.Decoder.Family == right.Decoder.Family && left.Decoder.Key == right.Decoder.Key &&
-                   left.EntryOffsets == right.EntryOffsets && left.Snapshot == right.Snapshot;
+                   left.EntryOffsets == right.EntryOffsets && left.Headers == right.Headers &&
+                   left.Names == right.Names && left.Snapshot == right.Snapshot;
         }
 
         struct Anchor
@@ -604,6 +608,8 @@ namespace nextdumper::analysis
                 {
                     observation->Snapshot.clear();
                     observation->EntryOffsets.fill(0);
+                    observation->Headers.fill(0);
+                    observation->Names.fill(std::string{});
                 }
                 std::set<std::string> names;
                 for (size_t index = 0; index < kKnownSamples; ++index)
@@ -634,6 +640,7 @@ namespace nextdumper::analysis
                     if (observation)
                     {
                         observation->EntryOffsets[index] = consumed;
+                        observation->Headers[index] = header;
                         const auto *rawHeader = reinterpret_cast<const uint8_t *>(&header);
                         observation->Snapshot.insert(observation->Snapshot.end(), rawHeader, rawHeader + sizeof(header));
                         observation->Snapshot.insert(observation->Snapshot.end(), bytes.begin(), bytes.end());
@@ -643,6 +650,8 @@ namespace nextdumper::analysis
                     const std::string text(bytes.begin(), bytes.end());
                     if ((index == 0 && text != "None") || !KnownName(text) || !names.insert(text).second)
                         return ProbeState::Mismatch;
+                    if (observation)
+                        observation->Names[index] = text;
                     consumed += advance;
                 }
                 return ProbeState::Match;
@@ -1524,6 +1533,13 @@ namespace nextdumper::analysis
                         observation.EntryStrides.assign(candidate.Prefix->Strides.begin(),
                                                         candidate.Prefix->Strides.end());
                         observation.Blocks = candidate.Storage.Blocks;
+                        observation.KnownNarrowPrefix.reserve(kKnownSamples);
+                        for (size_t sample = 0; sample < kKnownSamples; ++sample)
+                        {
+                            observation.KnownNarrowPrefix.push_back(
+                                {candidate.Prefix->EntryOffsets[sample], candidate.Prefix->Headers[sample],
+                                 candidate.Prefix->Names[sample]});
+                        }
                         observation.BoundaryReadable = candidate.Storage.BoundaryReadable;
                         observation.CurrentBlock = candidate.Storage.CurrentBlock;
                         observation.ByteCursor = candidate.Storage.ByteCursor;

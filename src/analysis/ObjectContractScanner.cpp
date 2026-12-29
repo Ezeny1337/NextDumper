@@ -1641,7 +1641,9 @@ namespace nextdumper::analysis
             const uint64_t blocks = candidate.BlocksWitnessed < 2 ? 2 - candidate.BlocksWitnessed : 0;
             const uint64_t narrow = candidate.NarrowEntries < 2 ? 2 - candidate.NarrowEntries : 0;
             const uint64_t wide = candidate.WideEntries < 2 ? 2 - candidate.WideEntries : 0;
-            const uint64_t known = candidate.KnownNames < 2 ? 2 - candidate.KnownNames : 0;
+            const uint64_t known = !candidate.WideMaskUniquelyAnchoredByPrefix && candidate.KnownNames < 2
+                                       ? 2 - candidate.KnownNames
+                                       : 0;
             const uint64_t aliases = candidate.InternalIndexAliases > candidate.InternalIndexAliasLimit
                                          ? candidate.InternalIndexAliases - candidate.InternalIndexAliasLimit
                                          : 0;
@@ -1811,6 +1813,40 @@ namespace nextdumper::analysis
                     ++diagnostics.PoolContractsWithoutValidStride;
                     continue;
                 }
+                const bool hasKnownNarrowPrefix =
+                    observation.KnownNarrowPrefix.size() >= kNamePoolNarrowPrefixWitnessCount;
+                if (hasKnownNarrowPrefix)
+                {
+                    std::vector<int32_t> prefixCompatibleStrides;
+                    prefixCompatibleStrides.reserve(strides.size());
+                    for (const int32_t stride : strides)
+                    {
+                        uint64_t expectedOffset = 0;
+                        bool compatible = true;
+                        for (const NamePoolNarrowPrefixWitness &prefix : observation.KnownNarrowPrefix)
+                        {
+                            if (prefix.EntryOffset != expectedOffset)
+                            {
+                                compatible = false;
+                                break;
+                            }
+                            const uint64_t rawSize = static_cast<uint64_t>(observation.Fields.StringOffset) +
+                                                     prefix.Text.size();
+                            const uint64_t strideBytes = static_cast<uint64_t>(stride);
+                            expectedOffset += (rawSize + strideBytes - 1) / strideBytes * strideBytes;
+                        }
+                        if (compatible)
+                            prefixCompatibleStrides.push_back(stride);
+                        else
+                            ++diagnostics.PoolStridesRejectedByKnownNarrowPrefix;
+                    }
+                    strides = std::move(prefixCompatibleStrides);
+                    if (strides.empty())
+                    {
+                        ++diagnostics.PoolContractsWithoutPrefixCompatibleStride;
+                        continue;
+                    }
+                }
 
                 std::vector<int32_t> blockBits;
                 if (observation.Fields.BlocksBit >= 8 && observation.Fields.BlocksBit <= 24)
@@ -1828,6 +1864,53 @@ namespace nextdumper::analysis
                     for (int32_t bit = 0; bit < observation.Fields.LengthShift; ++bit)
                         wideMasks.push_back(static_cast<uint16_t>(uint16_t{1} << bit));
                 }
+                if (hasKnownNarrowPrefix)
+                {
+                    std::vector<uint16_t> compatibleWideMasks;
+                    compatibleWideMasks.reserve(wideMasks.size());
+                    for (const uint16_t wideMask : wideMasks)
+                    {
+                        const bool compatible = std::all_of(
+                            observation.KnownNarrowPrefix.begin(), observation.KnownNarrowPrefix.end(),
+                            [&](const NamePoolNarrowPrefixWitness &prefix)
+                            { return (prefix.Header & wideMask) == 0; });
+                        if (compatible)
+                        {
+                            compatibleWideMasks.push_back(wideMask);
+                            ++diagnostics.WideMasksCompatibleWithKnownNarrowPrefix;
+                        }
+                        else
+                        {
+                            ++diagnostics.WideMasksRejectedByKnownNarrowPrefix;
+                        }
+                    }
+                    wideMasks = std::move(compatibleWideMasks);
+                    if (wideMasks.empty())
+                    {
+                        ++diagnostics.PoolContractsWithoutPrefixCompatibleWideMask;
+                        continue;
+                    }
+                }
+                // 仅完整枚举的单 bit 候选集被窄前缀 header 唯一约束时，才可替代对象名 known-name 锚点
+                size_t prefixCompatibleMaskCount = 0;
+                uint16_t prefixUniqueWideMask = 0;
+                if (hasKnownNarrowPrefix)
+                {
+                    for (int32_t bit = 0; bit < observation.Fields.LengthShift; ++bit)
+                    {
+                        const uint16_t candidateMask = static_cast<uint16_t>(uint16_t{1} << bit);
+                        if (std::all_of(observation.KnownNarrowPrefix.begin(), observation.KnownNarrowPrefix.end(),
+                                        [&](const NamePoolNarrowPrefixWitness &prefix)
+                                        { return (prefix.Header & candidateMask) == 0; }))
+                        {
+                            ++prefixCompatibleMaskCount;
+                            prefixUniqueWideMask = candidateMask;
+                        }
+                    }
+                }
+                const bool wideMaskUniquelyAnchoredByPrefix = hasKnownNarrowPrefix &&
+                                                              prefixCompatibleMaskCount == 1 && wideMasks.size() == 1 &&
+                                                              wideMasks.front() == prefixUniqueWideMask;
 
                 for (const int32_t stride : strides)
                 {
@@ -2033,11 +2116,11 @@ namespace nextdumper::analysis
                                     nearMiss.RejectGateMask |=
                                         NamePoolWitnessGateMask(NamePoolWitnessRejectGate::WideEntries);
                                 }
-                                if (knownObjectNames.size() < 2)
+                                if (knownObjectNames.size() < 2 && !wideMaskUniquelyAnchoredByPrefix)
                                 {
-                                    ++diagnostics.RejectKnownNames;
+                                    ++diagnostics.RejectIndependentAnchor;
                                     nearMiss.RejectGateMask |=
-                                        NamePoolWitnessGateMask(NamePoolWitnessRejectGate::KnownNames);
+                                        NamePoolWitnessGateMask(NamePoolWitnessRejectGate::IndependentAnchor);
                                 }
                                 if (!samples.empty() && aliases * 10 >= samples.size() * 9)
                                 {
@@ -2050,6 +2133,11 @@ namespace nextdumper::analysis
                                 nearMiss.EntryLengthShift = fields.LengthShift;
                                 nearMiss.DecoderFamily = static_cast<uint8_t>(validation.Decoder->Family);
                                 nearMiss.DecoderKey = validation.Decoder->Key;
+                                nearMiss.NarrowPrefixHeadersTested =
+                                    static_cast<uint32_t>(observation.KnownNarrowPrefix.size());
+                                nearMiss.NarrowPrefixHeadersCompatible =
+                                    hasKnownNarrowPrefix ? nearMiss.NarrowPrefixHeadersTested : 0;
+                                nearMiss.WideMaskUniquelyAnchoredByPrefix = wideMaskUniquelyAnchoredByPrefix;
                                 if (nearMiss.RejectGateMask != 0)
                                 {
                                     ++diagnostics.CandidateCombinationsRejected;
@@ -2242,6 +2330,19 @@ namespace nextdumper::analysis
                                 witness.StorageRoot = store.Root;
                                 witness.Fields = fields;
                                 witness.Decoder = *validation.Decoder;
+                                uint64_t prefixOffset = 0;
+                                witness.KnownNarrowPrefix.reserve(observation.KnownNarrowPrefix.size());
+                                for (const NamePoolNarrowPrefixWitness &observedPrefix :
+                                     observation.KnownNarrowPrefix)
+                                {
+                                    NamePoolNarrowPrefixWitness prefix = observedPrefix;
+                                    prefix.EntryOffset = prefixOffset;
+                                    witness.KnownNarrowPrefix.push_back(std::move(prefix));
+                                    const uint64_t rawSize = static_cast<uint64_t>(fields.StringOffset) +
+                                                             observedPrefix.Text.size();
+                                    const uint64_t strideBytes = static_cast<uint64_t>(stride);
+                                    prefixOffset += (rawSize + strideBytes - 1) / strideBytes * strideBytes;
+                                }
                                 witness.UObjectNameOffset = offset;
                                 witness.InternalIndexOffset = store.Layout.IndexOffset;
                                 witness.ObjectsTested = static_cast<uint32_t>(witnessObjects.size());

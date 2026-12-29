@@ -1007,6 +1007,90 @@ namespace nextdumper::analysis
                 Fail(validation, "sample-consistency");
                 return false;
             }
+            bool narrowPrefixValidated = false;
+            bool wideMaskUniquelyAnchoredByNarrowPrefix = false;
+            if (!options.PoolNarrowPrefixWitnesses.empty())
+            {
+                if (options.PoolNarrowPrefixWitnesses.size() < kNamePoolNarrowPrefixWitnessCount || validation.Block0 == 0)
+                {
+                    Fail(validation, "narrow-prefix-witness-shape");
+                    return false;
+                }
+                std::set<uint64_t> prefixOffsets;
+                std::set<std::string> prefixNames;
+                bool prefixValid = true;
+                uint64_t expectedPrefixOffset = 0;
+                const uint64_t block0Limit = validation.CurrentBlock == 0 ? validation.ByteCursor : blockSize;
+                for (const NamePoolNarrowPrefixWitness &prefix : options.PoolNarrowPrefixWitnesses)
+                {
+                    if (prefix.EntryOffset != expectedPrefixOffset ||
+                        prefix.EntryOffset % static_cast<uint32_t>(fields.EntryStride) != 0 ||
+                        prefix.EntryOffset >= block0Limit || prefix.Text.empty() ||
+                        std::find(std::begin(common::kUeHardcodedNames), std::end(common::kUeHardcodedNames),
+                                  std::string_view(prefix.Text)) == std::end(common::kUeHardcodedNames) ||
+                        !prefixOffsets.insert(prefix.EntryOffset).second || !prefixNames.insert(prefix.Text).second)
+                    {
+                        prefixValid = false;
+                        break;
+                    }
+                    const auto entryAddress = AddOffset(validation.Block0, static_cast<int64_t>(prefix.EntryOffset));
+                    EntryRead entry;
+                    std::string failure;
+                    if (!entryAddress ||
+                        !ReadEntry(memory, fields, *entryAddress, entry, failure, block0Limit - prefix.EntryOffset) ||
+                        entry.Header != prefix.Header || entry.Wide || !DecodesTo(entry, decoder, prefix.Text))
+                    {
+                        prefixValid = false;
+                        break;
+                    }
+                    const auto headerAddress = AddOffset(*entryAddress, fields.HeaderOffset);
+                    const auto textAddress = AddOffset(*entryAddress, fields.StringOffset);
+                    uint16_t freshHeader = 0;
+                    std::vector<uint8_t> freshText(entry.Text.size());
+                    if (!headerAddress || !textAddress ||
+                        !memory.ReadFreshBytes(*headerAddress, &freshHeader, sizeof(freshHeader)).Ok() ||
+                        !memory.ReadFreshBytes(*textAddress, freshText.data(), freshText.size()).Ok() ||
+                        freshHeader != prefix.Header || (freshHeader & fields.WideMask) != 0 ||
+                        freshText != entry.Text)
+                    {
+                        prefixValid = false;
+                        break;
+                    }
+                    entry.Header = freshHeader;
+                    entry.Text = std::move(freshText);
+                    if (!DecodesTo(entry, decoder, prefix.Text))
+                    {
+                        prefixValid = false;
+                        break;
+                    }
+                    const uint64_t rawSize = static_cast<uint64_t>(fields.StringOffset) + prefix.Text.size();
+                    const uint64_t strideBytes = static_cast<uint64_t>(fields.EntryStride);
+                    expectedPrefixOffset += (rawSize + strideBytes - 1) / strideBytes * strideBytes;
+                }
+                if (!prefixValid || prefixNames.size() < kNamePoolNarrowPrefixWitnessCount ||
+                    !prefixNames.contains("None"))
+                {
+                    Fail(validation, "narrow-prefix-witness-mismatch");
+                    return false;
+                }
+                size_t compatibleWideMasks = 0;
+                bool candidateWideMaskCompatible = false;
+                for (int32_t bit = 0; bit < fields.LengthShift; ++bit)
+                {
+                    const uint16_t wideMask = static_cast<uint16_t>(uint16_t{1} << bit);
+                    const bool compatible = std::all_of(
+                        options.PoolNarrowPrefixWitnesses.begin(), options.PoolNarrowPrefixWitnesses.end(),
+                        [&](const NamePoolNarrowPrefixWitness &prefix)
+                        { return (prefix.Header & wideMask) == 0; });
+                    if (compatible)
+                    {
+                        ++compatibleWideMasks;
+                        candidateWideMaskCompatible = candidateWideMaskCompatible || wideMask == fields.WideMask;
+                    }
+                }
+                wideMaskUniquelyAnchoredByNarrowPrefix = compatibleWideMasks == 1 && candidateWideMaskCompatible;
+                narrowPrefixValidated = true;
+            }
             const bool codeWidthWitness = std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
                                                       [&](const EvidenceStep &step)
                                                       {
@@ -1135,7 +1219,9 @@ namespace nextdumper::analysis
                 witnessesValid = witnessesValid && objectNames.size() >= minimumResolved &&
                                  uniqueNames.size() >= minimumUnique && blocks.size() >= 2 &&
                                  mappedNarrowEntries.size() >= 2 && mappedWideEntries.size() >= 2 &&
-                                 knownNames.size() >= 2 && indexAliases * 10 < objectNames.size() * 9 &&
+                                 (knownNames.size() >= 2 ||
+                                  (wideMaskUniquelyAnchoredByNarrowPrefix && narrowPrefixValidated)) &&
+                                 indexAliases * 10 < objectNames.size() * 9 &&
                                  wideNameEntryWitnessSites.size() == mappedWideEntries.size() &&
                                  std::all_of(wideNameEntryWitnessSites.begin(), wideNameEntryWitnessSites.end(),
                                              [&](uintptr_t entry)

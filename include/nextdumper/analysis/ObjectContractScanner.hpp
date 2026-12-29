@@ -66,6 +66,7 @@ namespace nextdumper::analysis
         uint32_t NarrowEntries = 0;
         uint32_t WideEntries = 0;
         std::vector<NamePoolObjectWitness> Objects;
+        std::vector<NamePoolNarrowPrefixWitness> KnownNarrowPrefix;
         std::vector<EvidenceStep> Evidence;
         bool FreshConfirmed = false;
     };
@@ -77,7 +78,8 @@ namespace nextdumper::analysis
         BlockCoverage = 1u << 2,
         NarrowEntries = 1u << 3,
         WideEntries = 1u << 4,
-        KnownNames = 1u << 5,
+        // 对象 known-name 命中或窄前缀唯一确定了宽度 mask
+        IndependentAnchor = 1u << 5,
         InternalIndexAlias = 1u << 6,
     };
 
@@ -148,6 +150,9 @@ namespace nextdumper::analysis
         uint32_t InternalIndexAliases = 0;
         uint32_t InternalIndexAliasLimit = 0;
         uint32_t RejectGateMask = 0;
+        uint32_t NarrowPrefixHeadersTested = 0;
+        uint32_t NarrowPrefixHeadersCompatible = 0;
+        bool WideMaskUniquelyAnchoredByPrefix = false;
         std::vector<NamePoolWitnessNameSample> NameSamples;
         bool FreshConfirmationAttempted = false;
         bool FreshConfirmed = false;
@@ -188,10 +193,15 @@ namespace nextdumper::analysis
         uint64_t PoolContractsWithInvalidObservationShape = 0;
         uint64_t PoolContractsWithoutBoundary = 0;
         uint64_t PoolContractsWithoutValidStride = 0;
+        uint64_t PoolStridesRejectedByKnownNarrowPrefix = 0;
+        uint64_t PoolContractsWithoutPrefixCompatibleStride = 0;
+        uint64_t PoolContractsWithoutPrefixCompatibleWideMask = 0;
         uint64_t IncompleteFieldShapes = 0;
         uint64_t InsufficientObjectSamples = 0;
         uint64_t OffsetsSkippedForInternalIndex = 0;
         uint64_t CandidateBudgetExhaustions = 0;
+        uint64_t WideMasksRejectedByKnownNarrowPrefix = 0;
+        uint64_t WideMasksCompatibleWithKnownNarrowPrefix = 0;
         uint64_t CandidateCombinationsTested = 0;
         uint64_t CandidateCombinationsRejected = 0;
         uint64_t CandidatesPassedEvidenceGates = 0;
@@ -212,7 +222,7 @@ namespace nextdumper::analysis
         uint64_t RejectBlockCoverage = 0;
         uint64_t RejectNarrowEntries = 0;
         uint64_t RejectWideEntries = 0;
-        uint64_t RejectKnownNames = 0;
+        uint64_t RejectIndependentAnchor = 0;
         uint64_t RejectInternalIndexAlias = 0;
         uint64_t FreshConfirmationAttempts = 0;
         uint64_t FreshConfirmationFailures = 0;
