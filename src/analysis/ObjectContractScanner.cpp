@@ -1709,6 +1709,7 @@ namespace nextdumper::analysis
             if (!summary.HasBestCandidate || BetterNamePoolWitnessNearMiss(candidate, summary.BestCandidate))
             {
                 summary.BestCandidate = candidate;
+                summary.BestCandidate.NameSamples.clear();
                 summary.HasBestCandidate = true;
             }
 
@@ -1753,10 +1754,8 @@ namespace nextdumper::analysis
             ++diagnostics.SearchesStarted;
             diagnostics.EligiblePoolContracts += static_cast<uint64_t>(std::count_if(
                 validations.begin(), validations.end(), [](const NameValidation &validation)
-                {
-                    return validation.Family == NameStoreFamily::Pool && validation.Decoder &&
-                           validation.RootUsable && validation.ProvisionalPool && validation.BlocksAddress != 0;
-                }));
+                { return validation.Family == NameStoreFamily::Pool && validation.Decoder &&
+                         validation.RootUsable && validation.ProvisionalPool && validation.BlocksAddress != 0; }));
             const uint64_t generation = memory.AddressSpaceGeneration();
             std::vector<const ObjectSample *> witnessObjects;
             const size_t witnessSampleCount = std::min(full.Samples.size(), kMaxNamePoolWitnessSamples);
@@ -1980,7 +1979,7 @@ namespace nextdumper::analysis
                                 nearMiss.WideEntries = static_cast<uint32_t>(wideEntrySites.size());
                                 nearMiss.KnownNames = static_cast<uint32_t>(knownObjectNames.size());
                                 for (auto name = knownObjectNames.begin(); name != knownObjectNames.end() &&
-                                                                nearMiss.KnownNamesPreview.size() < 160;
+                                                                           nearMiss.KnownNamesPreview.size() < 160;
                                      ++name)
                                 {
                                     if (!nearMiss.KnownNamesPreview.empty())
@@ -1991,6 +1990,19 @@ namespace nextdumper::analysis
                                 nearMiss.InternalIndexAliasLimit = samples.empty()
                                                                        ? 0
                                                                        : static_cast<uint32_t>((9 * samples.size() - 1) / 10);
+                                const size_t diagnosticSampleCount = std::min<size_t>(8, samples.size());
+                                nearMiss.NameSamples.reserve(diagnosticSampleCount);
+                                for (size_t sample = 0; sample < diagnosticSampleCount; ++sample)
+                                {
+                                    const size_t sampleIndex = diagnosticSampleCount == 1
+                                                                   ? 0
+                                                                   : sample * (samples.size() - 1) /
+                                                                         (diagnosticSampleCount - 1);
+                                    const ProvisionalNameSample &nameSample = samples[sampleIndex];
+                                    nearMiss.NameSamples.push_back({nameSample.ObjectIndex, nameSample.RawIndex,
+                                                                    nameSample.Name.Block, nameSample.Name.Wide,
+                                                                    nameSample.Name.Text.substr(0, 48)});
+                                }
                                 if (samples.size() < minimumResolved)
                                 {
                                     ++diagnostics.RejectResolvedCoverage;
@@ -2056,8 +2068,7 @@ namespace nextdumper::analysis
                                     else if (failure == NamePoolWitnessFreshFailure::ReadBudget &&
                                              nearMiss.FreshFailure != NamePoolWitnessFreshFailure::ReadBudget)
                                     {
-                                        --diagnostics.FreshFailureCounts[
-                                            static_cast<size_t>(nearMiss.FreshFailure)];
+                                        --diagnostics.FreshFailureCounts[static_cast<size_t>(nearMiss.FreshFailure)];
                                         nearMiss.FreshFailure = failure;
                                         ++diagnostics.FreshFailureCounts[static_cast<size_t>(failure)];
                                     }
@@ -2074,7 +2085,8 @@ namespace nextdumper::analysis
                                 int32_t freshCount = 0;
                                 if (freshConfirmed &&
                                     !memory.ReadFreshBytes(header.ObjectsAddress, &freshStorage,
-                                                           sizeof(freshStorage)).Ok())
+                                                           sizeof(freshStorage))
+                                         .Ok())
                                 {
                                     recordFreshFailure(NamePoolWitnessFreshFailure::RootRead);
                                     freshConfirmed = false;
@@ -3675,9 +3687,9 @@ namespace nextdumper::analysis
             UObjectLayoutContract uobject =
                 CalibrateUObject(memory, names, work[calibration.StoreIndex].Store, calibration.Header,
                                  *calibration.Full, seed, options, structuralFieldBudget, nameValidations,
-                                  remainingNamePoolWitnessCandidates,
-                                  result.NamePoolWitnesses, result.NamePoolWitnessSearchComplete,
-                                  result.NamePoolWitnessAmbiguous, result.NamePoolWitnessStats);
+                                 remainingNamePoolWitnessCandidates,
+                                 result.NamePoolWitnesses, result.NamePoolWitnessSearchComplete,
+                                 result.NamePoolWitnessAmbiguous, result.NamePoolWitnessStats);
             result.StructuralFieldReads += seed.FieldReads;
             result.StructuralBudgetExhausted = result.StructuralBudgetExhausted || seed.FieldBudgetExhausted;
             result.StructuralValidationIncomplete = result.StructuralValidationIncomplete || !seed.FieldSearchComplete;

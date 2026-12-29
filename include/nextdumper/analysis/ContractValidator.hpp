@@ -48,6 +48,23 @@ namespace nextdumper::analysis
         int32_t PoolInternalIndexOffset = -1;
     };
 
+    enum class ProvisionalPoolCaptureStatus : uint8_t
+    {
+        NotAttempted,
+        CandidateIncomplete,
+        NoBlockSnapshot,
+        BlockSlotAddressInvalid,
+        BlockPointerReadFailed,
+        BlockPointerMismatch,
+        BoundaryAddressInvalid,
+        BoundaryReadFailed,
+        BoundaryMismatch,
+        ReadBudgetExhausted,
+        CapturedWithoutBoundary,
+        AddressSpaceChanged,
+        Captured,
+    };
+
     struct NameValidation
     {
         size_t ContractIndex = 0;
@@ -98,6 +115,8 @@ namespace nextdumper::analysis
         std::string Failure;
         std::string FailureDetail;
         std::string FirstEntryHex;
+        ProvisionalPoolCaptureStatus ProvisionalCaptureStatus = ProvisionalPoolCaptureStatus::NotAttempted;
+        bool ProvisionalCaptureAddressSpaceChanged = false;
         // provisional 快照只供独立 witness 搜索，不具备 binding 资格
         struct PoolObservation
         {

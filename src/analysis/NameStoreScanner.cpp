@@ -1509,7 +1509,15 @@ namespace nextdumper::analysis
                                                " block_id_witnesses=unmeasured wide_mask_witnesses=unmeasured";
                     if (candidate.Prefix->Strides.size() > 1)
                         validation.FailureDetail += " stride_witnesses=insufficient";
-                    if (!candidate.Incomplete && !candidate.Storage.Blocks.empty())
+                    if (candidate.Incomplete)
+                    {
+                        validation.ProvisionalCaptureStatus = ProvisionalPoolCaptureStatus::CandidateIncomplete;
+                    }
+                    else if (candidate.Storage.Blocks.empty())
+                    {
+                        validation.ProvisionalCaptureStatus = ProvisionalPoolCaptureStatus::NoBlockSnapshot;
+                    }
+                    else
                     {
                         NameValidation::PoolObservation observation;
                         observation.Fields = candidate.Prefix->Fields;
@@ -1526,9 +1534,24 @@ namespace nextdumper::analysis
                         {
                             const auto slot = Add(table.Address, blockIndex * sizeof(uintptr_t));
                             uintptr_t block = 0;
-                            if (!slot || !memory_.ReadFreshBytes(*slot, &block, sizeof(block)).Ok() ||
-                                block != observation.Blocks[blockIndex])
+                            if (!slot)
                             {
+                                validation.ProvisionalCaptureStatus =
+                                    ProvisionalPoolCaptureStatus::BlockSlotAddressInvalid;
+                                stable = false;
+                                break;
+                            }
+                            if (!memory_.ReadFreshBytes(*slot, &block, sizeof(block)).Ok())
+                            {
+                                validation.ProvisionalCaptureStatus = memory_.Exhausted()
+                                                                          ? ProvisionalPoolCaptureStatus::ReadBudgetExhausted
+                                                                          : ProvisionalPoolCaptureStatus::BlockPointerReadFailed;
+                                stable = false;
+                                break;
+                            }
+                            if (block != observation.Blocks[blockIndex])
+                            {
+                                validation.ProvisionalCaptureStatus = ProvisionalPoolCaptureStatus::BlockPointerMismatch;
                                 stable = false;
                                 break;
                             }
@@ -1537,13 +1560,37 @@ namespace nextdumper::analysis
                         {
                             const auto boundary = AddSigned(table.Address, observation.CurrentBlockOffset);
                             std::array<uint32_t, 2> current{};
-                            stable = boundary &&
-                                     memory_.ReadFreshBytes(*boundary, current.data(), sizeof(current)).Ok() &&
-                                     current[0] == observation.CurrentBlock && current[1] == observation.ByteCursor;
+                            if (!boundary)
+                            {
+                                validation.ProvisionalCaptureStatus =
+                                    ProvisionalPoolCaptureStatus::BoundaryAddressInvalid;
+                                stable = false;
+                            }
+                            else if (!memory_.ReadFreshBytes(*boundary, current.data(), sizeof(current)).Ok())
+                            {
+                                validation.ProvisionalCaptureStatus = memory_.Exhausted()
+                                                                          ? ProvisionalPoolCaptureStatus::ReadBudgetExhausted
+                                                                          : ProvisionalPoolCaptureStatus::BoundaryReadFailed;
+                                stable = false;
+                            }
+                            else if (current[0] != observation.CurrentBlock || current[1] != observation.ByteCursor)
+                            {
+                                validation.ProvisionalCaptureStatus = ProvisionalPoolCaptureStatus::BoundaryMismatch;
+                                stable = false;
+                            }
                         }
-                        if (stable && !memory_.Changed())
+                        validation.ProvisionalCaptureAddressSpaceChanged = memory_.Changed();
+                        if (stable && validation.ProvisionalCaptureAddressSpaceChanged)
+                        {
+                            validation.ProvisionalCaptureStatus = ProvisionalPoolCaptureStatus::AddressSpaceChanged;
+                            stable = false;
+                        }
+                        if (stable)
                         {
                             validation.ProvisionalPool = std::move(observation);
+                            validation.ProvisionalCaptureStatus = validation.ProvisionalPool->BoundaryReadable
+                                                                      ? ProvisionalPoolCaptureStatus::Captured
+                                                                      : ProvisionalPoolCaptureStatus::CapturedWithoutBoundary;
                             result_.ProvisionalPoolWitnessRequired = true;
                         }
                         else

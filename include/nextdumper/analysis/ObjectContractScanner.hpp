@@ -70,7 +70,7 @@ namespace nextdumper::analysis
         bool FreshConfirmed = false;
     };
 
-enum class NamePoolWitnessRejectGate : uint32_t
+    enum class NamePoolWitnessRejectGate : uint32_t
     {
         ResolvedCoverage = 1u << 0,
         UniqueNames = 1u << 1,
@@ -99,6 +99,15 @@ enum class NamePoolWitnessRejectGate : uint32_t
         NameId,
         NameResolve,
         ReadBudget,
+    };
+
+    struct NamePoolWitnessNameSample
+    {
+        int32_t ObjectIndex = -1;
+        int32_t RawNameIndex = -1;
+        uint32_t Block = 0;
+        bool Wide = false;
+        std::string Text;
     };
 
     struct NamePoolWitnessNearMiss
@@ -139,6 +148,7 @@ enum class NamePoolWitnessRejectGate : uint32_t
         uint32_t InternalIndexAliases = 0;
         uint32_t InternalIndexAliasLimit = 0;
         uint32_t RejectGateMask = 0;
+        std::vector<NamePoolWitnessNameSample> NameSamples;
         bool FreshConfirmationAttempted = false;
         bool FreshConfirmed = false;
         NamePoolWitnessFreshFailure FreshFailure = NamePoolWitnessFreshFailure::None;

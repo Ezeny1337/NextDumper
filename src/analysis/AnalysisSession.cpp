@@ -184,7 +184,92 @@ namespace nextdumper::analysis
             return "unknown";
         }
 
-        std::string NamePoolNearMissDetail(const NamePoolWitnessNearMiss &candidate)
+        const char *ProvisionalPoolCaptureStatusName(ProvisionalPoolCaptureStatus status)
+        {
+            switch (status)
+            {
+            case ProvisionalPoolCaptureStatus::NotAttempted:
+                return "not-attempted";
+            case ProvisionalPoolCaptureStatus::CandidateIncomplete:
+                return "candidate-incomplete";
+            case ProvisionalPoolCaptureStatus::NoBlockSnapshot:
+                return "no-block-snapshot";
+            case ProvisionalPoolCaptureStatus::BlockSlotAddressInvalid:
+                return "block-slot-address-invalid";
+            case ProvisionalPoolCaptureStatus::BlockPointerReadFailed:
+                return "block-pointer-read-failed";
+            case ProvisionalPoolCaptureStatus::BlockPointerMismatch:
+                return "block-pointer-mismatch";
+            case ProvisionalPoolCaptureStatus::BoundaryAddressInvalid:
+                return "boundary-address-invalid";
+            case ProvisionalPoolCaptureStatus::BoundaryReadFailed:
+                return "boundary-read-failed";
+            case ProvisionalPoolCaptureStatus::BoundaryMismatch:
+                return "boundary-mismatch";
+            case ProvisionalPoolCaptureStatus::ReadBudgetExhausted:
+                return "read-budget-exhausted";
+            case ProvisionalPoolCaptureStatus::CapturedWithoutBoundary:
+                return "captured-without-boundary";
+            case ProvisionalPoolCaptureStatus::AddressSpaceChanged:
+                return "address-space-changed";
+            case ProvisionalPoolCaptureStatus::Captured:
+                return "captured";
+            }
+            return "unknown";
+        }
+
+        std::string DiagnosticToken(std::string value);
+
+        std::string ProvisionalCaptureDetail(const NameValidation &validation)
+        {
+            std::string detail = "contract=" + std::to_string(validation.ContractIndex) +
+                                 " root=" + common::Hex(validation.Root) +
+                                 " capture_status=" +
+                                 ProvisionalPoolCaptureStatusName(validation.ProvisionalCaptureStatus) +
+                                 " snapshot_present=" + std::to_string(validation.ProvisionalPool.has_value()) +
+                                 " required_read_failed=" + std::to_string(validation.RequiredReadFailed) +
+                                 " address_space_changed=" +
+                                 std::to_string(validation.ProvisionalCaptureAddressSpaceChanged);
+            if (!validation.Failure.empty())
+                detail += " candidate_failure=" + DiagnosticToken(validation.Failure);
+            if (validation.ProvisionalPool)
+            {
+                const auto &observation = *validation.ProvisionalPool;
+                detail += " blocks=" + std::to_string(observation.Blocks.size()) +
+                          " boundary_readable=" + std::to_string(observation.BoundaryReadable) +
+                          " current_block=" + std::to_string(observation.CurrentBlock) +
+                          " byte_cursor=" + std::to_string(observation.ByteCursor);
+            }
+            return detail;
+        }
+
+        std::string DiagnosticNameText(std::string_view text)
+        {
+            std::string output;
+            constexpr size_t kMaxBytes = 48;
+            constexpr char kHex[] = "0123456789ABCDEF";
+            output.reserve(std::min(text.size(), kMaxBytes));
+            for (const char rawCharacter : text)
+            {
+                if (output.size() >= kMaxBytes)
+                    break;
+                const auto character = static_cast<unsigned char>(rawCharacter);
+                if (character >= 0x20 && character <= 0x7E && character != '|' && character != ';' &&
+                    character != ',' && character != '=')
+                    output.push_back(static_cast<char>(character));
+                else
+                {
+                    if (output.size() + 3 > kMaxBytes)
+                        break;
+                    output.push_back('%');
+                    output.push_back(kHex[character >> 4]);
+                    output.push_back(kHex[character & 0x0F]);
+                }
+            }
+            return output.empty() ? "empty" : output;
+        }
+
+        std::string NamePoolNearMissDetail(const NamePoolWitnessNearMiss &candidate, bool includeNameSamples = true)
         {
             std::string rejectedGates;
             const auto appendGate = [&](NamePoolWitnessRejectGate gate, std::string_view name)
@@ -202,6 +287,18 @@ namespace nextdumper::analysis
             appendGate(NamePoolWitnessRejectGate::WideEntries, "wide");
             appendGate(NamePoolWitnessRejectGate::KnownNames, "known");
             appendGate(NamePoolWitnessRejectGate::InternalIndexAlias, "index-alias");
+            std::string nameSamples;
+            if (includeNameSamples)
+            {
+                for (const NamePoolWitnessNameSample &sample : candidate.NameSamples)
+                {
+                    if (!nameSamples.empty())
+                        nameSamples += ";";
+                    nameSamples += std::to_string(sample.ObjectIndex) + ":" + std::to_string(sample.RawNameIndex) +
+                                   ":b" + std::to_string(sample.Block) + ":" + (sample.Wide ? "w:" : "n:") +
+                                   DiagnosticNameText(sample.Text);
+                }
+            }
             return "contract=" + std::to_string(candidate.ContractIndex) +
                    " root=" + common::Hex(candidate.Root) +
                    " object_root=" + common::Hex(candidate.ObjectRoot) +
@@ -212,7 +309,7 @@ namespace nextdumper::analysis
                    " blocks_bit=" + std::to_string(candidate.BlocksBit) +
                    " wide_mask=" + std::to_string(candidate.WideMask) +
                    " decoder_family=" +
-                       std::string(NameTextFamilyName(static_cast<NameTextFamily>(candidate.DecoderFamily))) +
+                   std::string(NameTextFamilyName(static_cast<NameTextFamily>(candidate.DecoderFamily))) +
                    " decoder_key=" + std::to_string(candidate.DecoderKey) +
                    " name_offset=" + std::to_string(candidate.UObjectNameOffset) +
                    " objects_tested=" + std::to_string(candidate.ObjectsTested) +
@@ -231,25 +328,31 @@ namespace nextdumper::analysis
                    " names_resolved=" + std::to_string(candidate.NamesResolved) +
                    "/" + std::to_string(candidate.ObjectsTested) +
                    " unique_names=" + std::to_string(candidate.UniqueNames) + "/" +
-                       std::to_string(candidate.MinimumUniqueNames) +
+                   std::to_string(candidate.MinimumUniqueNames) +
                    " blocks=" + std::to_string(candidate.BlocksWitnessed) + "/2" +
                    " narrow_entry_sites=" + std::to_string(candidate.NarrowEntries) + "/2" +
                    " wide_entry_sites=" + std::to_string(candidate.WideEntries) + "/2" +
                    " known_names=" + std::to_string(candidate.KnownNames) + "/2" +
                    " known_name_samples=" +
-                       (candidate.KnownNamesPreview.empty() ? std::string("none") : candidate.KnownNamesPreview) +
+                   (candidate.KnownNamesPreview.empty() ? std::string("none") : candidate.KnownNamesPreview) +
                    " index_aliases=" + std::to_string(candidate.InternalIndexAliases) + "/" +
-                       std::to_string(candidate.InternalIndexAliasLimit) +
+                   std::to_string(candidate.InternalIndexAliasLimit) +
                    " fresh_attempted=" + std::to_string(candidate.FreshConfirmationAttempted) +
                    " fresh_confirmed=" + std::to_string(candidate.FreshConfirmed) +
                    " fresh_failure=" + NamePoolWitnessFreshFailureName(candidate.FreshFailure) +
+                   (includeNameSamples
+                        ? " decoded_name_samples=" +
+                              (nameSamples.empty() ? std::string("none") : nameSamples)
+                        : std::string()) +
                    " reject_gates=" + (rejectedGates.empty() ? std::string("none") : rejectedGates);
         }
 
         std::string NamePoolProvisionalDetail(const NameValidation &validation)
         {
             if (!validation.ProvisionalPool)
-                return "contract=" + std::to_string(validation.ContractIndex) + " snapshot=missing";
+                return "contract=" + std::to_string(validation.ContractIndex) + " snapshot=missing capture_status=" +
+                       ProvisionalPoolCaptureStatusName(validation.ProvisionalCaptureStatus) +
+                       " required_read_failed=" + std::to_string(validation.RequiredReadFailed);
             const NameValidation::PoolObservation &observation = *validation.ProvisionalPool;
             std::string entryStrides;
             for (const int32_t stride : observation.EntryStrides)
@@ -259,6 +362,9 @@ namespace nextdumper::analysis
                 entryStrides += std::to_string(stride);
             }
             return "contract=" + std::to_string(validation.ContractIndex) +
+                   " capture_status=" + ProvisionalPoolCaptureStatusName(validation.ProvisionalCaptureStatus) +
+                   " address_space_changed=" +
+                   std::to_string(validation.ProvisionalCaptureAddressSpaceChanged) +
                    " root=" + common::Hex(validation.Root) +
                    " blocks_address=" + common::Hex(validation.BlocksAddress) +
                    " first_block=" + common::Hex(validation.Block0) +
@@ -275,7 +381,7 @@ namespace nextdumper::analysis
                    " blocks_bit=" + std::to_string(observation.Fields.BlocksBit) +
                    " wide_mask=" + std::to_string(observation.Fields.WideMask) +
                    " candidate_strides=" +
-                       (entryStrides.empty() ? std::string("none") : entryStrides);
+                   (entryStrides.empty() ? std::string("none") : entryStrides);
         }
 
         std::string DiagnosticCounterList(const std::map<std::string, uint64_t> &counters)
@@ -690,6 +796,12 @@ namespace nextdumper::analysis
             result.Coverage.NameScanPlannedBytes = names.PlannedBytes;
             result.Coverage.NameScanReadBytes = names.ScannedBytes;
             result.Coverage.NameScanComplete = names.IsComplete();
+            std::map<std::string, uint64_t> provisionalCaptureOutcomes;
+            for (const NameValidation &validation : names.Validations)
+            {
+                if (validation.ProvisionalCaptureStatus != ProvisionalPoolCaptureStatus::NotAttempted)
+                    ++provisionalCaptureOutcomes[ProvisionalPoolCaptureStatusName(validation.ProvisionalCaptureStatus)];
+            }
             result.NameStores = std::move(names.Contracts);
             result.NameValidations = std::move(names.Validations);
             result.Diagnostics.push_back(
@@ -721,6 +833,7 @@ namespace nextdumper::analysis
                      " validation_incomplete=" + std::to_string(names.ValidationIncomplete) +
                      " provisional_pool_witness_required=" +
                      std::to_string(names.ProvisionalPoolWitnessRequired) +
+                     " provisional_capture_outcomes=" + DiagnosticCounterList(provisionalCaptureOutcomes) +
                      " contracts_ambiguous=" + std::to_string(names.ContractsAmbiguous) +
                      " address_space_changed=" + std::to_string(names.AddressSpaceChanged) +
                      " complete=" + std::to_string(result.Coverage.NameScanComplete) +
@@ -788,6 +901,15 @@ namespace nextdumper::analysis
                                            ":" + std::to_string(step.Value);
                 }
                 result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_CONTRACT", std::move(contractMessage)});
+                if (validation.ProvisionalCaptureStatus != ProvisionalPoolCaptureStatus::NotAttempted)
+                {
+                    const bool captureUsable = validation.ProvisionalPool.has_value() &&
+                                               validation.ProvisionalPool->BoundaryReadable;
+                    result.Diagnostics.push_back(
+                        {captureUsable ? DiagnosticSeverity::Info : DiagnosticSeverity::Warning,
+                         "ANALYSIS_NAME_POOL_PROVISIONAL_CAPTURE",
+                         ProvisionalCaptureDetail(validation)});
+                }
 
                 if (validation.Decoder)
                 {
@@ -868,6 +990,11 @@ namespace nextdumper::analysis
                                      " read_operations=" + std::to_string(validation.ReadOperations) +
                                      " read_bytes=" + std::to_string(validation.ReadBytes) +
                                      " read_failures=" + std::to_string(validation.ReadFailures);
+                if (isPool)
+                {
+                    validationMessage += " provisional_capture_status=";
+                    validationMessage += ProvisionalPoolCaptureStatusName(validation.ProvisionalCaptureStatus);
+                }
                 if (validated)
                 {
                     validationMessage += " state=validated";
@@ -1224,8 +1351,9 @@ namespace nextdumper::analysis
                     candidate.State = ContractState::Validated;
                     const bool insertedContract = pendingPoolContracts.insert(witness.ContractIndex).second;
                     const bool insertedPromotion = pendingPoolPromotions.emplace(
-                        witness.ContractIndex,
-                        std::make_pair(std::move(candidate), std::move(confirmed))).second;
+                                                                            witness.ContractIndex,
+                                                                            std::make_pair(std::move(candidate), std::move(confirmed)))
+                                                       .second;
                     const bool insertedWitness = pendingPoolWitnesses.emplace(witness.ContractIndex, witness).second;
                     if (!insertedContract || !insertedPromotion || !insertedWitness)
                         ++poolWitnessRejections["pending_duplicate_contract"];
@@ -1512,16 +1640,14 @@ namespace nextdumper::analysis
                              " max_narrow_sites=" + std::to_string(offset.MaximumNarrowEntries) +
                              " max_wide_sites=" + std::to_string(offset.MaximumWideEntries) +
                              " max_known=" + std::to_string(offset.MaximumKnownNames) +
-                             " best=" + NamePoolNearMissDetail(offset.BestCandidate)});
+                             " best=" + NamePoolNearMissDetail(offset.BestCandidate, false)});
                 }
                 const bool allProvisionalPoolsConfirmed = !provisionalPoolContracts.empty() &&
                                                           confirmedPoolContracts == provisionalPoolContracts;
                 result.Diagnostics.push_back(
                     {promotionSetClosed ? DiagnosticSeverity::Info : DiagnosticSeverity::Warning,
                      "ANALYSIS_NAME_POOL_WITNESS",
-                     "status=" + std::string(allProvisionalPoolsConfirmed
-                                                  ? "validated"
-                                                  : (promotionSetClosed ? "closed-no-promotion" : "observed")) +
+                     "status=" + std::string(allProvisionalPoolsConfirmed ? "validated" : (promotionSetClosed ? "closed-no-promotion" : "observed")) +
                          " required_flag=" + std::to_string(provisionalPoolWitnessRequired) +
                          " provisional_candidates=" + std::to_string(provisionalPoolContracts.size()) +
                          " witnesses_seen=" + std::to_string(objectScan.NamePoolWitnesses.size()) +
