@@ -296,6 +296,7 @@ namespace nextdumper::ue::schema_probe
             return candidate.displayConsistentHits > 0 && candidate.displayMismatchHits == 0 &&
                    candidate.displayNoneHits == 0;
         };
+        const size_t minimumAssociatedSamples = std::max<size_t>(5, (samples.size() * 4 + 4) / 5);
         for (const NameOffsetCandidate &nameCandidate : nameOffsetCandidates)
         {
             for (FNameLayoutCandidate candidate : layoutSeeds)
@@ -379,6 +380,17 @@ namespace nextdumper::ue::schema_probe
                     }
                 }
                 candidate.uniqueNames = static_cast<int32_t>(candidateNamesSeen.size());
+                if (static_cast<size_t>(candidate.comparisonHits) < minimumAssociatedSamples)
+                {
+                    report.evidence.push_back("UObject::Name/FName tuple rejected by necessary final association coverage; name_offset=" +
+                                              std::to_string(nameCandidate.offset) + " fname_size=" +
+                                              std::to_string(candidate.size) + " case_preserving=" +
+                                              std::to_string(candidate.casePreserving) + " outline_number=" +
+                                              std::to_string(candidate.outlineNumber) + " comparison_hits=" +
+                                              std::to_string(candidate.comparisonHits) + " required=" +
+                                              std::to_string(minimumAssociatedSamples));
+                    continue;
+                }
                 if ((candidate.casePreserving && !hasPositiveDisplayEvidence(candidate)) ||
                     candidate.numberIndexHits * 2 > static_cast<int32_t>(samples.size()) ||
                     (candidate.comparisonHits >= 8 && candidate.nameIndexAliasHits * 10 >= candidate.comparisonHits * 9) ||
