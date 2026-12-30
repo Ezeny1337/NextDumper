@@ -486,28 +486,29 @@ namespace nextdumper::ue::schema_probe
                                   " source=" + std::string(hasUObjectHint ? "analysis-constrained" : "candidate"));
 
         addKnownField(schema.uobject.name, schema.fname.size);
+        std::unordered_set<int32_t> sampledStoreIndices;
+        for (const auto &[index, object] : samples)
+        {
+            (void)object;
+            sampledStoreIndices.insert(index);
+        }
         std::vector<int32_t> indexCandidates;
         for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t)); offset <= 0x80; offset += 4)
         {
             if (overlapsKnownField(offset, static_cast<int32_t>(sizeof(int32_t))))
                 continue;
-            bool matches = true;
+            size_t matches = 0;
             for (const auto &[index, object] : samples)
             {
                 const auto address = Add(object, offset);
                 if (!address)
-                {
-                    matches = false;
-                    break;
-                }
+                    continue;
                 int32_t value = 0;
-                if (!memory_.Read(*address, value) || value != index)
-                {
-                    matches = false;
-                    break;
-                }
+                if (memory_.Read(*address, value) && value >= 0 && value < bootstrap_->objects->Count() &&
+                    bootstrap_->objects->ReadObject(value).address == object)
+                    ++matches;
             }
-            if (matches)
+            if (matches >= 5 && matches * 5 >= samples.size() * 4 && sampledStoreIndices.size() >= 2)
                 indexCandidates.push_back(offset);
         }
         if (indexCandidates.empty())
@@ -568,11 +569,12 @@ namespace nextdumper::ue::schema_probe
             {
                 (void)index;
                 const auto address = Add(object, offset);
-                uintptr_t classAddress = 0;
-                if (!address || !memory_.Read(*address, classAddress) || !IsReadablePointer(memory_, classAddress) ||
-                    !storedObject(classAddress))
+                uintptr_t rawClassAddress = 0;
+                if (!address || !memory_.Read(*address, rawClassAddress))
                     continue;
-                ++candidate.storeTargets;
+                const uintptr_t classAddress = binding_.decode.objectClass(rawClassAddress, *address);
+                if (!IsReadablePointer(memory_, classAddress))
+                    continue;
                 const auto classNameAddress = Add(classAddress, bestNameOffset);
                 int32_t rawClassName = 0;
                 if (!classNameAddress || !memory_.Read(*classNameAddress, rawClassName))
@@ -581,10 +583,16 @@ namespace nextdumper::ue::schema_probe
                 const auto className = names.ReadName(rawClassName);
                 if (!className || className->empty())
                     continue;
+                if (!storedObject(classAddress))
+                    continue;
+                ++candidate.storeTargets;
                 const auto metaClassAddress = Add(classAddress, offset);
-                uintptr_t metaClass = 0;
-                if (!metaClassAddress || !memory_.Read(*metaClassAddress, metaClass) ||
-                    !IsReadablePointer(memory_, metaClass) || !storedObject(metaClass))
+                uintptr_t rawMetaClass = 0;
+                if (!metaClassAddress || !memory_.Read(*metaClassAddress, rawMetaClass))
+                    continue;
+                const uintptr_t metaClass = binding_.decode.objectClass(rawMetaClass, *metaClassAddress);
+                if (!IsReadablePointer(memory_, metaClass) ||
+                    !storedObject(metaClass))
                     continue;
                 const auto metaNameAddress = Add(metaClass, bestNameOffset);
                 int32_t rawMetaName = 0;
@@ -638,59 +646,6 @@ namespace nextdumper::ue::schema_probe
             return false;
         }
 
-        if (hasUObjectHint)
-        {
-            schema.uobject.outer = uobjectHint->outer;
-            report.evidence.push_back("resolved UObject::Outer from analysis hint offset=" +
-                                      std::to_string(uobjectHint->outer));
-            int32_t hintValid = 0;
-            int32_t hintNull = 0;
-            int32_t hintSelf = 0;
-            int32_t hintUnreadable = 0;
-            int32_t hintSampleHits = 0;
-            std::unordered_set<uintptr_t> hintUnique;
-            for (const auto &[index, object] : samples)
-            {
-                (void)index;
-                const auto address = Add(object, schema.uobject.outer);
-                uintptr_t value = 0;
-                if (!address || !memory_.Read(*address, value))
-                {
-                    ++hintUnreadable;
-                    continue;
-                }
-                value = binding_.decode.objectOuter(value, *address);
-                if (value == 0)
-                {
-                    ++hintNull;
-                    continue;
-                }
-                if (value == object)
-                {
-                    ++hintSelf;
-                    continue;
-                }
-                if (!IsReadablePointer(memory_, value))
-                {
-                    ++hintUnreadable;
-                    continue;
-                }
-                ++hintValid;
-                hintUnique.insert(value);
-                if (sampleObjects.contains(value))
-                    ++hintSampleHits;
-            }
-            report.evidence.push_back("UObject::Outer hint verification: offset=" +
-                                      std::to_string(schema.uobject.outer) +
-                                      " tested=" + std::to_string(samples.size()) +
-                                      " valid=" + std::to_string(hintValid) +
-                                      " unique=" + std::to_string(hintUnique.size()) +
-                                      " sample_hits=" + std::to_string(hintSampleHits) +
-                                      " null=" + std::to_string(hintNull) +
-                                      " self=" + std::to_string(hintSelf) +
-                                      " unreadable=" + std::to_string(hintUnreadable));
-        }
-        else
         {
             // 枚举对象头窗口内的全部指针槽位
             // Outer 可能位于 Name 之前，位置不能由 Name 的宽度推出
@@ -797,35 +752,49 @@ namespace nextdumper::ue::schema_probe
                                           std::to_string(candidate.storeHits) + " class_objects=" +
                                           std::to_string(candidate.classHits));
             }
-            if (outerCandidates.empty() || outerCandidates.front().validObjects < 3)
+            std::vector<OuterCandidateEvidence> semanticOuterCandidates;
+            for (const OuterCandidateEvidence &candidate : outerCandidates)
             {
-                report.failures.push_back("UObject::Outer was not found in the object header window; offset_range=8..0x80 scanned=" +
-                                          std::to_string(sourceOuterOffsets.size()) +
-                                          " best_valid_objects=" +
-                                          std::to_string(outerCandidates.empty() ? 0 : outerCandidates.front().validObjects));
+                if (candidate.validObjects < 3 || candidate.storeHits < 3 ||
+                    candidate.storeHits * 5 < candidate.validObjects * 4 ||
+                    candidate.classHits * 5 < candidate.storeHits * 4)
+                    continue;
+                semanticOuterCandidates.push_back(candidate);
+            }
+            if (semanticOuterCandidates.empty())
+            {
+                report.failures.push_back("UObject::Outer has no candidate with consistent object-store targets; offsets_scanned=" +
+                                          std::to_string(sourceOuterOffsets.size()));
                 return false;
             }
-            if (outerCandidates.size() > 1 &&
-                outerCandidates[0].validObjects == outerCandidates[1].validObjects &&
-                outerCandidates[0].sampleHits == outerCandidates[1].sampleHits)
+            if (semanticOuterCandidates.size() != 1)
             {
+                std::string offsets;
+                for (const OuterCandidateEvidence &candidate : semanticOuterCandidates)
+                {
+                    if (!offsets.empty())
+                        offsets += ",";
+                    offsets += std::to_string(candidate.offset);
+                }
                 report.ambiguous = true;
-                report.failures.push_back("UObject::Outer source-layout candidates are ambiguous; offsets=" +
-                                          std::to_string(outerCandidates[0].offset) + "," +
-                                          std::to_string(outerCandidates[1].offset) + " valid_objects=" +
-                                          std::to_string(outerCandidates[0].validObjects) + " sampled_objects=" +
-                                          std::to_string(outerCandidates[0].sampleHits));
+                report.failures.push_back("UObject::Outer has multiple store-consistent candidates; offsets=" + offsets);
                 return false;
             }
-            const OuterCandidateEvidence &selectedOuter = outerCandidates.front();
+            const OuterCandidateEvidence &selectedOuter = semanticOuterCandidates.front();
             schema.uobject.outer = selectedOuter.offset;
-            report.evidence.push_back("resolved UObject::Outer from validated source-layout candidate offset=" +
+            report.evidence.push_back("resolved UObject::Outer from unique store-consistent candidate offset=" +
                                       std::to_string(selectedOuter.offset) +
+                                      " valid_objects=" + std::to_string(selectedOuter.validObjects) +
+                                      " store_objects=" + std::to_string(selectedOuter.storeHits) +
+                                      " class_objects=" + std::to_string(selectedOuter.classHits) +
                                       " before_name=" + std::to_string(selectedOuter.offset < schema.uobject.name));
+            if (hasUObjectHint && uobjectHint->outer != schema.uobject.outer)
+                report.evidence.push_back("UObject::Outer hint disagrees with runtime candidates; hint=" +
+                                          std::to_string(uobjectHint->outer) + " runtime=" +
+                                          std::to_string(schema.uobject.outer));
         }
 
-        int32_t bestFlagsOffset = -1;
-        int32_t bestFlagsHits = 0;
+        int32_t selectedFlagsOffset = -1;
         {
             // 先按 UClass 默认对象的命名约定收集约束：UClass::GetDefaultObjectName 生成的名字
             // 形如 Default__<Class>，因此名字带该前缀的对象必然带 RF_ClassDefaultObject
@@ -869,6 +838,7 @@ namespace nextdumper::ue::schema_probe
                 size_t nonDefaultFlagged = 0;
                 // 名字不带该前缀且可读的样本数（分母）
                 size_t nonDefaultTested = 0;
+                size_t exactBootstrapFlags = 0;
                 // 候选字节区间是否与已解析字段重叠。重叠意味着同一段字节被判给两个字段
                 bool overlapsKnown = false;
                 bool consistent = false;
@@ -890,6 +860,8 @@ namespace nextdumper::ue::schema_probe
                     const uint32_t flags = static_cast<uint32_t>(binding_.decode.objectFlags(rawFlags, *address));
                     if ((flags & 0xFFFF0000u) == 0 && (flags & 0x1u) != 0)
                         ++candidate.hits;
+                    if (flags == 0x43u)
+                        ++candidate.exactBootstrapFlags;
                     const bool cdo = (flags & 0x10u) != 0;
                     if (probe.defaultNamed)
                     {
@@ -910,11 +882,12 @@ namespace nextdumper::ue::schema_probe
                 const bool nonDefaultsRarelyFlagged =
                     candidate.nonDefaultTested == 0 ||
                     candidate.nonDefaultFlagged * 4 <= candidate.nonDefaultTested;
-                // 结构不重叠 > Default__ 约束（样本含 CDO 时才可判）
-                candidate.consistent =
-                    !candidate.overlapsKnown &&
-                    (candidate.defaultTested == 0 ||
-                     (defaultsAllFlagged && nonDefaultsRarelyFlagged));
+                candidate.consistent = !candidate.overlapsKnown && candidate.hits >= 3 &&
+                                       candidate.tested * 5 >= probes.size() * 4 &&
+                                       (defaultNamedCount > 0
+                                            ? candidate.defaultTested == defaultNamedCount && defaultsAllFlagged &&
+                                                  nonDefaultsRarelyFlagged
+                                            : candidate.exactBootstrapFlags >= 3);
                 candidates.push_back(candidate);
             }
             std::string detail;
@@ -931,76 +904,38 @@ namespace nextdumper::ue::schema_probe
                           (candidate.overlapsKnown ? "/overlap" : "/free") +
                           "/" + (candidate.consistent ? "ok" : "no");
             }
-            // 优先取满足命名约定的偏移，都满足或都不满足时退回原有 hits 排序
+            std::vector<FlagsCandidate> consistentCandidates;
             for (const FlagsCandidate &candidate : candidates)
             {
-                if (!candidate.consistent)
-                    continue;
-                if (static_cast<int32_t>(candidate.hits) > bestFlagsHits)
-                {
-                    bestFlagsHits = static_cast<int32_t>(candidate.hits);
-                    bestFlagsOffset = candidate.offset;
-                }
+                if (candidate.consistent)
+                    consistentCandidates.push_back(candidate);
             }
-            if (bestFlagsOffset < 0)
-            {
-                for (const FlagsCandidate &candidate : candidates)
-                {
-                    if (candidate.overlapsKnown)
-                        continue;
-                    if (static_cast<int32_t>(candidate.hits) > bestFlagsHits)
-                    {
-                        bestFlagsHits = static_cast<int32_t>(candidate.hits);
-                        bestFlagsOffset = candidate.offset;
-                    }
-                }
-            }
-            report.evidence.push_back("UObject::Flags candidate search: selected=" + std::to_string(bestFlagsOffset) +
-                                      " hits=" + std::to_string(bestFlagsHits) +
-                                      " default_named=" + std::to_string(defaultNamedCount) +
+            report.evidence.push_back("UObject::Flags candidate search: default_named=" +
+                                      std::to_string(defaultNamedCount) +
                                       " probes=" + std::to_string(probes.size()) +
+                                      " semantically_consistent=" + std::to_string(consistentCandidates.size()) +
                                       " detail:" + detail);
-        }
-        if (bestFlagsHits >= 3)
-            schema.uobject.flags = bestFlagsOffset;
-        else
-        {
-            std::vector<uintptr_t> flagObjects;
-            for (int32_t index = 0; index < bootstrap_->objects->Count() && flagObjects.size() < 256; ++index)
+            if (consistentCandidates.empty())
             {
-                const auto object = bootstrap_->objects->ReadObject(index);
-                if (object.IsValid())
-                    flagObjects.push_back(object.address);
+                report.failures.push_back("UObject::Flags has no non-overlapping candidate satisfying flag semantics");
+                return false;
             }
-            for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t)); offset <= 0x40; offset += 4)
+            if (consistentCandidates.size() != 1)
             {
-                if (overlapsKnownField(offset, static_cast<int32_t>(sizeof(int32_t))))
-                    continue;
-                int32_t hits = 0;
-                for (uintptr_t object : flagObjects)
+                std::string offsets;
+                for (const FlagsCandidate &candidate : consistentCandidates)
                 {
-                    const auto address = Add(object, offset);
-                    if (!address)
-                        continue;
-                    int32_t rawFlags = 0;
-                    if (!memory_.Read(*address, rawFlags))
-                        continue;
-                    const uint32_t flags = static_cast<uint32_t>(binding_.decode.objectFlags(rawFlags, *address));
-                    if (flags == 0x43u)
-                        ++hits;
+                    if (!offsets.empty())
+                        offsets += ",";
+                    offsets += std::to_string(candidate.offset);
                 }
-                if (hits >= 3)
-                {
-                    schema.uobject.flags = offset;
-                    break;
-                }
+                report.ambiguous = true;
+                report.failures.push_back("UObject::Flags has multiple non-equivalent semantic candidates; offsets=" + offsets);
+                return false;
             }
+            selectedFlagsOffset = consistentCandidates.front().offset;
         }
-        if (schema.uobject.flags < 0)
-        {
-            report.failures.push_back("UObject::Flags was not resolved");
-            return false;
-        }
+        schema.uobject.flags = selectedFlagsOffset;
 
         const std::array<KnownFieldSpan, 6> resolvedFields = {{
             {schema.uobject.vtable, static_cast<int32_t>(sizeof(uintptr_t))},
@@ -1045,6 +980,7 @@ namespace nextdumper::ue::schema_probe
 
     bool SchemaProbeContext::ValidateUObjectSchema(EngineSchema &schema, SchemaResolutionReport &report) const
     {
+        const uint64_t addressSpaceGeneration = memory_.AddressSpaceGeneration();
         if (!bootstrap_ || !bootstrap_->IsValid() || schema.uobject.internalIndex < 0 || schema.uobject.classPointer < 0)
             return false;
         ObjectModelReader model(memory_, binding_, schema);
@@ -1065,6 +1001,7 @@ namespace nextdumper::ue::schema_probe
         size_t metaClassFailures = 0;
         size_t metaStoreFailures = 0;
         size_t metaNameFailures = 0;
+        size_t freshRevalidated = 0;
         std::unordered_set<std::string> objectNames, classNames;
         const auto inStore = [&](uintptr_t address)
         {
@@ -1076,6 +1013,13 @@ namespace nextdumper::ue::schema_probe
                                                            schema.uobject.name + schema.fname.size));
         for (const auto &[index, address] : bootstrap_->objectSamples)
         {
+            if (memory_.AddressSpaceGeneration() != addressSpaceGeneration)
+            {
+                report.addressSpaceChanged = true;
+                report.evidenceComplete = false;
+                report.failures.push_back("remote address-space generation changed during UObject candidate validation");
+                return false;
+            }
             const auto internalIndex = model.InternalIndex(address);
             const auto cls = model.Class(address);
             const auto name = model.Name(address);
@@ -1148,14 +1092,56 @@ namespace nextdumper::ue::schema_probe
                 ++metaNameFailures;
                 continue;
             }
+            const auto nameAddress = Add(address, schema.uobject.name);
+            const auto outerAddress = Add(address, schema.uobject.outer);
+            const auto flagsAddress = Add(address, schema.uobject.flags);
+            std::vector<uint8_t> nameSnapshot(static_cast<size_t>(schema.fname.size));
+            uintptr_t outerSnapshot = 0;
+            int32_t flagsSnapshot = 0;
+            if (!nameAddress || !outerAddress || !flagsAddress || nameSnapshot.empty() ||
+                !memory_.ReadBytes(*nameAddress, nameSnapshot.data(), nameSnapshot.size()).Ok() ||
+                !memory_.Read(*outerAddress, outerSnapshot) || !memory_.Read(*flagsAddress, flagsSnapshot) ||
+                binding_.decode.objectOuter(outerSnapshot, *outerAddress) != *outer ||
+                static_cast<uint32_t>(binding_.decode.objectFlags(flagsSnapshot, *flagsAddress)) != *flags)
+            {
+                report.evidenceComplete = false;
+                report.failures.push_back("UObject final fresh validation could not capture selected fields");
+                return false;
+            }
+            const auto freshIndex = model.InternalIndex(address, true);
+            const auto freshClass = model.Class(address, true);
+            std::vector<uint8_t> freshName(nameSnapshot.size());
+            uintptr_t freshOuter = 0;
+            int32_t freshFlags = 0;
+            if (!freshIndex || *freshIndex != index || !freshClass || *freshClass != *cls ||
+                !memory_.ReadFreshBytes(*nameAddress, freshName.data(), freshName.size()).Ok() ||
+                freshName != nameSnapshot ||
+                !memory_.ReadFreshBytes(*outerAddress, &freshOuter, sizeof(freshOuter)).Ok() ||
+                binding_.decode.objectOuter(freshOuter, *outerAddress) != *outer ||
+                !memory_.ReadFreshBytes(*flagsAddress, &freshFlags, sizeof(freshFlags)).Ok() ||
+                static_cast<uint32_t>(binding_.decode.objectFlags(freshFlags, *flagsAddress)) != *flags)
+            {
+                report.evidenceComplete = false;
+                report.failures.push_back("UObject final fresh validation found a changed or unreadable selected field");
+                return false;
+            }
+            ++freshRevalidated;
             ++valid;
             objectNames.insert(*name);
             classNames.insert(*className);
+        }
+        if (memory_.AddressSpaceGeneration() != addressSpaceGeneration)
+        {
+            report.addressSpaceChanged = true;
+            report.evidenceComplete = false;
+            report.failures.push_back("remote address-space generation changed during UObject final validation");
+            return false;
         }
         const size_t tested = bootstrap_->objectSamples.size();
         const bool accepted = valid >= 5 && valid * 5 >= tested * 4 && objectNames.size() >= 3 && classNames.size() >= 2;
         report.evidence.push_back("UObject/name association tested=" + std::to_string(tested) + " valid=" + std::to_string(valid) +
                                   " distinct_names=" + std::to_string(objectNames.size()) + " distinct_classes=" + std::to_string(classNames.size()) +
+                                  " fresh_revalidated=" + std::to_string(freshRevalidated) +
                                   " stages index=" + std::to_string(indexFailures) +
                                   " name=" + std::to_string(nameFailures) +
                                   " class=" + std::to_string(classFailures) +
