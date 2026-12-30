@@ -106,20 +106,17 @@ namespace nextdumper::ue::schema_probe
         static constexpr const char *knownNames[] = {
             "None", "Object", "Class", "Struct", "Field", "Package", "Function",
             "ScriptStruct", "Guid", "Color", "Vector", "World", "Engine"};
-        int32_t bestNameOffset = -1;
-        int32_t bestNameScore = 0;
-        int32_t bestNameHits = 0;
-        int32_t bestKnownHits = 0;
-        int32_t bestUniqueHits = 0;
-        std::vector<std::string> bestNameSamples;
-        const int32_t firstNameOffset = hasUObjectHint ? uobjectHint->name : 0;
-        const int32_t lastNameOffset = hasUObjectHint ? uobjectHint->name : 0x70;
-        if (firstNameOffset < 0 || firstNameOffset % 4 != 0)
+        struct NameOffsetCandidate
         {
-            report.failures.push_back("UObject::Name hint is not a non-negative aligned field offset");
-            return false;
-        }
-        for (int32_t offset = firstNameOffset; offset <= lastNameOffset; offset += 4)
+            int32_t offset = -1;
+            int32_t hits = 0;
+            int32_t knownHits = 0;
+            int32_t uniqueHits = 0;
+            int32_t indexAliasHits = 0;
+            std::vector<std::string> samples;
+        };
+        std::vector<NameOffsetCandidate> nameOffsetCandidates;
+        for (int32_t offset = 0; offset <= 0x70; offset += 4)
         {
             // FName 在 UE5 的 outline-number 配置下可以只有一个 4 字节的 ComparisonIndex
             // 因此候选必须按 uint32 对齐扫描，完整的 Name/Outer/内存关系验证负责排除半字段误报
@@ -163,7 +160,7 @@ namespace nextdumper::ue::schema_probe
             // 相比于重复命中一小组已知常量，算法应优先选择具有名称多样性的方案
             // 真正的 UObject::Name 字段应当展现出许多不同的对象名称，包含零值或重复 bookkeeping values 的字段
             // 绝不能仅仅因为这些值能解码为已知名称就胜出
-            const int32_t score = uniqueHits * 100 + knownHits * 20 + hits + 10;
+            const int32_t candidateScore = uniqueHits * 100 + knownHits * 20 + hits + 10;
             if (hits > 0)
             {
                 report.evidence.push_back("UObject::Name candidate offset=" + std::to_string(offset) +
@@ -171,7 +168,7 @@ namespace nextdumper::ue::schema_probe
                                           " unique_names=" + std::to_string(uniqueHits) +
                                           " known_names=" + std::to_string(knownHits) +
                                           " index_aliases=" + std::to_string(indexAliasHits) +
-                                          " score=" + std::to_string(score));
+                                          " diagnostic_score=" + std::to_string(candidateScore));
             }
             if (hits >= 8 && indexAliasHits * 10 >= hits * 9)
             {
@@ -180,35 +177,41 @@ namespace nextdumper::ue::schema_probe
                                           " valid_names=" + std::to_string(hits));
                 continue;
             }
-            if (score > bestNameScore)
-            {
-                bestNameScore = score;
-                bestNameHits = hits;
-                bestKnownHits = knownHits;
-                bestUniqueHits = uniqueHits;
-                bestNameOffset = offset;
-                bestNameSamples = std::move(candidateSamples);
-            }
+            if (hits >= 8 && knownHits >= 1 && uniqueHits >= 8)
+                nameOffsetCandidates.push_back({offset, hits, knownHits, uniqueHits, indexAliasHits, candidateSamples});
         }
-        report.evidence.push_back("UObject::Name best candidate offset=" + std::to_string(bestNameOffset) +
-                                  " score=" + std::to_string(bestNameScore) +
-                                  " hits=" + std::to_string(bestNameHits) +
-                                  " unique_names=" + std::to_string(bestUniqueHits) +
-                                  " known_names=" + std::to_string(bestKnownHits));
-        for (const std::string &sample : bestNameSamples)
-            report.evidence.push_back("UObject::Name sample: " + sample);
-        if (bestNameHits < 8 || bestKnownHits < 1 || bestUniqueHits < 8)
+        if (nameOffsetCandidates.empty())
         {
-            report.failures.push_back("UObject::Name did not decode consistently through the validated name store; valid_names=" +
-                                      std::to_string(bestNameHits) + " unique_names=" + std::to_string(bestUniqueHits) +
-                                      " known_names=" + std::to_string(bestKnownHits));
+            report.failures.push_back("UObject::Name has no candidate meeting the cross-object name evidence gates");
             return false;
         }
+        if (nameOffsetCandidates.size() != 1)
+        {
+            std::string offsets;
+            for (const NameOffsetCandidate &candidate : nameOffsetCandidates)
+            {
+                if (!offsets.empty())
+                    offsets += ",";
+                offsets += std::to_string(candidate.offset);
+            }
+            report.ambiguous = true;
+            report.failures.push_back("UObject::Name has multiple non-equivalent candidates; offsets=" + offsets);
+            return false;
+        }
+        const NameOffsetCandidate &selectedNameOffset = nameOffsetCandidates.front();
+        const int32_t bestNameOffset = selectedNameOffset.offset;
+        report.evidence.push_back("UObject::Name unique candidate offset=" + std::to_string(bestNameOffset) +
+                                  " eligible_candidates=" + std::to_string(nameOffsetCandidates.size()) +
+                                  " hits=" + std::to_string(selectedNameOffset.hits) +
+                                  " unique_names=" + std::to_string(selectedNameOffset.uniqueHits) +
+                                  " known_names=" + std::to_string(selectedNameOffset.knownHits));
+        for (const std::string &sample : selectedNameOffset.samples)
+            report.evidence.push_back("UObject::Name sample: " + sample);
         schema.uobject.name = bestNameOffset;
         report.evidence.push_back("UObject::Name offset=" + std::to_string(bestNameOffset) +
-                                  " valid_names=" + std::to_string(bestNameHits) +
-                                  " unique_names=" + std::to_string(bestUniqueHits) +
-                                  " known_names=" + std::to_string(bestKnownHits));
+                                  " valid_names=" + std::to_string(selectedNameOffset.hits) +
+                                  " unique_names=" + std::to_string(selectedNameOffset.uniqueHits) +
+                                  " known_names=" + std::to_string(selectedNameOffset.knownHits));
 
         struct FNameLayoutCandidate
         {
@@ -291,12 +294,6 @@ namespace nextdumper::ue::schema_probe
             int32_t size = 0;
         };
         std::vector<KnownFieldSpan> knownFieldSpans;
-        if (hasUObjectHint)
-        {
-            knownFieldSpans.push_back({uobjectHint->classPointer, static_cast<int32_t>(sizeof(uintptr_t))});
-            knownFieldSpans.push_back({uobjectHint->internalIndex, static_cast<int32_t>(sizeof(int32_t))});
-            knownFieldSpans.push_back({uobjectHint->outer, static_cast<int32_t>(sizeof(uintptr_t))});
-        }
         // Flags 搜索发生在 class/outer/name/index 都已确定之后
         // 这些字段占据的字节区间不可能同时属于 Flags
         // 把已解析的字段全部纳入重叠检查，可以排除落在指针高 32 位或其他字段内部的候选
@@ -324,8 +321,6 @@ namespace nextdumper::ue::schema_probe
         };
         for (FNameLayoutCandidate candidate : layoutSeeds)
         {
-            if (hasUObjectHint && overlapsKnownField(schema.uobject.name, candidate.size))
-                continue;
             // FName 的物理布局只由其自身字段的证据决定；Outer 搜索依赖最终 FName 宽度，须在选定后执行
             const FNameSchema candidateSchema = candidate.Schema();
             EngineFeatures candidateFeatures{};
@@ -444,53 +439,21 @@ namespace nextdumper::ue::schema_probe
         {
             const auto existing = std::find_if(uniqueFNameCandidates.begin(), uniqueFNameCandidates.end(),
                                                [&](const FNameLayoutCandidate &other)
-                                               { return candidate.PhysicalLayout() == other.PhysicalLayout(); });
+                                               {
+                                                   return candidate.PhysicalLayout() == other.PhysicalLayout() &&
+                                                          candidate.casePreserving == other.casePreserving &&
+                                                          candidate.outlineNumber == other.outlineNumber &&
+                                                          candidate.displayLayout == other.displayLayout;
+                                               });
             if (existing == uniqueFNameCandidates.end())
                 uniqueFNameCandidates.push_back(candidate);
-            else if (candidate.comparisonHits > existing->comparisonHits ||
-                     (candidate.comparisonHits == existing->comparisonHits &&
-                      candidate.displayConsistentHits > existing->displayConsistentHits))
-                *existing = candidate;
         }
         fnameCandidates = std::move(uniqueFNameCandidates);
-
-        const auto fnameScore = [](const FNameLayoutCandidate &candidate)
-        {
-            return candidate.comparisonHits * 10 + candidate.uniqueNames * 5 +
-                   candidate.displayConsistentHits * 2 + candidate.outlinedNumberHits * 8 +
-                   candidate.matchingOutlinedDisplayNumbers * 4;
-        };
-        const auto betterFNameEvidence = [](const FNameLayoutCandidate &left, const FNameLayoutCandidate &right)
-        {
-            if (left.comparisonHits != right.comparisonHits)
-                return left.comparisonHits > right.comparisonHits;
-            if (left.uniqueNames != right.uniqueNames)
-                return left.uniqueNames > right.uniqueNames;
-            if (left.displayConsistentHits != right.displayConsistentHits)
-                return left.displayConsistentHits > right.displayConsistentHits;
-            if (left.matchingOutlinedDisplayNumbers != right.matchingOutlinedDisplayNumbers)
-                return left.matchingOutlinedDisplayNumbers > right.matchingOutlinedDisplayNumbers;
-            return left.outlinedNumberHits > right.outlinedNumberHits;
-        };
-        std::sort(fnameCandidates.begin(), fnameCandidates.end(), [&](const FNameLayoutCandidate &left, const FNameLayoutCandidate &right)
-                  {
-                      const int leftScore = fnameScore(left);
-                      const int rightScore = fnameScore(right);
-                      return leftScore != rightScore ? leftScore > rightScore : betterFNameEvidence(left, right); });
-        const auto sameFNameEvidence = [](const FNameLayoutCandidate &left, const FNameLayoutCandidate &right)
-        {
-            return left.comparisonHits == right.comparisonHits && left.displayConsistentHits == right.displayConsistentHits &&
-                   left.outlinedNumberHits == right.outlinedNumberHits &&
-                   left.matchingOutlinedDisplayNumbers == right.matchingOutlinedDisplayNumbers &&
-                   left.uniqueNames == right.uniqueNames;
-        };
-        if (fnameCandidates.size() > 1 && sameFNameEvidence(fnameCandidates[0], fnameCandidates[1]))
+        if (fnameCandidates.size() != 1)
         {
             report.ambiguous = true;
-            report.failures.push_back("FName layout candidates are ambiguous; top_score=" +
-                                      std::to_string(fnameScore(fnameCandidates[0])) +
-                                      " distinct_physical_layouts=" + std::to_string(fnameCandidates.size()) +
-                                      " evidence_equal=1");
+            report.failures.push_back("FName layout candidates are ambiguous after semantic gates; distinct_physical_layouts=" +
+                                      std::to_string(fnameCandidates.size()));
             return false;
         }
         const FNameLayoutCandidate &selectedFNameCandidate = fnameCandidates.front();
@@ -522,47 +485,12 @@ namespace nextdumper::ue::schema_probe
                                   " unique_names=" + std::to_string(selectedFName.uniqueNames) +
                                   " source=" + std::string(hasUObjectHint ? "analysis-constrained" : "candidate"));
 
-        // Class 是一个指针字段，其指向的目标本身就是一个可读的 UObject
-        // 评分候选偏移量时，应同时结合指针的有效性以及通过上述定位到的字段解码目标对象名称的能力
-        int32_t bestClassOffset = -1;
-        int32_t bestClassHits = 0;
-        for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t)); offset <= 0x70; offset += 4)
-        {
-            int32_t hits = 0;
-            for (const auto &[index, object] : samples)
-            {
-                (void)index;
-                const auto address = Add(object, offset);
-                if (!address)
-                    continue;
-                uintptr_t classAddress = 0;
-                if (!memory_.Read(*address, classAddress) || !IsReadablePointer(memory_, classAddress))
-                    continue;
-                const auto classNameAddress = Add(classAddress, bestNameOffset);
-                if (!classNameAddress)
-                    continue;
-                int32_t rawClassName = 0;
-                if (!memory_.Read(*classNameAddress, rawClassName))
-                    continue;
-                rawClassName = binding_.decode.nameIndex(rawClassName, *classNameAddress);
-                if (names.ReadName(rawClassName))
-                    ++hits;
-            }
-            if (hits > bestClassHits)
-            {
-                bestClassHits = hits;
-                bestClassOffset = offset;
-            }
-        }
-        if (!hasUObjectHint && bestClassHits < 3)
-        {
-            report.failures.push_back("UObject::Class did not decode consistently through the validated name store");
-            return false;
-        }
-        schema.uobject.classPointer = hasUObjectHint ? uobjectHint->classPointer : bestClassOffset;
-
+        addKnownField(schema.uobject.name, schema.fname.size);
+        std::vector<int32_t> indexCandidates;
         for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t)); offset <= 0x80; offset += 4)
         {
+            if (overlapsKnownField(offset, static_cast<int32_t>(sizeof(int32_t))))
+                continue;
             bool matches = true;
             for (const auto &[index, object] : samples)
             {
@@ -579,20 +507,130 @@ namespace nextdumper::ue::schema_probe
                     break;
                 }
             }
-            if (matches && schema.uobject.internalIndex < 0)
-            {
-                schema.uobject.internalIndex = offset;
-                break;
-            }
+            if (matches)
+                indexCandidates.push_back(offset);
         }
-        if (hasUObjectHint)
-            schema.uobject.internalIndex = uobjectHint->internalIndex;
-
-        if (schema.uobject.internalIndex < 0)
+        if (indexCandidates.empty())
         {
             report.failures.push_back("UObject::InternalIndex was not resolved");
             return false;
         }
+        if (indexCandidates.size() != 1)
+        {
+            std::string offsets;
+            for (const int32_t offset : indexCandidates)
+            {
+                if (!offsets.empty())
+                    offsets += ",";
+                offsets += std::to_string(offset);
+            }
+            report.ambiguous = true;
+            report.failures.push_back("UObject::InternalIndex has multiple exact store-index candidates; offsets=" + offsets);
+            return false;
+        }
+        schema.uobject.internalIndex = indexCandidates.front();
+        report.evidence.push_back("UObject::InternalIndex exact candidates=" + std::to_string(indexCandidates.size()) +
+                                  " offset=" + std::to_string(schema.uobject.internalIndex));
+        if (hasUObjectHint && uobjectHint->internalIndex != schema.uobject.internalIndex)
+            report.evidence.push_back("UObject::InternalIndex hint disagrees with runtime samples; hint=" +
+                                      std::to_string(uobjectHint->internalIndex) + " runtime=" +
+                                      std::to_string(schema.uobject.internalIndex));
+
+        addKnownField(schema.uobject.internalIndex, static_cast<int32_t>(sizeof(int32_t)));
+        const auto storedObject = [&](uintptr_t object) -> bool
+        {
+            const auto indexAddress = Add(object, schema.uobject.internalIndex);
+            if (!indexAddress)
+                return false;
+            int32_t storedIndex = -1;
+            if (!memory_.Read(*indexAddress, storedIndex) || storedIndex < 0 ||
+                storedIndex >= bootstrap_->objects->Count())
+                return false;
+            return bootstrap_->objects->ReadObject(storedIndex).address == object;
+        };
+        struct ClassCandidate
+        {
+            int32_t offset = -1;
+            size_t validSamples = 0;
+            size_t uniqueClassNames = 0;
+            size_t storeTargets = 0;
+            size_t metaClassTargets = 0;
+        };
+        std::vector<ClassCandidate> classCandidates;
+        for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t)); offset <= 0x70; offset += 4)
+        {
+            if (overlapsKnownField(offset, static_cast<int32_t>(sizeof(uintptr_t))))
+                continue;
+            ClassCandidate candidate;
+            candidate.offset = offset;
+            std::unordered_set<std::string> classNames;
+            for (const auto &[index, object] : samples)
+            {
+                (void)index;
+                const auto address = Add(object, offset);
+                uintptr_t classAddress = 0;
+                if (!address || !memory_.Read(*address, classAddress) || !IsReadablePointer(memory_, classAddress) ||
+                    !storedObject(classAddress))
+                    continue;
+                ++candidate.storeTargets;
+                const auto classNameAddress = Add(classAddress, bestNameOffset);
+                int32_t rawClassName = 0;
+                if (!classNameAddress || !memory_.Read(*classNameAddress, rawClassName))
+                    continue;
+                rawClassName = binding_.decode.nameIndex(rawClassName, *classNameAddress);
+                const auto className = names.ReadName(rawClassName);
+                if (!className || className->empty())
+                    continue;
+                const auto metaClassAddress = Add(classAddress, offset);
+                uintptr_t metaClass = 0;
+                if (!metaClassAddress || !memory_.Read(*metaClassAddress, metaClass) ||
+                    !IsReadablePointer(memory_, metaClass) || !storedObject(metaClass))
+                    continue;
+                const auto metaNameAddress = Add(metaClass, bestNameOffset);
+                int32_t rawMetaName = 0;
+                if (!metaNameAddress || !memory_.Read(*metaNameAddress, rawMetaName))
+                    continue;
+                rawMetaName = binding_.decode.nameIndex(rawMetaName, *metaNameAddress);
+                if (names.ReadName(rawMetaName) != std::optional<std::string>("Class"))
+                    continue;
+                ++candidate.metaClassTargets;
+                ++candidate.validSamples;
+                classNames.insert(*className);
+            }
+            candidate.uniqueClassNames = classNames.size();
+            if (candidate.validSamples >= 5 && candidate.validSamples * 5 >= samples.size() * 4 &&
+                candidate.uniqueClassNames >= 2)
+                classCandidates.push_back(candidate);
+        }
+        if (classCandidates.empty())
+        {
+            report.failures.push_back("UObject::Class has no candidate satisfying object-store and meta-class semantics");
+            return false;
+        }
+        if (classCandidates.size() != 1)
+        {
+            std::string offsets;
+            for (const ClassCandidate &candidate : classCandidates)
+            {
+                if (!offsets.empty())
+                    offsets += ",";
+                offsets += std::to_string(candidate.offset);
+            }
+            report.ambiguous = true;
+            report.failures.push_back("UObject::Class has multiple non-equivalent semantic candidates; offsets=" + offsets);
+            return false;
+        }
+        schema.uobject.classPointer = classCandidates.front().offset;
+        report.evidence.push_back("UObject::Class unique candidate offset=" +
+                                  std::to_string(schema.uobject.classPointer) +
+                                  " valid_samples=" + std::to_string(classCandidates.front().validSamples) +
+                                  " store_targets=" + std::to_string(classCandidates.front().storeTargets) +
+                                  " meta_class_targets=" + std::to_string(classCandidates.front().metaClassTargets) +
+                                  " distinct_class_names=" + std::to_string(classCandidates.front().uniqueClassNames));
+        if (hasUObjectHint && uobjectHint->classPointer != schema.uobject.classPointer)
+            report.evidence.push_back("UObject::Class hint disagrees with runtime samples; hint=" +
+                                      std::to_string(uobjectHint->classPointer) + " runtime=" +
+                                      std::to_string(schema.uobject.classPointer));
 
         if (schema.uobject.classPointer < 0)
         {
