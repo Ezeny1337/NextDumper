@@ -85,10 +85,10 @@ namespace nextdumper::ue
         const uint64_t validationFailuresBefore = memory.Stats().failures;
         const bool associated = resolved && probe.ValidateUObjectSchema(schema, report);
         const uint64_t validationReadFailures = memory.Stats().failures - validationFailuresBefore;
-        const bool requiredReadFailed = session->bootstrap->readFailed || validationReadFailures != 0;
+        const bool requiredReadFailed = session->bootstrap->readFailed || discoveryReadFailures != 0 ||
+                                        validationReadFailures != 0;
         report.addressSpaceChanged = report.addressSpaceChanged || memory.AddressSpaceGeneration() != generation;
-        report.evidenceComplete = report.evidenceComplete && !requiredReadFailed &&
-                                  (resolved || discoveryReadFailures == 0);
+        report.evidenceComplete = report.evidenceComplete && !requiredReadFailed;
         report.probeLimited = report.probeLimited || !report.evidenceComplete;
         report.evidence.push_back("UObject binding evidence bootstrap_read_failed=" +
                                   std::to_string(session->bootstrap->readFailed) +
@@ -96,7 +96,7 @@ namespace nextdumper::ue
                                   " evidence_complete=" + std::to_string(report.evidenceComplete) +
                                   " address_space_changed=" + std::to_string(report.addressSpaceChanged));
         if (requiredReadFailed)
-            report.failures.push_back("UObject binding required evidence contains failed reads");
+            report.failures.push_back("UObject binding discovery or final validation contains failed reads");
         if (report.addressSpaceChanged)
             report.failures.push_back("remote address-space generation changed during binding semantic validation");
         const bool validated = associated && report.evidenceComplete && !report.addressSpaceChanged;
