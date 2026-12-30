@@ -185,34 +185,6 @@ namespace nextdumper::ue::schema_probe
             report.failures.push_back("UObject::Name has no candidate meeting the cross-object name evidence gates");
             return false;
         }
-        if (nameOffsetCandidates.size() != 1)
-        {
-            std::string offsets;
-            for (const NameOffsetCandidate &candidate : nameOffsetCandidates)
-            {
-                if (!offsets.empty())
-                    offsets += ",";
-                offsets += std::to_string(candidate.offset);
-            }
-            report.ambiguous = true;
-            report.failures.push_back("UObject::Name has multiple non-equivalent candidates; offsets=" + offsets);
-            return false;
-        }
-        const NameOffsetCandidate &selectedNameOffset = nameOffsetCandidates.front();
-        const int32_t bestNameOffset = selectedNameOffset.offset;
-        report.evidence.push_back("UObject::Name unique candidate offset=" + std::to_string(bestNameOffset) +
-                                  " eligible_candidates=" + std::to_string(nameOffsetCandidates.size()) +
-                                  " hits=" + std::to_string(selectedNameOffset.hits) +
-                                  " unique_names=" + std::to_string(selectedNameOffset.uniqueHits) +
-                                  " known_names=" + std::to_string(selectedNameOffset.knownHits));
-        for (const std::string &sample : selectedNameOffset.samples)
-            report.evidence.push_back("UObject::Name sample: " + sample);
-        schema.uobject.name = bestNameOffset;
-        report.evidence.push_back("UObject::Name offset=" + std::to_string(bestNameOffset) +
-                                  " valid_names=" + std::to_string(selectedNameOffset.hits) +
-                                  " unique_names=" + std::to_string(selectedNameOffset.uniqueHits) +
-                                  " known_names=" + std::to_string(selectedNameOffset.knownHits));
-
         struct FNameLayoutCandidate
         {
             int32_t size = 0;
@@ -254,7 +226,12 @@ namespace nextdumper::ue::schema_probe
                 return GetFNamePhysicalLayout(Schema());
             }
         };
-        std::vector<FNameLayoutCandidate> fnameCandidates;
+        struct NameFNameCandidate
+        {
+            NameOffsetCandidate name;
+            FNameLayoutCandidate fname;
+        };
+        std::vector<NameFNameCandidate> nameFNameCandidates;
         const std::array<FNameLayoutCandidate, 5> layoutSeeds = {
             FNameLayoutCandidate{0x8, false, false, FNameDisplayLayout::None},
             FNameLayoutCandidate{0xC, true, false, FNameDisplayLayout::BeforeNumber},
@@ -319,145 +296,146 @@ namespace nextdumper::ue::schema_probe
             return candidate.displayConsistentHits > 0 && candidate.displayMismatchHits == 0 &&
                    candidate.displayNoneHits == 0;
         };
-        for (FNameLayoutCandidate candidate : layoutSeeds)
+        for (const NameOffsetCandidate &nameCandidate : nameOffsetCandidates)
         {
-            // FName 的物理布局只由其自身字段的证据决定；Outer 搜索依赖最终 FName 宽度，须在选定后执行
-            const FNameSchema candidateSchema = candidate.Schema();
-            EngineFeatures candidateFeatures{};
-            candidateFeatures.casePreservingName = candidate.casePreserving;
-            candidateFeatures.outlineNumberName = candidate.outlineNumber;
-            candidateFeatures.fnameDisplayLayout = candidate.displayLayout;
-            if (!IsValidFNameLayout(candidateSchema, candidateFeatures))
-                continue;
-            const NameStoreReader candidateNames(memory_, binding_.nameRoot.address, binding_.names,
-                                                 binding_.decode, candidateSchema, candidateFeatures,
-                                                 candidate.outlineNumber);
-            std::unordered_set<std::string> candidateNamesSeen;
-            for (const auto &[index, object] : samples)
+            for (FNameLayoutCandidate candidate : layoutSeeds)
             {
-                (void)index;
-                const auto address = Add(object, schema.uobject.name);
-                if (!address)
+                const FNameSchema candidateSchema = candidate.Schema();
+                EngineFeatures candidateFeatures{};
+                candidateFeatures.casePreservingName = candidate.casePreserving;
+                candidateFeatures.outlineNumberName = candidate.outlineNumber;
+                candidateFeatures.fnameDisplayLayout = candidate.displayLayout;
+                if (!IsValidFNameLayout(candidateSchema, candidateFeatures))
                     continue;
-
-                int32_t rawComparisonIndex = 0;
-                if (!memory_.Read(*address, rawComparisonIndex))
-                    continue;
-                rawComparisonIndex = binding_.decode.nameIndex(rawComparisonIndex, *address);
-                const auto comparisonName = candidateNames.ReadName(rawComparisonIndex);
-                std::optional<uint32_t> comparisonNumber;
-                if (candidate.outlineNumber)
-                    comparisonNumber = candidateNames.ReadOutlinedNumber(rawComparisonIndex);
-                if (comparisonNumber)
-                    ++candidate.outlinedNumberHits;
-                if (comparisonName && !comparisonName->empty())
+                const NameStoreReader candidateNames(memory_, binding_.nameRoot.address, binding_.names,
+                                                     binding_.decode, candidateSchema, candidateFeatures,
+                                                     candidate.outlineNumber);
+                std::unordered_set<std::string> candidateNamesSeen;
+                for (const auto &[index, object] : samples)
                 {
-                    ++candidate.comparisonHits;
-                    if (rawComparisonIndex == index)
-                        ++candidate.nameIndexAliasHits;
-                    candidateNamesSeen.insert(*comparisonName);
-                }
-
-                if (candidateSchema.displayIndex >= 0)
-                {
-                    const auto displayAddress = Add(*address, candidateSchema.displayIndex);
-                    int32_t rawDisplayIndex = 0;
-                    if (displayAddress && memory_.Read(*displayAddress, rawDisplayIndex))
+                    const auto address = Add(object, nameCandidate.offset);
+                    int32_t rawComparisonIndex = 0;
+                    if (!address || !memory_.Read(*address, rawComparisonIndex))
+                        continue;
+                    rawComparisonIndex = binding_.decode.nameIndex(rawComparisonIndex, *address);
+                    const auto comparisonName = candidateNames.ReadName(rawComparisonIndex);
+                    std::optional<uint32_t> comparisonNumber;
+                    if (candidate.outlineNumber)
+                        comparisonNumber = candidateNames.ReadOutlinedNumber(rawComparisonIndex);
+                    if (comparisonNumber)
+                        ++candidate.outlinedNumberHits;
+                    if (comparisonName && !comparisonName->empty())
                     {
-                        rawDisplayIndex = binding_.decode.nameIndex(rawDisplayIndex, *displayAddress);
-                        const auto displayName = candidateNames.ReadName(rawDisplayIndex);
-                        std::optional<uint32_t> displayNumber;
-                        if (candidate.outlineNumber)
-                            displayNumber = candidateNames.ReadOutlinedNumber(rawDisplayIndex);
-                        if (comparisonNumber && displayNumber && *comparisonNumber == *displayNumber)
-                            ++candidate.matchingOutlinedDisplayNumbers;
-                        if (displayName && !displayName->empty())
+                        ++candidate.comparisonHits;
+                        if (rawComparisonIndex == index)
+                            ++candidate.nameIndexAliasHits;
+                        candidateNamesSeen.insert(*comparisonName);
+                    }
+
+                    if (candidateSchema.displayIndex >= 0)
+                    {
+                        const auto displayAddress = Add(*address, candidateSchema.displayIndex);
+                        int32_t rawDisplayIndex = 0;
+                        if (displayAddress && memory_.Read(*displayAddress, rawDisplayIndex))
                         {
-                            ++candidate.displayHits;
-                            if (comparisonName && asciiEqualIgnoreCase(*displayName, *comparisonName))
-                                ++candidate.displayConsistentHits;
-                            else if (comparisonName &&
-                                     (!std::all_of(displayName->begin(), displayName->end(),
-                                                   [](unsigned char value)
-                                                   { return value < 0x80; }) ||
-                                      !std::all_of(comparisonName->begin(), comparisonName->end(),
-                                                   [](unsigned char value)
-                                                   { return value < 0x80; })))
-                                ++candidate.displayUnicodeUnresolved;
-                            else if (asciiEqualIgnoreCase(*displayName, "None"))
-                                ++candidate.displayNoneHits;
-                            else
-                                ++candidate.displayMismatchHits;
+                            rawDisplayIndex = binding_.decode.nameIndex(rawDisplayIndex, *displayAddress);
+                            const auto displayName = candidateNames.ReadName(rawDisplayIndex);
+                            std::optional<uint32_t> displayNumber;
+                            if (candidate.outlineNumber)
+                                displayNumber = candidateNames.ReadOutlinedNumber(rawDisplayIndex);
+                            if (comparisonNumber && displayNumber && *comparisonNumber == *displayNumber)
+                                ++candidate.matchingOutlinedDisplayNumbers;
+                            if (displayName && !displayName->empty())
+                            {
+                                ++candidate.displayHits;
+                                if (comparisonName && asciiEqualIgnoreCase(*displayName, *comparisonName))
+                                    ++candidate.displayConsistentHits;
+                                else if (comparisonName &&
+                                         (!std::all_of(displayName->begin(), displayName->end(),
+                                                       [](unsigned char value)
+                                                       { return value < 0x80; }) ||
+                                          !std::all_of(comparisonName->begin(), comparisonName->end(),
+                                                       [](unsigned char value)
+                                                       { return value < 0x80; })))
+                                    ++candidate.displayUnicodeUnresolved;
+                                else if (asciiEqualIgnoreCase(*displayName, "None"))
+                                    ++candidate.displayNoneHits;
+                                else
+                                    ++candidate.displayMismatchHits;
+                            }
+                        }
+                    }
+
+                    if (candidateSchema.number >= 0)
+                    {
+                        const auto numberAddress = Add(*address, candidateSchema.number);
+                        uint32_t number = 0;
+                        if (numberAddress && memory_.Read(*numberAddress, number))
+                        {
+                            ++candidate.numberReadable;
+                            candidate.nonZeroNumberHits += number != 0;
+                            candidate.numberIndexHits += number == static_cast<uint32_t>(index);
                         }
                     }
                 }
+                candidate.uniqueNames = static_cast<int32_t>(candidateNamesSeen.size());
+                if ((candidate.casePreserving && !hasPositiveDisplayEvidence(candidate)) ||
+                    candidate.numberIndexHits * 2 > static_cast<int32_t>(samples.size()) ||
+                    (candidate.comparisonHits >= 8 && candidate.nameIndexAliasHits * 10 >= candidate.comparisonHits * 9) ||
+                    (candidate.outlineNumber && candidate.outlinedNumberHits < 2) ||
+                    candidate.comparisonHits < 8 || candidate.uniqueNames < 8)
+                    continue;
 
-                if (candidateSchema.number >= 0)
-                {
-                    const auto numberAddress = Add(*address, candidateSchema.number);
-                    uint32_t number = 0;
-                    if (numberAddress && memory_.Read(*numberAddress, number))
-                    {
-                        ++candidate.numberReadable;
-                        if (number != 0)
-                            ++candidate.nonZeroNumberHits;
-                        if (number == static_cast<uint32_t>(index))
-                            ++candidate.numberIndexHits;
-                    }
-                }
+                const bool duplicate = std::any_of(nameFNameCandidates.begin(), nameFNameCandidates.end(),
+                                                   [&](const NameFNameCandidate &existing)
+                                                   {
+                                                       return existing.name.offset == nameCandidate.offset &&
+                                                              existing.fname.PhysicalLayout() == candidate.PhysicalLayout() &&
+                                                              existing.fname.casePreserving == candidate.casePreserving &&
+                                                              existing.fname.outlineNumber == candidate.outlineNumber &&
+                                                              existing.fname.displayLayout == candidate.displayLayout;
+                                                   });
+                if (!duplicate)
+                    nameFNameCandidates.push_back({nameCandidate, candidate});
             }
-            candidate.uniqueNames = static_cast<int32_t>(candidateNamesSeen.size());
-            // case-preserving 候选必须从 display 字段得到与 comparison 名称一致的正向证据
-            // 非空即命中的计数不能用于证明布局，否则 Number 等零值字段解出的 None 会成为假阳性
-            if (candidate.casePreserving && !hasPositiveDisplayEvidence(candidate))
-                continue;
-            if (candidate.numberIndexHits * 2 > static_cast<int32_t>(samples.size()))
-                continue;
-            if (candidate.comparisonHits >= 8 && candidate.nameIndexAliasHits * 10 >= candidate.comparisonHits * 9)
+        }
+        if (nameFNameCandidates.empty())
+        {
+            report.failures.push_back("UObject::Name and FName physical candidates have no combined semantic solution; name_offsets=" +
+                                      std::to_string(nameOffsetCandidates.size()) +
+                                      " fname_layout_seeds=" + std::to_string(layoutSeeds.size()));
+            return false;
+        }
+        if (nameFNameCandidates.size() != 1)
+        {
+            std::string candidates;
+            for (const NameFNameCandidate &candidate : nameFNameCandidates)
             {
-                report.evidence.push_back("UObject::Name candidate rejected; name_index_matches_internal_index=" +
-                                          std::to_string(candidate.nameIndexAliasHits) +
-                                          " comparison_hits=" + std::to_string(candidate.comparisonHits));
-                continue;
+                if (!candidates.empty())
+                    candidates += ",";
+                candidates += std::to_string(candidate.name.offset) + "/" +
+                              std::to_string(candidate.fname.size) + "/" +
+                              std::to_string(candidate.fname.casePreserving) + "/" +
+                              std::to_string(candidate.fname.outlineNumber) + "/" +
+                              std::to_string(static_cast<int>(candidate.fname.displayLayout));
             }
-            if (candidate.outlineNumber && candidate.outlinedNumberHits < 2)
-                continue;
-            if (candidate.comparisonHits < 8 || candidate.uniqueNames < 8)
-                continue;
-            fnameCandidates.push_back(candidate);
-        }
-        if (fnameCandidates.empty())
-        {
-            report.failures.push_back("FName layout candidates did not decode through the name store; seeds=" +
-                                      std::to_string(layoutSeeds.size()) +
-                                      " name_offset=" + std::to_string(schema.uobject.name) +
-                                      " uobject_hint=" + std::to_string(hasUObjectHint));
-            return false;
-        }
-        std::vector<FNameLayoutCandidate> uniqueFNameCandidates;
-        for (const FNameLayoutCandidate &candidate : fnameCandidates)
-        {
-            const auto existing = std::find_if(uniqueFNameCandidates.begin(), uniqueFNameCandidates.end(),
-                                               [&](const FNameLayoutCandidate &other)
-                                               {
-                                                   return candidate.PhysicalLayout() == other.PhysicalLayout() &&
-                                                          candidate.casePreserving == other.casePreserving &&
-                                                          candidate.outlineNumber == other.outlineNumber &&
-                                                          candidate.displayLayout == other.displayLayout;
-                                               });
-            if (existing == uniqueFNameCandidates.end())
-                uniqueFNameCandidates.push_back(candidate);
-        }
-        fnameCandidates = std::move(uniqueFNameCandidates);
-        if (fnameCandidates.size() != 1)
-        {
             report.ambiguous = true;
-            report.failures.push_back("FName layout candidates are ambiguous after semantic gates; distinct_physical_layouts=" +
-                                      std::to_string(fnameCandidates.size()));
+            report.failures.push_back("UObject::Name/FName physical candidate tuple is ambiguous; candidates=" + candidates);
             return false;
         }
-        const FNameLayoutCandidate &selectedFNameCandidate = fnameCandidates.front();
-        const FNameLayoutCandidate selectedFName = selectedFNameCandidate;
+        const NameFNameCandidate &selectedNameFName = nameFNameCandidates.front();
+        const NameOffsetCandidate &selectedNameOffset = selectedNameFName.name;
+        const int32_t bestNameOffset = selectedNameOffset.offset;
+        const FNameLayoutCandidate selectedFName = selectedNameFName.fname;
+        schema.uobject.name = bestNameOffset;
+        report.evidence.push_back("resolved unique UObject::Name/FName tuple; name_offset=" +
+                                  std::to_string(bestNameOffset) + " candidates=" +
+                                  std::to_string(nameFNameCandidates.size()) +
+                                  " name_hits=" + std::to_string(selectedNameOffset.hits) +
+                                  " unique_names=" + std::to_string(selectedNameOffset.uniqueHits) +
+                                  " name_known_hits=" + std::to_string(selectedNameOffset.knownHits));
+        for (const std::string &sample : selectedNameOffset.samples)
+            report.evidence.push_back("UObject::Name sample: " + sample);
         schema.features.casePreservingName = selectedFName.casePreserving;
         schema.features.outlineNumberName = selectedFName.outlineNumber;
         schema.features.fnameDisplayLayout = selectedFName.displayLayout;
@@ -516,41 +494,9 @@ namespace nextdumper::ue::schema_probe
             report.failures.push_back("UObject::InternalIndex was not resolved");
             return false;
         }
-        if (indexCandidates.size() != 1)
-        {
-            std::string offsets;
-            for (const int32_t offset : indexCandidates)
-            {
-                if (!offsets.empty())
-                    offsets += ",";
-                offsets += std::to_string(offset);
-            }
-            report.ambiguous = true;
-            report.failures.push_back("UObject::InternalIndex has multiple exact store-index candidates; offsets=" + offsets);
-            return false;
-        }
-        schema.uobject.internalIndex = indexCandidates.front();
-        report.evidence.push_back("UObject::InternalIndex exact candidates=" + std::to_string(indexCandidates.size()) +
-                                  " offset=" + std::to_string(schema.uobject.internalIndex));
-        if (hasUObjectHint && uobjectHint->internalIndex != schema.uobject.internalIndex)
-            report.evidence.push_back("UObject::InternalIndex hint disagrees with runtime samples; hint=" +
-                                      std::to_string(uobjectHint->internalIndex) + " runtime=" +
-                                      std::to_string(schema.uobject.internalIndex));
-
-        addKnownField(schema.uobject.internalIndex, static_cast<int32_t>(sizeof(int32_t)));
-        const auto storedObject = [&](uintptr_t object) -> bool
-        {
-            const auto indexAddress = Add(object, schema.uobject.internalIndex);
-            if (!indexAddress)
-                return false;
-            int32_t storedIndex = -1;
-            if (!memory_.Read(*indexAddress, storedIndex) || storedIndex < 0 ||
-                storedIndex >= bootstrap_->objects->Count())
-                return false;
-            return bootstrap_->objects->ReadObject(storedIndex).address == object;
-        };
         struct ClassCandidate
         {
+            int32_t indexOffset = -1;
             int32_t offset = -1;
             size_t validSamples = 0;
             size_t uniqueClassNames = 0;
@@ -558,61 +504,75 @@ namespace nextdumper::ue::schema_probe
             size_t metaClassTargets = 0;
         };
         std::vector<ClassCandidate> classCandidates;
-        for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t)); offset <= 0x70; offset += 4)
+        for (const int32_t indexOffset : indexCandidates)
         {
-            if (overlapsKnownField(offset, static_cast<int32_t>(sizeof(uintptr_t))))
-                continue;
-            ClassCandidate candidate;
-            candidate.offset = offset;
-            std::unordered_set<std::string> classNames;
-            for (const auto &[index, object] : samples)
+            const auto storedObject = [&](uintptr_t object) -> bool
             {
-                (void)index;
-                const auto address = Add(object, offset);
-                uintptr_t rawClassAddress = 0;
-                if (!address || !memory_.Read(*address, rawClassAddress))
+                const auto indexAddress = Add(object, indexOffset);
+                if (!indexAddress)
+                    return false;
+                int32_t storedIndex = -1;
+                if (!memory_.Read(*indexAddress, storedIndex) || storedIndex < 0 ||
+                    storedIndex >= bootstrap_->objects->Count())
+                    return false;
+                return bootstrap_->objects->ReadObject(storedIndex).address == object;
+            };
+            for (int32_t offset = static_cast<int32_t>(sizeof(uintptr_t)); offset <= 0x70; offset += 4)
+            {
+                if (overlapsKnownField(offset, static_cast<int32_t>(sizeof(uintptr_t))) ||
+                    (offset < indexOffset + static_cast<int32_t>(sizeof(int32_t)) &&
+                     indexOffset < offset + static_cast<int32_t>(sizeof(uintptr_t))))
                     continue;
-                const uintptr_t classAddress = binding_.decode.objectClass(rawClassAddress, *address);
-                if (!IsReadablePointer(memory_, classAddress))
-                    continue;
-                const auto classNameAddress = Add(classAddress, bestNameOffset);
-                int32_t rawClassName = 0;
-                if (!classNameAddress || !memory_.Read(*classNameAddress, rawClassName))
-                    continue;
-                rawClassName = binding_.decode.nameIndex(rawClassName, *classNameAddress);
-                const auto className = names.ReadName(rawClassName);
-                if (!className || className->empty())
-                    continue;
-                if (!storedObject(classAddress))
-                    continue;
-                ++candidate.storeTargets;
-                const auto metaClassAddress = Add(classAddress, offset);
-                uintptr_t rawMetaClass = 0;
-                if (!metaClassAddress || !memory_.Read(*metaClassAddress, rawMetaClass))
-                    continue;
-                const uintptr_t metaClass = binding_.decode.objectClass(rawMetaClass, *metaClassAddress);
-                if (!IsReadablePointer(memory_, metaClass) ||
-                    !storedObject(metaClass))
-                    continue;
-                const auto metaNameAddress = Add(metaClass, bestNameOffset);
-                int32_t rawMetaName = 0;
-                if (!metaNameAddress || !memory_.Read(*metaNameAddress, rawMetaName))
-                    continue;
-                rawMetaName = binding_.decode.nameIndex(rawMetaName, *metaNameAddress);
-                if (names.ReadName(rawMetaName) != std::optional<std::string>("Class"))
-                    continue;
-                ++candidate.metaClassTargets;
-                ++candidate.validSamples;
-                classNames.insert(*className);
+                ClassCandidate candidate;
+                candidate.indexOffset = indexOffset;
+                candidate.offset = offset;
+                std::unordered_set<std::string> classNames;
+                for (const auto &[index, object] : samples)
+                {
+                    (void)index;
+                    const auto address = Add(object, offset);
+                    uintptr_t rawClassAddress = 0;
+                    if (!address || !memory_.Read(*address, rawClassAddress))
+                        continue;
+                    const uintptr_t classAddress = binding_.decode.objectClass(rawClassAddress, *address);
+                    if (!IsReadablePointer(memory_, classAddress))
+                        continue;
+                    const auto classNameAddress = Add(classAddress, bestNameOffset);
+                    int32_t rawClassName = 0;
+                    if (!classNameAddress || !memory_.Read(*classNameAddress, rawClassName))
+                        continue;
+                    rawClassName = binding_.decode.nameIndex(rawClassName, *classNameAddress);
+                    const auto className = names.ReadName(rawClassName);
+                    if (!className || className->empty() || !storedObject(classAddress))
+                        continue;
+                    ++candidate.storeTargets;
+                    const auto metaClassAddress = Add(classAddress, offset);
+                    uintptr_t rawMetaClass = 0;
+                    if (!metaClassAddress || !memory_.Read(*metaClassAddress, rawMetaClass))
+                        continue;
+                    const uintptr_t metaClass = binding_.decode.objectClass(rawMetaClass, *metaClassAddress);
+                    if (!IsReadablePointer(memory_, metaClass) || !storedObject(metaClass))
+                        continue;
+                    const auto metaNameAddress = Add(metaClass, bestNameOffset);
+                    int32_t rawMetaName = 0;
+                    if (!metaNameAddress || !memory_.Read(*metaNameAddress, rawMetaName))
+                        continue;
+                    rawMetaName = binding_.decode.nameIndex(rawMetaName, *metaNameAddress);
+                    if (names.ReadName(rawMetaName) != std::optional<std::string>("Class"))
+                        continue;
+                    ++candidate.metaClassTargets;
+                    ++candidate.validSamples;
+                    classNames.insert(*className);
+                }
+                candidate.uniqueClassNames = classNames.size();
+                if (candidate.validSamples >= 5 && candidate.validSamples * 5 >= samples.size() * 4 &&
+                    candidate.uniqueClassNames >= 2)
+                    classCandidates.push_back(candidate);
             }
-            candidate.uniqueClassNames = classNames.size();
-            if (candidate.validSamples >= 5 && candidate.validSamples * 5 >= samples.size() * 4 &&
-                candidate.uniqueClassNames >= 2)
-                classCandidates.push_back(candidate);
         }
         if (classCandidates.empty())
         {
-            report.failures.push_back("UObject::Class has no candidate satisfying object-store and meta-class semantics");
+            report.failures.push_back("UObject::InternalIndex/Class candidate pairs have no object-store and meta-class solution");
             return false;
         }
         if (classCandidates.size() != 1)
@@ -622,19 +582,26 @@ namespace nextdumper::ue::schema_probe
             {
                 if (!offsets.empty())
                     offsets += ",";
-                offsets += std::to_string(candidate.offset);
+                offsets += std::to_string(candidate.indexOffset) + "/" + std::to_string(candidate.offset);
             }
             report.ambiguous = true;
-            report.failures.push_back("UObject::Class has multiple non-equivalent semantic candidates; offsets=" + offsets);
+            report.failures.push_back("UObject::InternalIndex/Class joint candidates are ambiguous; index/class offsets=" + offsets);
             return false;
         }
+        schema.uobject.internalIndex = classCandidates.front().indexOffset;
         schema.uobject.classPointer = classCandidates.front().offset;
-        report.evidence.push_back("UObject::Class unique candidate offset=" +
+        addKnownField(schema.uobject.internalIndex, static_cast<int32_t>(sizeof(int32_t)));
+        report.evidence.push_back("UObject::InternalIndex/Class unique joint candidate index_offset=" +
+                                  std::to_string(schema.uobject.internalIndex) + " class_offset=" +
                                   std::to_string(schema.uobject.classPointer) +
                                   " valid_samples=" + std::to_string(classCandidates.front().validSamples) +
                                   " store_targets=" + std::to_string(classCandidates.front().storeTargets) +
                                   " meta_class_targets=" + std::to_string(classCandidates.front().metaClassTargets) +
                                   " distinct_class_names=" + std::to_string(classCandidates.front().uniqueClassNames));
+        if (hasUObjectHint && uobjectHint->internalIndex != schema.uobject.internalIndex)
+            report.evidence.push_back("UObject::InternalIndex hint disagrees with runtime joint candidates; hint=" +
+                                      std::to_string(uobjectHint->internalIndex) + " runtime=" +
+                                      std::to_string(schema.uobject.internalIndex));
         if (hasUObjectHint && uobjectHint->classPointer != schema.uobject.classPointer)
             report.evidence.push_back("UObject::Class hint disagrees with runtime samples; hint=" +
                                       std::to_string(uobjectHint->classPointer) + " runtime=" +
@@ -646,16 +613,14 @@ namespace nextdumper::ue::schema_probe
             return false;
         }
 
+        addKnownField(schema.uobject.classPointer, static_cast<int32_t>(sizeof(uintptr_t)));
         {
             // 枚举对象头窗口内的全部指针槽位
             // Outer 可能位于 Name 之前，位置不能由 Name 的宽度推出
-            const int32_t nameEnd = schema.uobject.name + schema.fname.size;
             std::vector<int32_t> sourceOuterOffsets;
             for (int32_t offset = pointerSize; offset <= 0x80; offset += pointerSize)
             {
-                if (offset == schema.uobject.classPointer)
-                    continue;
-                if (offset < nameEnd && schema.uobject.name < offset + pointerSize)
+                if (overlapsKnownField(offset, pointerSize))
                     continue;
                 sourceOuterOffsets.push_back(offset);
             }
@@ -934,6 +899,10 @@ namespace nextdumper::ue::schema_probe
                 return false;
             }
             selectedFlagsOffset = consistentCandidates.front().offset;
+            report.evidence.push_back("UObject::Flags unique candidate offset=" +
+                                      std::to_string(selectedFlagsOffset) +
+                                      " hits=" + std::to_string(consistentCandidates.front().hits) +
+                                      " tested=" + std::to_string(consistentCandidates.front().tested));
         }
         schema.uobject.flags = selectedFlagsOffset;
 
@@ -1006,6 +975,12 @@ namespace nextdumper::ue::schema_probe
         const auto inStore = [&](uintptr_t address)
         {
             const auto index = model.InternalIndex(address);
+            return index && *index >= 0 && *index < bootstrap_->objects->Count() &&
+                   bootstrap_->objects->ReadObject(*index).address == address;
+        };
+        const auto freshInStore = [&](uintptr_t address)
+        {
+            const auto index = model.InternalIndex(address, true);
             return index && *index >= 0 && *index < bootstrap_->objects->Count() &&
                    bootstrap_->objects->ReadObject(*index).address == address;
         };
@@ -1123,6 +1098,39 @@ namespace nextdumper::ue::schema_probe
             {
                 report.evidenceComplete = false;
                 report.failures.push_back("UObject final fresh validation found a changed or unreadable selected field");
+                return false;
+            }
+            if (!freshInStore(*cls) || (*outer && !freshInStore(*outer)))
+            {
+                report.evidenceComplete = false;
+                report.failures.push_back("UObject final fresh validation found a class or outer outside the current object store");
+                return false;
+            }
+            if (*outer)
+            {
+                const auto freshOuterClass = model.Class(*outer, true);
+                if (!freshOuterClass || !freshInStore(*freshOuterClass))
+                {
+                    report.evidenceComplete = false;
+                    report.failures.push_back("UObject final fresh validation found an outer with an invalid class target");
+                    return false;
+                }
+            }
+            const auto freshMetaClass = model.Class(*cls, true);
+            const auto freshMetaNameAddress = freshMetaClass ? Add(*freshMetaClass, schema.uobject.name) : std::nullopt;
+            int32_t rawFreshMetaName = 0;
+            if (!freshMetaClass || !freshInStore(*freshMetaClass) || !freshMetaNameAddress ||
+                !memory_.ReadFreshBytes(*freshMetaNameAddress, &rawFreshMetaName, sizeof(rawFreshMetaName)).Ok())
+            {
+                report.evidenceComplete = false;
+                report.failures.push_back("UObject final fresh validation could not confirm the class metaclass");
+                return false;
+            }
+            rawFreshMetaName = binding_.decode.nameIndex(rawFreshMetaName, *freshMetaNameAddress);
+            if (model.Names().ReadName(rawFreshMetaName) != std::optional<std::string>("Class"))
+            {
+                report.evidenceComplete = false;
+                report.failures.push_back("UObject final fresh validation metaclass name changed");
                 return false;
             }
             ++freshRevalidated;
