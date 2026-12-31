@@ -113,6 +113,10 @@ namespace nextdumper::ue
         bool budgetExhausted = false;
         bool ambiguous = false;
         size_t rejectedCandidates = 0;
+        // UObject 搜索显式区分已被语义否定的读取与仍可能成立的未决候选
+        bool candidateReadsClassified = false;
+        size_t unresolvedReadCandidates = 0;
+        bool requiredReadFailed = false;
         int32_t layoutScore = 0;
         int32_t versionEvidenceScore = 0;
         std::string profileId;

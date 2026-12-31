@@ -1,4 +1,5 @@
 #include "ProbeContext.hpp"
+#include "UObjectOuterValidation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,44 @@ namespace nextdumper::ue::schema_probe
             const auto converted = std::to_chars(buffer.data() + 2, buffer.data() + buffer.size(), value, 16);
             return converted.ec == std::errc{} ? std::string(buffer.data(), converted.ptr) : std::string("0x0");
         }
+
+        // 记录失败影响了几个样本，失败操作数不能直接当作候选尚可命中的对象数
+        class CandidateReadSample
+        {
+        public:
+            CandidateReadSample(const IMemorySource &memory, size_t &unknownSamples)
+                : memory_(memory), unknownSamples_(unknownSamples), failuresBefore_(memory.Stats().failures) {}
+            ~CandidateReadSample()
+            {
+                unknownSamples_ += memory_.Stats().failures != failuresBefore_;
+            }
+
+        private:
+            const IMemorySource &memory_;
+            size_t &unknownSamples_;
+            uint64_t failuresBefore_;
+        };
+
+        class RequiredUObjectReads
+        {
+        public:
+            RequiredUObjectReads(const IMemorySource &memory, SchemaResolutionReport &report)
+                : memory_(memory), report_(report), failuresBefore_(memory.Stats().failures) {}
+            ~RequiredUObjectReads()
+            {
+                if (memory_.Stats().failures != failuresBefore_)
+                {
+                    report_.requiredReadFailed = true;
+                    report_.evidenceComplete = false;
+                    report_.failures.push_back("selected UObject layout required recheck contains failed reads");
+                }
+            }
+
+        private:
+            const IMemorySource &memory_;
+            SchemaResolutionReport &report_;
+            uint64_t failuresBefore_;
+        };
 
         class FreshMemorySource final : public IMemorySource
         {
@@ -112,6 +151,7 @@ namespace nextdumper::ue::schema_probe
 
     bool SchemaProbeContext::ResolveUObjectSchema(EngineSchema &schema, SchemaResolutionReport &report) const
     {
+        report.candidateReadsClassified = true;
         // 前两个具有不同 InternalIndex 值的存活对象提供了一个保守的 bootstrap 基准
         // 具体的 class/name/outer 语义将在后续进行验证，本阶段绝不接受单个偶然碰巧相等的整数
         if (!bootstrap_ || !bootstrap_->IsValid())
@@ -161,6 +201,7 @@ namespace nextdumper::ue::schema_probe
             int32_t knownHits = 0;
             int32_t uniqueHits = 0;
             int32_t indexAliasHits = 0;
+            size_t unknownSamples = 0;
             std::vector<std::string> samples;
         };
         std::vector<NameOffsetCandidate> nameOffsetCandidates;
@@ -172,10 +213,12 @@ namespace nextdumper::ue::schema_probe
             int32_t hits = 0;
             int32_t knownHits = 0;
             int32_t indexAliasHits = 0;
+            size_t unknownSamples = 0;
             std::unordered_set<std::string> uniqueNames;
             std::vector<std::string> candidateSamples;
             for (const auto &[index, object] : samples)
             {
+                CandidateReadSample readSample(memory_, unknownSamples);
                 int32_t rawNameIndex = 0;
                 const auto address = Add(object, offset);
                 if (!address || !memory_.Read(*address, rawNameIndex))
@@ -216,17 +259,21 @@ namespace nextdumper::ue::schema_probe
                                           " unique_names=" + std::to_string(uniqueHits) +
                                           " known_names=" + std::to_string(knownHits) +
                                           " index_aliases=" + std::to_string(indexAliasHits) +
+                                          " unreadable_samples=" + std::to_string(unknownSamples) +
                                           " diagnostic_score=" + std::to_string(candidateScore));
             }
-            if (hits >= 8 && indexAliasHits * 10 >= hits * 9)
+            const size_t possibleHits = std::min(samples.size(), static_cast<size_t>(hits) + unknownSamples);
+            if (possibleHits >= 8 && static_cast<size_t>(indexAliasHits) * 10 >= possibleHits * 9)
             {
                 report.evidence.push_back("UObject::Name candidate rejected; index aliases dominate offset=" +
                                           std::to_string(offset) + " aliases=" + std::to_string(indexAliasHits) +
                                           " valid_names=" + std::to_string(hits));
                 continue;
             }
-            if (hits >= 8 && knownHits >= 1 && uniqueHits >= 8)
-                nameOffsetCandidates.push_back({offset, hits, knownHits, uniqueHits, indexAliasHits, candidateSamples});
+            if (possibleHits >= 8 && static_cast<size_t>(knownHits) + unknownSamples >= 1 &&
+                static_cast<size_t>(uniqueHits) + unknownSamples >= 8)
+                nameOffsetCandidates.push_back({offset, hits, knownHits, uniqueHits, indexAliasHits,
+                                                unknownSamples, candidateSamples});
         }
         if (nameOffsetCandidates.empty())
         {
@@ -240,6 +287,9 @@ namespace nextdumper::ue::schema_probe
             bool outlineNumber = false;
             FNameDisplayLayout displayLayout = FNameDisplayLayout::None;
             int32_t comparisonHits = 0;
+            size_t comparisonUnknown = 0;
+            size_t unknownSamples = 0;
+            int32_t knownNameHits = 0;
             int32_t nameIndexAliasHits = 0;
             int32_t displayHits = 0;
             int32_t displayConsistentHits = 0;
@@ -341,6 +391,8 @@ namespace nextdumper::ue::schema_probe
             size_t jointNonDefaultFlagged = 0;
             size_t jointExactBootstrapFlags = 0;
             bool jointFlagsValid = false;
+            bool prefixReadUnknown = false;
+            std::string outerRelation;
             std::vector<std::string> jointClassNameExamples;
             std::vector<OuterSampleTrace> outerSampleTrace;
             std::vector<JointSampleTrace> jointSampleTrace;
@@ -427,6 +479,7 @@ namespace nextdumper::ue::schema_probe
                    " outer_nulls=" + std::to_string(candidate.outerNulls) +
                    " outer_store=" + std::to_string(candidate.outerStoreMatches) +
                    " outer_class_store=" + std::to_string(candidate.outerClassMatches) +
+                   " outer_relation={" + candidate.outerRelation + "}" +
                    " flags=" + std::to_string(candidate.flags) +
                    " flags_hits=" + std::to_string(candidate.flagMatches) +
                    " flags_tested=" + std::to_string(candidate.flagsTested) +
@@ -514,7 +567,15 @@ namespace nextdumper::ue::schema_probe
         const size_t minimumAssociatedSamples = std::max<size_t>(5, (samples.size() * 4 + 4) / 5);
         constexpr size_t kMaxJointCandidateChecks = 262144;
         size_t jointCandidateChecks = 0;
-        const uint64_t jointSearchFailuresBefore = memory_.Stats().failures;
+        size_t unresolvedReadCandidates = 0;
+        const auto unresolvedCandidate = [&](std::string_view stage, int32_t offset, size_t observed, size_t unknown)
+        {
+            ++unresolvedReadCandidates;
+            report.evidence.push_back("UObject candidate remains unresolved after failed reads; stage=" +
+                                      std::string(stage) + " offset=" + std::to_string(offset) +
+                                      " observed=" + std::to_string(observed) +
+                                      " unreadable_samples=" + std::to_string(unknown));
+        };
         size_t semanticNameFNameCandidates = 0;
         size_t indexCandidateOffsets = 0;
         size_t classCandidatesPassed = 0;
@@ -550,6 +611,7 @@ namespace nextdumper::ue::schema_probe
                 std::unordered_set<std::string> candidateNamesSeen;
                 for (const auto &[index, object] : samples)
                 {
+                    CandidateReadSample readSample(memory_, candidate.unknownSamples);
                     if (++jointCandidateChecks > kMaxJointCandidateChecks)
                     {
                         report.budgetExhausted = true;
@@ -561,9 +623,15 @@ namespace nextdumper::ue::schema_probe
                     const auto address = Add(object, nameCandidate.offset);
                     int32_t rawComparisonIndex = 0;
                     if (!address || !memory_.Read(*address, rawComparisonIndex))
+                    {
+                        candidate.comparisonUnknown += address.has_value();
                         continue;
+                    }
                     rawComparisonIndex = binding_.decode.nameIndex(rawComparisonIndex, *address);
+                    const uint64_t comparisonFailuresBefore = memory_.Stats().failures;
                     const auto comparisonName = candidateNames.ReadName(rawComparisonIndex);
+                    if (!comparisonName && memory_.Stats().failures != comparisonFailuresBefore)
+                        ++candidate.comparisonUnknown;
                     std::optional<uint32_t> comparisonNumber;
                     if (candidate.outlineNumber)
                         comparisonNumber = candidateNames.ReadOutlinedNumber(rawComparisonIndex);
@@ -575,6 +643,9 @@ namespace nextdumper::ue::schema_probe
                         if (rawComparisonIndex == index)
                             ++candidate.nameIndexAliasHits;
                         candidateNamesSeen.insert(*comparisonName);
+                        candidate.knownNameHits += std::any_of(std::begin(knownNames), std::end(knownNames),
+                                                               [&](const char *known)
+                                                               { return *comparisonName == known; });
                     }
 
                     if (candidateSchema.displayIndex >= 0)
@@ -603,9 +674,9 @@ namespace nextdumper::ue::schema_probe
                                                        [](unsigned char value)
                                                        { return value < 0x80; })))
                                     ++candidate.displayUnicodeUnresolved;
-                                else if (asciiEqualIgnoreCase(*displayName, "None"))
+                                else if (comparisonName && asciiEqualIgnoreCase(*displayName, "None"))
                                     ++candidate.displayNoneHits;
-                                else
+                                else if (comparisonName)
                                     ++candidate.displayMismatchHits;
                             }
                         }
@@ -617,6 +688,7 @@ namespace nextdumper::ue::schema_probe
                         uint32_t number = 0;
                         if (numberAddress && memory_.Read(*numberAddress, number))
                         {
+                            number = binding_.decode.nameNumber(number, *numberAddress);
                             ++candidate.numberReadable;
                             candidate.nonZeroNumberHits += number != 0;
                             candidate.numberIndexHits += number == static_cast<uint32_t>(index);
@@ -624,7 +696,10 @@ namespace nextdumper::ue::schema_probe
                     }
                 }
                 candidate.uniqueNames = static_cast<int32_t>(candidateNamesSeen.size());
-                if (static_cast<size_t>(candidate.comparisonHits) < minimumAssociatedSamples)
+                const size_t possibleComparisonHits = std::min(samples.size(),
+                                                               static_cast<size_t>(candidate.comparisonHits) +
+                                                                   candidate.comparisonUnknown);
+                if (possibleComparisonHits < minimumAssociatedSamples)
                 {
                     report.evidence.push_back("UObject::Name/FName tuple rejected by necessary final association coverage; name_offset=" +
                                               std::to_string(nameCandidate.offset) + " fname_size=" +
@@ -632,7 +707,10 @@ namespace nextdumper::ue::schema_probe
                                               std::to_string(candidate.casePreserving) + " outline_number=" +
                                               std::to_string(candidate.outlineNumber) + " comparison_hits=" +
                                               std::to_string(candidate.comparisonHits) + " unique_names=" +
-                                              std::to_string(candidate.uniqueNames) + " display_index=" +
+                                              std::to_string(candidate.uniqueNames) + " comparison_unknown=" +
+                                              std::to_string(candidate.comparisonUnknown) + " possible_comparison_hits=" +
+                                              std::to_string(possibleComparisonHits) + " unreadable_samples=" +
+                                              std::to_string(candidate.unknownSamples) + " display_index=" +
                                               std::to_string(candidate.Schema().displayIndex) + " display_hits=" +
                                               std::to_string(candidate.displayHits) + " display_consistent=" +
                                               std::to_string(candidate.displayConsistentHits) + " display_mismatch=" +
@@ -652,18 +730,24 @@ namespace nextdumper::ue::schema_probe
                         fnameRejectReasons += ",";
                     fnameRejectReasons += reason;
                 };
-                if (candidate.casePreserving && !hasPositiveDisplayEvidence(candidate))
+                if (candidate.casePreserving &&
+                    (candidate.displayMismatchHits != 0 || candidate.displayNoneHits != 0 ||
+                     (!hasPositiveDisplayEvidence(candidate) && candidate.unknownSamples == 0)))
                     addFNameRejectReason("display-evidence");
                 if (candidate.numberIndexHits * 2 > static_cast<int32_t>(samples.size()))
                     addFNameRejectReason("number-aliases-index");
-                if (candidate.comparisonHits >= 8 && candidate.nameIndexAliasHits * 10 >= candidate.comparisonHits * 9)
+                if (possibleComparisonHits >= 8 &&
+                    static_cast<size_t>(candidate.nameIndexAliasHits) * 10 >= possibleComparisonHits * 9)
                     addFNameRejectReason("comparison-aliases-index");
-                if (candidate.outlineNumber && candidate.outlinedNumberHits < 2)
+                if (candidate.outlineNumber &&
+                    static_cast<size_t>(candidate.outlinedNumberHits) + candidate.unknownSamples < 2)
                     addFNameRejectReason("outlined-number-evidence");
-                if (candidate.comparisonHits < 8)
+                if (possibleComparisonHits < 8)
                     addFNameRejectReason("comparison-coverage-below-eight");
-                if (candidate.uniqueNames < 8)
+                if (static_cast<size_t>(candidate.uniqueNames) + candidate.comparisonUnknown < 8)
                     addFNameRejectReason("unique-name-diversity-below-eight");
+                if (static_cast<size_t>(candidate.knownNameHits) + candidate.comparisonUnknown < 1)
+                    addFNameRejectReason("known-name-anchor");
                 if (!fnameRejectReasons.empty())
                 {
                     report.evidence.push_back("UObject::Name/FName tuple rejected by FName semantic gates; name_offset=" +
@@ -681,21 +765,35 @@ namespace nextdumper::ue::schema_probe
                                               std::to_string(candidate.outlinedNumberHits) + " reject=" + fnameRejectReasons);
                     continue;
                 }
+                if (candidate.unknownSamples != 0 || candidate.comparisonUnknown != 0)
+                {
+                    unresolvedCandidate("Name/FName", nameCandidate.offset, candidate.comparisonHits,
+                                        candidate.unknownSamples);
+                    continue;
+                }
                 ++semanticNameFNameCandidates;
 
                 const auto overlapsCandidate = [](int32_t left, int32_t leftSize, int32_t right, int32_t rightSize)
                 {
                     return left < right + rightSize && right < left + leftSize;
                 };
-                std::vector<std::pair<int32_t, size_t>> indexOffsets;
+                struct IndexEvidence
+                {
+                    int32_t offset;
+                    size_t matches;
+                    size_t unknown;
+                };
+                std::vector<IndexEvidence> indexOffsets;
                 for (int32_t indexOffset = pointerSize; indexOffset <= 0x80; indexOffset += 4)
                 {
                     if (overlapsCandidate(indexOffset, static_cast<int32_t>(sizeof(int32_t)),
                                           nameCandidate.offset, candidate.size))
                         continue;
                     size_t matches = 0;
+                    size_t unknown = 0;
                     for (const auto &[objectIndex, object] : samples)
                     {
+                        CandidateReadSample readSample(memory_, unknown);
                         if (++jointCandidateChecks > kMaxJointCandidateChecks)
                         {
                             report.budgetExhausted = true;
@@ -706,26 +804,33 @@ namespace nextdumper::ue::schema_probe
                         }
                         const auto address = Add(object, indexOffset);
                         int32_t value = -1;
-                        if (address && memory_.Read(*address, value) && value >= 0 &&
-                            value < bootstrap_->objects->Count() && bootstrap_->objects->ReadObject(value).address == object)
-                            ++matches;
+                        if (address && memory_.Read(*address, value))
+                        {
+                            value = binding_.decode.objectIndex(value, *address);
+                            if (value >= 0 && value < bootstrap_->objects->Count() &&
+                                bootstrap_->objects->ReadObject(value).address == object)
+                                ++matches;
+                        }
                         (void)objectIndex;
                     }
-                    if (matches >= minimumAssociatedSamples)
+                    if (matches + unknown >= minimumAssociatedSamples)
                     {
-                        indexOffsets.emplace_back(indexOffset, matches);
+                        indexOffsets.push_back({indexOffset, matches, unknown});
                         ++indexCandidateOffsets;
                     }
                 }
 
-                for (const auto &[indexOffset, indexMatches] : indexOffsets)
+                for (const auto &[indexOffset, indexMatches, indexUnknown] : indexOffsets)
                 {
                     const auto storedObjectAt = [&](uintptr_t object)
                     {
                         const auto address = Add(object, indexOffset);
                         int32_t value = -1;
-                        return address && memory_.Read(*address, value) && value >= 0 &&
-                               value < bootstrap_->objects->Count() && bootstrap_->objects->ReadObject(value).address == object;
+                        if (!address || !memory_.Read(*address, value))
+                            return false;
+                        value = binding_.decode.objectIndex(value, *address);
+                        return value >= 0 && value < bootstrap_->objects->Count() &&
+                               bootstrap_->objects->ReadObject(value).address == object;
                     };
                     for (int32_t classOffset = pointerSize; classOffset <= 0x70; classOffset += 4)
                     {
@@ -738,9 +843,11 @@ namespace nextdumper::ue::schema_probe
                         tuple.internalIndex = indexOffset;
                         tuple.classPointer = classOffset;
                         tuple.indexMatches = indexMatches;
+                        size_t classUnknown = 0;
                         std::unordered_set<std::string> classNames;
                         for (const auto &[objectIndex, object] : samples)
                         {
+                            CandidateReadSample readSample(memory_, classUnknown);
                             if (++jointCandidateChecks > kMaxJointCandidateChecks)
                             {
                                 report.budgetExhausted = true;
@@ -783,8 +890,9 @@ namespace nextdumper::ue::schema_probe
                             bestClassMatches = tuple.classMatches;
                             bestClassUniqueNames = tuple.uniqueClassNames;
                         }
-                        if (tuple.indexMatches < minimumAssociatedSamples || tuple.classMatches < minimumAssociatedSamples ||
-                            tuple.uniqueClassNames < 2)
+                        if (tuple.indexMatches + indexUnknown < minimumAssociatedSamples ||
+                            tuple.classMatches + classUnknown < minimumAssociatedSamples ||
+                            tuple.uniqueClassNames + classUnknown < 2)
                             continue;
                         ++classCandidatesPassed;
                         struct OuterEvidence
@@ -792,6 +900,7 @@ namespace nextdumper::ue::schema_probe
                             int32_t offset = -1;
                             size_t nonNull = 0;
                             size_t nulls = 0;
+                            size_t unknown = 0;
                             size_t storeMatches = 0;
                             size_t classMatches = 0;
                             std::vector<UObjectHeaderCandidate::OuterSampleTrace> samples;
@@ -821,6 +930,7 @@ namespace nextdumper::ue::schema_probe
                             size_t traceOrdinal = 0;
                             for (const auto &[objectIndex, object] : samples)
                             {
+                                CandidateReadSample readSample(memory_, outerEvidence.unknown);
                                 const bool traceThisSample = traceOrdinal < outerTraceOrdinals.size() &&
                                                              sampleOrdinal == outerTraceOrdinals[traceOrdinal];
                                 UObjectHeaderCandidate::OuterSampleTrace sampleTrace;
@@ -896,9 +1006,9 @@ namespace nextdumper::ue::schema_probe
                                 }
                                 saveSampleTrace();
                             }
-                            if (outerEvidence.nonNull >= 3 &&
-                                outerEvidence.storeMatches * 5 >= outerEvidence.nonNull * 4 &&
-                                outerEvidence.classMatches * 5 >= outerEvidence.storeMatches * 4)
+                            if (outerEvidence.nonNull + outerEvidence.unknown >= 3 &&
+                                (outerEvidence.storeMatches + outerEvidence.unknown) * 5 >= outerEvidence.nonNull * 4 &&
+                                (outerEvidence.classMatches + outerEvidence.unknown) * 5 >= outerEvidence.storeMatches * 4)
                             {
                                 validOuters.push_back(outerEvidence);
                                 ++outerCandidatesPassed;
@@ -926,6 +1036,7 @@ namespace nextdumper::ue::schema_probe
                             tuple.outerStoreMatches = outerEvidence.storeMatches;
                             tuple.outerClassMatches = outerEvidence.classMatches;
                             tuple.outerSampleTrace = outerEvidence.samples;
+                            tuple.prefixReadUnknown = indexUnknown != 0 || classUnknown != 0 || outerEvidence.unknown != 0;
                             const auto overlapsTuple = [&](int32_t offset, int32_t size)
                             {
                                 return overlapsCandidate(offset, size, nameCandidate.offset, candidate.size) ||
@@ -936,20 +1047,30 @@ namespace nextdumper::ue::schema_probe
                             };
                             size_t defaultNamed = 0;
                             size_t objectNameHits = 0;
-                            std::vector<std::pair<uintptr_t, bool>> flagObjects;
+                            size_t objectNameUnknown = 0;
+                            struct FlagObject
+                            {
+                                uintptr_t object;
+                                bool isDefault;
+                                bool nameUnknown;
+                            };
+                            std::vector<FlagObject> flagObjects;
                             for (const auto &[objectIndex, object] : samples)
                             {
+                                const uint64_t failuresBefore = memory_.Stats().failures;
                                 const auto objectNameAddress = Add(object, nameCandidate.offset);
                                 const auto objectName = objectNameAddress
                                                             ? candidateNames.ReadFName(*objectNameAddress)
                                                             : std::nullopt;
                                 objectNameHits += objectName.has_value();
                                 const bool isDefault = objectName && objectName->rfind("Default__", 0) == 0;
+                                const bool nameUnknown = !objectName && memory_.Stats().failures != failuresBefore;
+                                objectNameUnknown += nameUnknown;
                                 defaultNamed += isDefault;
-                                flagObjects.emplace_back(object, isDefault);
+                                flagObjects.push_back({object, isDefault, nameUnknown});
                                 (void)objectIndex;
                             }
-                            if (objectNameHits < minimumAssociatedSamples)
+                            if (objectNameHits + objectNameUnknown < minimumAssociatedSamples)
                                 continue;
                             struct FlagEvidence
                             {
@@ -958,6 +1079,7 @@ namespace nextdumper::ue::schema_probe
                                 size_t hits = 0;
                                 size_t defaultNamed = 0;
                                 size_t defaultFlagged = 0;
+                                size_t unknown = 0;
                             };
                             std::vector<FlagEvidence> validFlags;
                             for (int32_t flagOffset = pointerSize; flagOffset <= 0x40; flagOffset += 4)
@@ -971,8 +1093,11 @@ namespace nextdumper::ue::schema_probe
                                 size_t nonDefaultTested = 0;
                                 size_t nonDefaultFlagged = 0;
                                 size_t exactBootstrapFlags = 0;
-                                for (const auto &[object, isDefault] : flagObjects)
+                                size_t flagsUnknown = 0;
+                                size_t defaultFlagContradictions = 0;
+                                for (const auto &[object, isDefault, nameUnknown] : flagObjects)
                                 {
+                                    CandidateReadSample readSample(memory_, flagsUnknown);
                                     if (++jointCandidateChecks > kMaxJointCandidateChecks)
                                     {
                                         report.budgetExhausted = true;
@@ -991,10 +1116,13 @@ namespace nextdumper::ue::schema_probe
                                         ++hits;
                                     if (flags == 0x43u)
                                         ++exactBootstrapFlags;
+                                    if (nameUnknown)
+                                        continue;
                                     if (isDefault)
                                     {
                                         ++defaultTested;
                                         defaultFlagged += (flags & 0x10u) != 0;
+                                        defaultFlagContradictions += (flags & 0x10u) == 0;
                                     }
                                     else
                                     {
@@ -1002,10 +1130,11 @@ namespace nextdumper::ue::schema_probe
                                         nonDefaultFlagged += (flags & 0x10u) != 0;
                                     }
                                 }
-                                const bool cdoConsistent = defaultNamed > 0
-                                                               ? defaultTested == defaultNamed && defaultFlagged == defaultTested &&
-                                                                     (nonDefaultTested == 0 || nonDefaultFlagged * 4 <= nonDefaultTested)
-                                                               : exactBootstrapFlags >= 3;
+                                const size_t unknownFlagsOrName = flagsUnknown + objectNameUnknown;
+                                const bool cdoPossible = defaultFlagContradictions == 0 &&
+                                                         (defaultNamed > 0
+                                                              ? nonDefaultFlagged * 4 <= nonDefaultTested + unknownFlagsOrName
+                                                              : objectNameUnknown != 0 || exactBootstrapFlags + flagsUnknown >= 3);
                                 if (hits > bestFlagsHits || (hits == bestFlagsHits && tested > bestFlagsTested))
                                 {
                                     bestFlagsOffset = flagOffset;
@@ -1014,9 +1143,10 @@ namespace nextdumper::ue::schema_probe
                                     bestFlagsDefaultTested = defaultTested;
                                     bestFlagsDefaultFlagged = defaultFlagged;
                                 }
-                                if (tested >= minimumAssociatedSamples && hits >= 3 && cdoConsistent)
+                                if (tested + flagsUnknown >= minimumAssociatedSamples && hits + flagsUnknown >= 3 && cdoPossible)
                                 {
-                                    validFlags.push_back({flagOffset, tested, hits, defaultTested, defaultFlagged});
+                                    validFlags.push_back({flagOffset, tested, hits, defaultTested, defaultFlagged,
+                                                          unknownFlagsOrName});
                                     ++flagsCandidatesPassed;
                                 }
                             }
@@ -1035,6 +1165,7 @@ namespace nextdumper::ue::schema_probe
                                 size_t jointNonDefaultTested = 0;
                                 size_t jointNonDefaultFlagged = 0;
                                 size_t jointExactBootstrapFlags = 0;
+                                size_t jointUnknown = 0;
                                 std::unordered_set<std::string> jointNames;
                                 std::unordered_set<std::string> jointClassNames;
                                 constexpr size_t kMaxJointSampleTrace = 16;
@@ -1053,6 +1184,7 @@ namespace nextdumper::ue::schema_probe
                                 tuple.jointSampleTrace.clear();
                                 for (const auto &[objectIndex, object] : samples)
                                 {
+                                    CandidateReadSample readSample(memory_, jointUnknown);
                                     const bool traceThisSample = jointTraceOrdinal < jointTraceOrdinals.size() &&
                                                                  jointSampleOrdinal == jointTraceOrdinals[jointTraceOrdinal];
                                     UObjectHeaderCandidate::JointSampleTrace sampleTrace;
@@ -1261,9 +1393,59 @@ namespace nextdumper::ue::schema_probe
                                                                        (jointNonDefaultTested == 0 ||
                                                                         jointNonDefaultFlagged * 4 <= jointNonDefaultTested)
                                                                  : jointExactBootstrapFlags >= 3;
-                                if (jointValid < minimumAssociatedSamples || jointNames.size() < 3 ||
-                                    jointClassNames.size() < 2 || !jointFlagsValid)
+                                if (jointValid + jointUnknown < minimumAssociatedSamples ||
+                                    jointNames.size() + jointUnknown < 3 ||
+                                    jointClassNames.size() + jointUnknown < 2 ||
+                                    (jointUnknown == 0 && !jointFlagsValid))
                                     continue;
+                                EngineSchema candidateLayout = schema;
+                                candidateLayout.fname = candidateSchema;
+                                candidateLayout.features.casePreservingName = candidate.casePreserving;
+                                candidateLayout.features.outlineNumberName = candidate.outlineNumber;
+                                candidateLayout.features.fnameDisplayLayout = candidate.displayLayout;
+                                candidateLayout.uobject.name = nameCandidate.offset;
+                                candidateLayout.uobject.internalIndex = indexOffset;
+                                candidateLayout.uobject.classPointer = classOffset;
+                                candidateLayout.uobject.outer = outerEvidence.offset;
+                                candidateLayout.uobject.flags = flagEvidence.offset;
+                                UObjectOuterValidationOptions outerOptions;
+                                outerOptions.objectClass = names_.objectClass;
+                                outerOptions.classClass = names_.classClass;
+                                const auto outerRelation = ValidateUObjectOuter(memory_, binding_, *bootstrap_->objects,
+                                                                                candidateLayout, samples, outerOptions);
+                                tuple.outerRelation = outerRelation.detail;
+                                report.evidence.push_back("UObject Outer ownership candidate; name_offset=" +
+                                                          std::to_string(nameCandidate.offset) + " index_offset=" +
+                                                          std::to_string(indexOffset) + " class_offset=" +
+                                                          std::to_string(classOffset) + " outer_offset=" +
+                                                          std::to_string(outerEvidence.offset) + " " + outerRelation.detail);
+                                if (outerRelation.generationChanged)
+                                {
+                                    report.addressSpaceChanged = true;
+                                    report.evidenceComplete = false;
+                                    report.searchComplete = false;
+                                    report.failures.push_back("address-space generation changed during UObject Outer ownership validation");
+                                    return false;
+                                }
+                                if (outerRelation.state == UObjectOuterValidationState::Contradicted)
+                                {
+                                    ++report.rejectedCandidates;
+                                    continue;
+                                }
+                                if (outerRelation.state == UObjectOuterValidationState::Unresolved)
+                                {
+                                    report.budgetExhausted = report.budgetExhausted || outerRelation.budgetExhausted;
+                                    unresolvedCandidate("Outer-ownership", outerEvidence.offset,
+                                                        outerRelation.typePackageChains, outerRelation.unresolved);
+                                    continue;
+                                }
+                                if (tuple.prefixReadUnknown || flagEvidence.unknown != 0 || jointUnknown != 0)
+                                {
+                                    unresolvedCandidate("complete-header", tuple.outer, jointValid,
+                                                        jointUnknown + flagEvidence.unknown +
+                                                            static_cast<size_t>(tuple.prefixReadUnknown));
+                                    continue;
+                                }
                                 tuple.jointValidSamples = jointValid;
                                 tuple.jointUniqueNames = jointNames.size();
                                 tuple.jointUniqueClassNames = jointClassNames.size();
@@ -1277,6 +1459,7 @@ namespace nextdumper::ue::schema_probe
                                 std::vector<std::string> jointClassNameList(jointClassNames.begin(),
                                                                             jointClassNames.end());
                                 std::sort(jointClassNameList.begin(), jointClassNameList.end());
+                                tuple.jointClassNameExamples.clear();
                                 for (const std::string &className : jointClassNameList)
                                 {
                                     if (tuple.jointClassNameExamples.size() >= 8)
@@ -1316,11 +1499,13 @@ namespace nextdumper::ue::schema_probe
                 }
             }
         }
-        if (memory_.Stats().failures != jointSearchFailuresBefore)
+        report.unresolvedReadCandidates += unresolvedReadCandidates;
+        if (unresolvedReadCandidates != 0)
         {
             report.evidenceComplete = false;
             report.searchComplete = false;
-            report.failures.push_back("UObject joint candidate search contained unreadable evidence");
+            report.failures.push_back("UObject candidate search has potentially valid unreadable candidates; unresolved=" +
+                                      std::to_string(unresolvedReadCandidates));
             return false;
         }
         if (uobjectHeaderCandidates.empty())
@@ -1410,6 +1595,7 @@ namespace nextdumper::ue::schema_probe
         schema.uobject.classPointer = selectedHeaderCandidate.classPointer;
         schema.uobject.outer = selectedHeaderCandidate.outer;
         schema.uobject.flags = selectedHeaderCandidate.flags;
+        RequiredUObjectReads requiredReads(memory_, report);
         const NameStoreReader names(memory_, binding_.nameRoot.address, binding_.names, binding_.decode,
                                     schema.fname, schema.features);
         report.evidence.push_back("resolved FName layout; size=" + std::to_string(schema.fname.size) +
@@ -1449,9 +1635,13 @@ namespace nextdumper::ue::schema_probe
                 if (!address)
                     continue;
                 int32_t value = 0;
-                if (memory_.Read(*address, value) && value >= 0 && value < bootstrap_->objects->Count() &&
-                    bootstrap_->objects->ReadObject(value).address == object)
-                    ++matches;
+                if (memory_.Read(*address, value))
+                {
+                    value = binding_.decode.objectIndex(value, *address);
+                    if (value >= 0 && value < bootstrap_->objects->Count() &&
+                        bootstrap_->objects->ReadObject(value).address == object)
+                        ++matches;
+                }
             }
             if (matches >= 5 && matches * 5 >= samples.size() * 4 && sampledStoreCount >= 2)
                 indexCandidates.push_back(offset);
@@ -1481,8 +1671,10 @@ namespace nextdumper::ue::schema_probe
                 if (!indexAddress)
                     return false;
                 int32_t storedIndex = -1;
-                if (!memory_.Read(*indexAddress, storedIndex) || storedIndex < 0 ||
-                    storedIndex >= bootstrap_->objects->Count())
+                if (!memory_.Read(*indexAddress, storedIndex))
+                    return false;
+                storedIndex = binding_.decode.objectIndex(storedIndex, *indexAddress);
+                if (storedIndex < 0 || storedIndex >= bootstrap_->objects->Count())
                     return false;
                 return bootstrap_->objects->ReadObject(storedIndex).address == object;
             };
@@ -1607,6 +1799,7 @@ namespace nextdumper::ue::schema_probe
                 int32_t storedIndex = 0;
                 if (!memory_.Read(*indexAddress, storedIndex))
                     return false;
+                storedIndex = binding_.decode.objectIndex(storedIndex, *indexAddress);
                 if (storedIndex < 0 || storedIndex >= bootstrap_->objects->Count())
                     return false;
                 return bootstrap_->objects->ReadObject(storedIndex).address == object;
@@ -1926,6 +2119,7 @@ namespace nextdumper::ue::schema_probe
 
     bool SchemaProbeContext::ValidateUObjectSchema(EngineSchema &schema, SchemaResolutionReport &report) const
     {
+        RequiredUObjectReads requiredReads(memory_, report);
         const uint64_t addressSpaceGeneration = memory_.AddressSpaceGeneration();
         if (!bootstrap_ || !bootstrap_->IsValid() || schema.uobject.internalIndex < 0 || schema.uobject.classPointer < 0)
             return false;
@@ -1941,6 +2135,20 @@ namespace nextdumper::ue::schema_probe
         if (!model.Initialize())
         {
             report.failures.push_back("object model initialization failed during UObject/name association validation");
+            return false;
+        }
+        UObjectOuterValidationOptions outerOptions;
+        outerOptions.objectClass = names_.objectClass;
+        outerOptions.classClass = names_.classClass;
+        const auto outerRelation = ValidateUObjectOuter(freshMemory, binding_, freshObjects, schema,
+                                                        bootstrap_->objectSamples, outerOptions);
+        report.evidence.push_back("UObject Outer ownership final fresh validation; " + outerRelation.detail);
+        if (outerRelation.state != UObjectOuterValidationState::Match)
+        {
+            report.addressSpaceChanged = report.addressSpaceChanged || outerRelation.generationChanged;
+            report.budgetExhausted = report.budgetExhausted || outerRelation.budgetExhausted;
+            report.evidenceComplete = false;
+            report.failures.push_back("selected UObject Outer ownership failed final fresh validation");
             return false;
         }
         size_t valid = 0;

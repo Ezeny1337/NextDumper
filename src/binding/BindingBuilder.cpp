@@ -483,7 +483,7 @@ namespace nextdumper::binding
                         auto objectSchema = std::make_shared<ue::EngineSchema>();
                         binding.report.semanticValidationPassed =
                             ue::ValidateBindingObjects(memory_, binding, semantics, objectSchema.get());
-                        if (!semantics.evidenceComplete)
+                        if (!semantics.evidenceComplete || !semantics.searchComplete || semantics.ambiguous)
                         {
                             objectSearchIncomplete = true;
                             nameSearchIncomplete = true;

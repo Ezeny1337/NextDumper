@@ -85,18 +85,23 @@ namespace nextdumper::ue
         const uint64_t validationFailuresBefore = memory.Stats().failures;
         const bool associated = resolved && probe.ValidateUObjectSchema(schema, report);
         const uint64_t validationReadFailures = memory.Stats().failures - validationFailuresBefore;
-        const bool requiredReadFailed = session->bootstrap->readFailed || discoveryReadFailures != 0 ||
-                                        validationReadFailures != 0;
+        const bool discoveryUnknown = report.unresolvedReadCandidates != 0 ||
+                                      (!report.candidateReadsClassified && discoveryReadFailures != 0);
+        const bool requiredReadFailed = session->bootstrap->readFailed || report.requiredReadFailed ||
+                                        discoveryUnknown || validationReadFailures != 0;
+        report.requiredReadFailed = requiredReadFailed;
         report.addressSpaceChanged = report.addressSpaceChanged || memory.AddressSpaceGeneration() != generation;
         report.evidenceComplete = report.evidenceComplete && !requiredReadFailed;
         report.probeLimited = report.probeLimited || !report.evidenceComplete;
         report.evidence.push_back("UObject binding evidence bootstrap_read_failed=" +
                                   std::to_string(session->bootstrap->readFailed) +
                                   " validation_read_failures=" + std::to_string(validationReadFailures) +
+                                  " discovery_reads_classified=" + std::to_string(report.candidateReadsClassified) +
+                                  " unresolved_read_candidates=" + std::to_string(report.unresolvedReadCandidates) +
                                   " evidence_complete=" + std::to_string(report.evidenceComplete) +
                                   " address_space_changed=" + std::to_string(report.addressSpaceChanged));
         if (requiredReadFailed)
-            report.failures.push_back("UObject binding discovery or final validation contains failed reads");
+            report.failures.push_back("UObject binding has unreadable required evidence or unresolved candidate reads");
         if (report.addressSpaceChanged)
             report.failures.push_back("remote address-space generation changed during binding semantic validation");
         const bool validated = associated && report.evidenceComplete && !report.addressSpaceChanged;
@@ -250,7 +255,10 @@ namespace nextdumper::ue
                                                           std::chrono::steady_clock::now() - started)
                                                           .count());
             result->readsAfter = memory_.Stats();
-            result->readFailed = result->readsAfter.failures != result->readsBefore.failures ||
+            const bool failedStageReads = stage == SchemaProbeStage::UObject && stageReport.candidateReadsClassified
+                                              ? stageReport.requiredReadFailed || stageReport.unresolvedReadCandidates != 0
+                                              : result->readsAfter.failures != result->readsBefore.failures;
+            result->readFailed = failedStageReads ||
                                  (usesIndex && session_->indexReadFailed) || session_->bootstrap->readFailed;
             const bool requiredIndexIncomplete = usesIndex &&
                                                  (session_->indexLimited || session_->indexReadFailed ||
