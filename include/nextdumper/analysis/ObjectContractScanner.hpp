@@ -81,6 +81,7 @@ namespace nextdumper::analysis
         // 对象 known-name 命中或窄前缀唯一确定了宽度 mask
         IndependentAnchor = 1u << 5,
         InternalIndexAlias = 1u << 6,
+        SupplementalNameContradiction = 1u << 7,
     };
 
     enum class NamePoolWitnessFreshFailure : uint8_t
@@ -183,6 +184,54 @@ namespace nextdumper::analysis
         bool HasBestCandidate = false;
     };
 
+    enum class NamePoolWideSearchStop : uint8_t
+    {
+        EnoughWideEntries,
+        ObjectStoreExhausted,
+        ObjectBudget,
+        ReadBudget,
+        GlobalReadBudget,
+        GenerationChanged,
+        SnapshotUnconfirmed,
+        NameContradiction,
+        SearchBudget,
+    };
+
+    struct NamePoolWideSearchDiagnostics
+    {
+        size_t ContractIndex = 0;
+        uintptr_t Root = 0;
+        uintptr_t ObjectRoot = 0;
+        int32_t UObjectNameOffset = -1;
+        NamePoolFields Fields;
+        uint32_t OriginalObjects = 0;
+        uint32_t ObjectCount = 0;
+        uint64_t ObjectBudget = 0;
+        uint64_t ReadBudget = 0;
+        uint64_t TotalObjectBudget = 0;
+        uint64_t TotalReadBudget = 0;
+        size_t SearchBudget = 0;
+        uint64_t SlotsScanned = 0;
+        uint64_t ObjectsChecked = 0;
+        uint64_t EmptySlots = 0;
+        uint64_t OriginalObjectsSkipped = 0;
+        uint64_t RejectedObjects = 0;
+        // 探索性读取失败只表示该候选证据未知，不进入全局必读失败状态
+        uint64_t UnknownReads = 0;
+        uint64_t ReadFailures = 0;
+        uint64_t NamesResolved = 0;
+        uint64_t ReadOperations = 0;
+        uint64_t UnsupportedEntries = 0;
+        uint32_t WideEntriesBefore = 0;
+        uint32_t WideEntriesAfter = 0;
+        int32_t ContradictingObjectIndex = -1;
+        int32_t ContradictingNameIndex = -1;
+        std::string ContradictionReason;
+        bool SnapshotChanged = false;
+        NamePoolWideSearchStop Stop = NamePoolWideSearchStop::SearchBudget;
+        std::vector<NamePoolObjectWitness> AddedObjects;
+    };
+
     struct NamePoolWitnessDiagnostics
     {
         // 聚合计数按 helper invocation 累加；Reject* 为并列失败项，同一组合可命中多个。
@@ -229,6 +278,7 @@ namespace nextdumper::analysis
         uint64_t RejectWideEntries = 0;
         uint64_t RejectIndependentAnchor = 0;
         uint64_t RejectInternalIndexAlias = 0;
+        uint64_t RejectSupplementalNameContradiction = 0;
         uint64_t FreshConfirmationAttempts = 0;
         uint64_t FreshConfirmationFailures = 0;
         uint64_t FreshConfirmationReadBudgetAborts = 0;
@@ -241,6 +291,11 @@ namespace nextdumper::analysis
         uint64_t ValidationLookupMisses = 0;
         uint64_t MultipleWitnessCalibrations = 0;
         uint64_t WitnessesAccepted = 0;
+        uint64_t WideSearchEligibleCandidates = 0;
+        uint64_t WideSearchCandidatesSkipped = 0;
+        uint64_t WideSearchSlotsScanned = 0;
+        uint64_t WideSearchReadOperations = 0;
+        std::vector<NamePoolWideSearchDiagnostics> WideSearches;
         std::vector<NamePoolWitnessNearMiss> NearMisses;
         std::vector<NamePoolWitnessOffsetSummary> NameOffsets;
         std::map<std::tuple<size_t, uintptr_t, uintptr_t, int32_t>, size_t> NameOffsetSummaryIndices;

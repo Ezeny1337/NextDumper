@@ -55,6 +55,7 @@ namespace nextdumper::analysis
         constexpr int32_t kHeaderWindow = 0x60;
         constexpr size_t kReadChunkBytes = 64 * 1024;
         constexpr size_t kMaxFullScanEvidence = 4;
+        constexpr size_t kMaxNamePoolWideSearchRecords = 8;
 
         std::optional<uintptr_t> AddOffset(uintptr_t base, int64_t offset)
         {
@@ -1399,6 +1400,7 @@ namespace nextdumper::analysis
             BlockPointer,
             EntryAddress,
             HeaderRead,
+            ZeroLengthEntry,
             EntryBounds,
             TextAddress,
             TextReadOrDecode,
@@ -1481,7 +1483,10 @@ namespace nextdumper::analysis
                 const bool wide = (header & fields_.WideMask) != 0;
                 const size_t width = wide ? sizeof(uint16_t) : sizeof(uint8_t);
                 const uint64_t textBytes = static_cast<uint64_t>(length) * width;
-                if (length == 0 || length > 1024 ||
+                if (length == 0)
+                    return Remember(stable, std::nullopt, out, fresh, ProvisionalPoolResolveFailure::ZeroLengthEntry,
+                                    failure);
+                if (length > 1024 ||
                     static_cast<uint64_t>(fields_.StringOffset) > publishedBytes - entryOffset ||
                     textBytes > publishedBytes - entryOffset - static_cast<uint64_t>(fields_.StringOffset))
                     return Remember(stable, std::nullopt, out, fresh, ProvisionalPoolResolveFailure::EntryBounds,
@@ -1565,6 +1570,313 @@ namespace nextdumper::analysis
             ProvisionalPoolName Name;
         };
 
+        class ExploratoryMemoryView final : public MemoryView
+        {
+        public:
+            explicit ExploratoryMemoryView(const MemoryView &source) : source_(source) {}
+
+            [[nodiscard]] bool IsInitialized() const override { return source_.IsInitialized(); }
+            [[nodiscard]] bool IsReadable(uintptr_t address, size_t size) const override
+            {
+                const bool readable = source_.IsReadable(address, size);
+                readFailures_ += !readable;
+                return readable;
+            }
+            [[nodiscard]] bool IsExecutable(uintptr_t address, size_t size) const override
+            {
+                return source_.IsExecutable(address, size);
+            }
+            [[nodiscard]] std::span<const memory::MemoryRegion> Regions() const override { return source_.Regions(); }
+            [[nodiscard]] uint64_t AddressSpaceGeneration() const override { return source_.AddressSpaceGeneration(); }
+            [[nodiscard]] memory::ReadResult ReadBytes(uintptr_t address, void *buffer, size_t size) const override
+            {
+                const memory::ReadResult result = source_.ReadFreshBytes(address, buffer, size);
+                readFailures_ += !result.Ok();
+                return result;
+            }
+            [[nodiscard]] memory::ReadResult ReadFreshBytes(uintptr_t address, void *buffer, size_t size) const override
+            {
+                const memory::ReadResult result = source_.ReadFreshBytes(address, buffer, size);
+                readFailures_ += !result.Ok();
+                return result;
+            }
+            [[nodiscard]] uint64_t ReadFailures() const { return readFailures_; }
+
+        private:
+            const MemoryView &source_;
+            mutable uint64_t readFailures_ = 0;
+        };
+
+        const char *ProvisionalPoolResolveFailureName(ProvisionalPoolResolveFailure failure)
+        {
+            switch (failure)
+            {
+            case ProvisionalPoolResolveFailure::BlockOrPublishedBoundary:
+                return "block-or-published-boundary";
+            case ProvisionalPoolResolveFailure::BlockPointer:
+                return "block-pointer-mismatch";
+            case ProvisionalPoolResolveFailure::EntryAddress:
+                return "entry-address";
+            case ProvisionalPoolResolveFailure::HeaderRead:
+                return "header-read";
+            case ProvisionalPoolResolveFailure::ZeroLengthEntry:
+                return "zero-length-entry-unsupported";
+            case ProvisionalPoolResolveFailure::EntryBounds:
+                return "entry-bounds";
+            case ProvisionalPoolResolveFailure::TextAddress:
+                return "text-address";
+            case ProvisionalPoolResolveFailure::TextReadOrDecode:
+                return "text-decode";
+            case ProvisionalPoolResolveFailure::WideTextValidation:
+                return "wide-text-validation";
+            case ProvisionalPoolResolveFailure::NarrowTextValidation:
+                return "narrow-text-validation";
+            case ProvisionalPoolResolveFailure::None:
+                return "none";
+            }
+            return "unknown";
+        }
+
+        NamePoolWideSearchDiagnostics FindSupplementalWideObjectWitnesses(
+            const LimitedMemoryView &memory, const StoreObservation &store, const HeaderCandidate &header,
+            const NameValidation &validation, const NamePoolFields &fields,
+            int32_t nameOffset, std::span<const ProvisionalNameSample> originalSamples,
+            const std::set<uintptr_t> &originalWideEntries, uint64_t generation,
+            NamePoolWitnessDiagnostics &diagnostics, std::vector<ProvisionalNameSample> &additionalSamples)
+        {
+            constexpr uint64_t kMaxWideSearchObjects = 262144;
+            constexpr uint64_t kMaxWideSearchReads = 1048576;
+            constexpr uint64_t kMaxTotalWideSearchObjects = 1048576;
+            constexpr uint64_t kMaxTotalWideSearchReads = 4194304;
+            NamePoolWideSearchDiagnostics search;
+            search.ContractIndex = validation.ContractIndex;
+            search.Root = validation.Root;
+            search.ObjectRoot = header.Root;
+            search.UObjectNameOffset = nameOffset;
+            search.Fields = fields;
+            search.OriginalObjects = static_cast<uint32_t>(originalSamples.size());
+            search.ObjectCount = header.Count > 0 ? static_cast<uint32_t>(header.Count) : 0;
+            search.TotalObjectBudget = kMaxTotalWideSearchObjects;
+            search.TotalReadBudget = kMaxTotalWideSearchReads;
+            search.SearchBudget = kMaxNamePoolWideSearchRecords;
+            search.WideEntriesBefore = static_cast<uint32_t>(originalWideEntries.size());
+            search.WideEntriesAfter = search.WideEntriesBefore;
+            ++diagnostics.WideSearchEligibleCandidates;
+            if (diagnostics.WideSearches.size() >= kMaxNamePoolWideSearchRecords ||
+                diagnostics.WideSearchSlotsScanned >= kMaxTotalWideSearchObjects ||
+                diagnostics.WideSearchReadOperations >= kMaxTotalWideSearchReads)
+            {
+                ++diagnostics.WideSearchCandidatesSkipped;
+                return search;
+            }
+            search.ObjectBudget = std::min(kMaxWideSearchObjects,
+                                           kMaxTotalWideSearchObjects - diagnostics.WideSearchSlotsScanned);
+            search.ReadBudget = std::min(kMaxWideSearchReads,
+                                         kMaxTotalWideSearchReads - diagnostics.WideSearchReadOperations);
+            LimitedMemoryView budgetedMemory(memory, search.ReadBudget);
+            ExploratoryMemoryView exploratoryMemory(budgetedMemory);
+            ProvisionalPoolReader reader(exploratoryMemory, validation, fields, *validation.Decoder);
+            const auto snapshotMatches = [&](size_t chunkIndex)
+            {
+                const auto &observation = *validation.ProvisionalPool;
+                const auto blockAddress = AddOffset(validation.BlocksAddress, observation.CurrentBlockOffset);
+                const auto cursorAddress = AddOffset(validation.BlocksAddress, observation.ByteCursorOffset);
+                uintptr_t storage = 0;
+                int32_t count = 0;
+                uint32_t currentBlock = 0;
+                uint32_t byteCursor = 0;
+                if (!blockAddress || !cursorAddress ||
+                    !ReadPointer(exploratoryMemory, header.ObjectsAddress, storage) ||
+                    !ReadInt32(exploratoryMemory, header.CountAddress, count) ||
+                    !ReadExact(exploratoryMemory, *blockAddress, &currentBlock, sizeof(currentBlock)) ||
+                    !ReadExact(exploratoryMemory, *cursorAddress, &byteCursor, sizeof(byteCursor)))
+                {
+                    ++search.UnknownReads;
+                    return false;
+                }
+                if (storage != store.Root || count != header.Count ||
+                    currentBlock != observation.CurrentBlock || byteCursor != observation.ByteCursor)
+                {
+                    search.SnapshotChanged = true;
+                    return false;
+                }
+                if (!store.Fixed)
+                {
+                    const auto chunkSlot = AddOffset(storage, static_cast<int64_t>(chunkIndex) * sizeof(uintptr_t));
+                    uintptr_t chunk = 0;
+                    if (!chunkSlot || !ReadPointer(exploratoryMemory, *chunkSlot, chunk))
+                    {
+                        ++search.UnknownReads;
+                        return false;
+                    }
+                    if (chunk != store.Chunks[chunkIndex])
+                    {
+                        search.SnapshotChanged = true;
+                        return false;
+                    }
+                }
+                return true;
+            };
+            std::set<int32_t> originalIndices;
+            for (const ProvisionalNameSample &sample : originalSamples)
+                originalIndices.insert(sample.ObjectIndex);
+            std::set<uintptr_t> wideEntries = originalWideEntries;
+            search.Stop = NamePoolWideSearchStop::ObjectStoreExhausted;
+            for (int32_t objectIndex = 0; objectIndex < header.Count; ++objectIndex)
+            {
+                if (memory.AddressSpaceGeneration() != generation)
+                {
+                    search.Stop = NamePoolWideSearchStop::GenerationChanged;
+                    break;
+                }
+                if (memory.Exhausted())
+                {
+                    search.Stop = NamePoolWideSearchStop::GlobalReadBudget;
+                    break;
+                }
+                if (budgetedMemory.Operations() >= search.ReadBudget)
+                {
+                    search.Stop = NamePoolWideSearchStop::ReadBudget;
+                    break;
+                }
+                if (search.SlotsScanned >= search.ObjectBudget)
+                {
+                    search.Stop = NamePoolWideSearchStop::ObjectBudget;
+                    break;
+                }
+                ++search.SlotsScanned;
+                if (originalIndices.contains(objectIndex))
+                {
+                    ++search.OriginalObjectsSkipped;
+                    continue;
+                }
+                const size_t chunkIndex = store.Fixed ? 0 : static_cast<size_t>(objectIndex / header.ElementsPerChunk);
+                const int32_t within = store.Fixed ? objectIndex : objectIndex % header.ElementsPerChunk;
+                if (chunkIndex >= store.Chunks.size())
+                {
+                    ++search.UnknownReads;
+                    continue;
+                }
+                const auto item = AddOffset(store.Chunks[chunkIndex], static_cast<int64_t>(within) * store.Layout.Stride);
+                uintptr_t object = 0;
+                if (!item || !ReadPointer(exploratoryMemory, *item, object))
+                {
+                    ++search.UnknownReads;
+                    continue;
+                }
+                if (object == 0)
+                {
+                    ++search.EmptySlots;
+                    continue;
+                }
+                ++search.ObjectsChecked;
+                bool objectReadFailed = false;
+                const auto indexAddress = AddOffset(object, store.Layout.IndexOffset);
+                int32_t reportedIndex = -1;
+                if (!IsLikelyObject(exploratoryMemory, object, &objectReadFailed))
+                {
+                    if (objectReadFailed)
+                        ++search.UnknownReads;
+                    else
+                        ++search.RejectedObjects;
+                    continue;
+                }
+                if (!indexAddress || !ReadInt32(exploratoryMemory, *indexAddress, reportedIndex))
+                {
+                    ++search.UnknownReads;
+                    continue;
+                }
+                if (reportedIndex != objectIndex)
+                {
+                    ++search.RejectedObjects;
+                    continue;
+                }
+                const auto nameAddress = AddOffset(object, nameOffset);
+                int32_t rawIndex = -1;
+                if (!nameAddress || !ReadInt32(exploratoryMemory, *nameAddress, rawIndex))
+                {
+                    ++search.UnknownReads;
+                    continue;
+                }
+                ProvisionalPoolName name;
+                ProvisionalPoolResolveFailure resolveFailure = ProvisionalPoolResolveFailure::None;
+                const uint64_t failuresBefore = exploratoryMemory.ReadFailures();
+                // 不缓存探索性失败，避免未读证据在重复 ID 上被误判为语义反证
+                if (rawIndex < 0 || !reader.Resolve(rawIndex, name, true, &resolveFailure))
+                {
+                    if (exploratoryMemory.ReadFailures() != failuresBefore)
+                    {
+                        ++search.UnknownReads;
+                        continue;
+                    }
+                    if (resolveFailure == ProvisionalPoolResolveFailure::BlockPointer)
+                    {
+                        search.SnapshotChanged = true;
+                        search.Stop = NamePoolWideSearchStop::SnapshotUnconfirmed;
+                        break;
+                    }
+                    if (resolveFailure == ProvisionalPoolResolveFailure::ZeroLengthEntry)
+                    {
+                        // length=0 可能属于当前 observation reader 未支持的 outlined 记录，不能据此否定整池
+                        ++search.UnsupportedEntries;
+                        continue;
+                    }
+                    // 快照变化和读取不全不能作为排除另一布局的语义反证
+                    uintptr_t confirmedObject = 0;
+                    int32_t confirmedIndex = -1;
+                    int32_t confirmedNameIndex = -1;
+                    if (!snapshotMatches(chunkIndex))
+                    {
+                        search.Stop = NamePoolWideSearchStop::SnapshotUnconfirmed;
+                        break;
+                    }
+                    if (!ReadPointer(exploratoryMemory, *item, confirmedObject) ||
+                        !ReadInt32(exploratoryMemory, *indexAddress, confirmedIndex) ||
+                        !ReadInt32(exploratoryMemory, *nameAddress, confirmedNameIndex))
+                    {
+                        ++search.UnknownReads;
+                        search.Stop = NamePoolWideSearchStop::SnapshotUnconfirmed;
+                        break;
+                    }
+                    if (confirmedObject != object || confirmedIndex != objectIndex || confirmedNameIndex != rawIndex)
+                    {
+                        search.SnapshotChanged = true;
+                        search.Stop = NamePoolWideSearchStop::SnapshotUnconfirmed;
+                        break;
+                    }
+                    search.ContradictingObjectIndex = objectIndex;
+                    search.ContradictingNameIndex = rawIndex;
+                    search.ContradictionReason = rawIndex < 0 ? "negative-name-id"
+                                                              : ProvisionalPoolResolveFailureName(resolveFailure);
+                    search.Stop = NamePoolWideSearchStop::NameContradiction;
+                    break;
+                }
+                ++search.NamesResolved;
+                if (!name.Wide || !wideEntries.insert(name.Entry).second)
+                    continue;
+                search.AddedObjects.push_back({object, *item, *nameAddress, name.Entry, objectIndex,
+                                               store.Layout.IndexOffset, rawIndex, name.Block, true, name.Text});
+                additionalSamples.push_back({object, *nameAddress, objectIndex, rawIndex, std::move(name)});
+                search.WideEntriesAfter = static_cast<uint32_t>(wideEntries.size());
+                if (wideEntries.size() >= 2)
+                {
+                    search.Stop = NamePoolWideSearchStop::EnoughWideEntries;
+                    break;
+                }
+            }
+            search.ReadOperations = budgetedMemory.Operations();
+            search.ReadFailures = exploratoryMemory.ReadFailures();
+            diagnostics.WideSearchSlotsScanned += search.SlotsScanned;
+            diagnostics.WideSearchReadOperations += search.ReadOperations;
+            if (budgetedMemory.Exhausted())
+                search.Stop = NamePoolWideSearchStop::ReadBudget;
+            if (memory.Exhausted())
+                search.Stop = NamePoolWideSearchStop::GlobalReadBudget;
+            if (memory.AddressSpaceGeneration() != generation)
+                search.Stop = NamePoolWideSearchStop::GenerationChanged;
+            return search;
+        }
+
         void RecordProvisionalPoolResolveFailure(ProvisionalPoolResolveFailure failure,
                                                  uint32_t &blockBoundary, uint32_t &blockPointer,
                                                  uint32_t &entryAddress, uint32_t &headerRead,
@@ -1591,6 +1903,7 @@ namespace nextdumper::analysis
                 ++headerRead;
                 ++diagnostics.ResolveHeaderReadFailures;
                 break;
+            case ProvisionalPoolResolveFailure::ZeroLengthEntry:
             case ProvisionalPoolResolveFailure::EntryBounds:
                 ++entryBounds;
                 ++diagnostics.ResolveEntryBoundsFailures;
@@ -1724,7 +2037,7 @@ namespace nextdumper::analysis
 
         std::vector<NamePoolWitness> FindProvisionalNamePoolWitnesses(
             const LimitedMemoryView &memory, const StoreObservation &store, const HeaderCandidate &header,
-            const ScanStats &full, std::span<const NameValidation> validations,
+            const ScanStats &full, bool objectStoreValidated, std::span<const NameValidation> validations,
             size_t &remainingCandidates,
             bool &searchComplete, bool &ambiguous, NamePoolWitnessDiagnostics &diagnostics)
         {
@@ -2030,9 +2343,59 @@ namespace nextdumper::analysis
                                         return witnesses;
                                     }
                                 }
-                                const size_t minimumResolved = witnessObjects.size();
-                                const size_t minimumUnique = std::min<size_t>(
+                                const size_t originalMinimumUnique = std::min<size_t>(
                                     8, std::max<size_t>(4, witnessObjects.size() / 4));
+                                bool supplementalNameContradiction = false;
+                                size_t additionalObjectCount = 0;
+                                if (objectStoreValidated && samples.size() == witnessObjects.size() &&
+                                    uniqueNames.size() >= originalMinimumUnique && blocks.size() >= 2 &&
+                                    narrowEntrySites.size() >= 2 && wideEntrySites.size() < 2 &&
+                                    (knownObjectNames.size() >= 2 || wideMaskUniquelyAnchoredByPrefix) &&
+                                    aliases * 10 < samples.size() * 9)
+                                {
+                                    std::vector<ProvisionalNameSample> additionalSamples;
+                                    NamePoolWideSearchDiagnostics wideSearch = FindSupplementalWideObjectWitnesses(
+                                        memory, store, header, validation, fields, offset,
+                                        samples, wideEntrySites, generation, diagnostics, additionalSamples);
+                                    supplementalNameContradiction =
+                                        wideSearch.Stop == NamePoolWideSearchStop::NameContradiction;
+                                    // 未获得宽证据只说明本次定向搜索未闭合，不能据此排除此布局
+                                    if (wideSearch.Stop != NamePoolWideSearchStop::EnoughWideEntries &&
+                                        !supplementalNameContradiction)
+                                        searchComplete = false;
+                                    const NamePoolWideSearchStop stop = wideSearch.Stop;
+                                    if (diagnostics.WideSearches.size() < kMaxNamePoolWideSearchRecords)
+                                        diagnostics.WideSearches.push_back(std::move(wideSearch));
+                                    if (stop == NamePoolWideSearchStop::GlobalReadBudget)
+                                    {
+                                        ++diagnostics.SearchReadBudgetAborts;
+                                        searchComplete = false;
+                                        return witnesses;
+                                    }
+                                    if (stop == NamePoolWideSearchStop::GenerationChanged)
+                                    {
+                                        ++diagnostics.SearchGenerationChanges;
+                                        searchComplete = false;
+                                        return witnesses;
+                                    }
+                                    additionalObjectCount = additionalSamples.size();
+                                    for (ProvisionalNameSample &sample : additionalSamples)
+                                    {
+                                        aliases += sample.RawIndex == sample.ObjectIndex;
+                                        if (std::find(std::begin(common::kUeHardcodedNames),
+                                                      std::end(common::kUeHardcodedNames),
+                                                      std::string_view(sample.Name.Text)) !=
+                                            std::end(common::kUeHardcodedNames))
+                                            knownObjectNames.insert(sample.Name.Text);
+                                        ++blocks[sample.Name.Block];
+                                        wideEntrySites.insert(sample.Name.Entry);
+                                        uniqueNames.insert(sample.Name.Text);
+                                        samples.push_back(std::move(sample));
+                                    }
+                                }
+                                const size_t minimumResolved = witnessObjects.size() + additionalObjectCount;
+                                const size_t minimumUnique = std::min<size_t>(
+                                    8, std::max<size_t>(4, minimumResolved / 4));
                                 // 所有抽样对象都必须形成跨块且窄宽混合的实际 UObject 名称关联
                                 NamePoolWitnessNearMiss nearMiss;
                                 nearMiss.ContractIndex = validation.ContractIndex;
@@ -2042,7 +2405,7 @@ namespace nextdumper::analysis
                                 nearMiss.BlocksBit = blocksBit;
                                 nearMiss.WideMask = wideMask;
                                 nearMiss.UObjectNameOffset = offset;
-                                nearMiss.ObjectsTested = static_cast<uint32_t>(witnessObjects.size());
+                                nearMiss.ObjectsTested = static_cast<uint32_t>(minimumResolved);
                                 nearMiss.NameFieldReadFailures = fieldReadFailures;
                                 nearMiss.InvalidNameIds = invalidNameIds;
                                 nearMiss.NameIdResolveFailures = nameIdResolveFailures;
@@ -2142,6 +2505,12 @@ namespace nextdumper::analysis
                                     ++diagnostics.RejectInternalIndexAlias;
                                     nearMiss.RejectGateMask |=
                                         NamePoolWitnessGateMask(NamePoolWitnessRejectGate::InternalIndexAlias);
+                                }
+                                if (supplementalNameContradiction)
+                                {
+                                    ++diagnostics.RejectSupplementalNameContradiction;
+                                    nearMiss.RejectGateMask |=
+                                        NamePoolWitnessGateMask(NamePoolWitnessRejectGate::SupplementalNameContradiction);
                                 }
                                 nearMiss.EntryHeaderOffset = fields.HeaderOffset;
                                 nearMiss.EntryStringOffset = fields.StringOffset;
@@ -2360,7 +2729,7 @@ namespace nextdumper::analysis
                                 }
                                 witness.UObjectNameOffset = offset;
                                 witness.InternalIndexOffset = store.Layout.IndexOffset;
-                                witness.ObjectsTested = static_cast<uint32_t>(witnessObjects.size());
+                                witness.ObjectsTested = static_cast<uint32_t>(minimumResolved);
                                 witness.NamesResolved = static_cast<uint32_t>(samples.size());
                                 witness.UniqueNames = static_cast<uint32_t>(uniqueNames.size());
                                 witness.BlocksWitnessed = static_cast<uint32_t>(blocks.size());
@@ -2448,7 +2817,7 @@ namespace nextdumper::analysis
 
         UObjectLayoutContract CalibrateUObject(const LimitedMemoryView &memory, NameResolver &names,
                                                const StoreObservation &store, const HeaderCandidate &header,
-                                               const ScanStats &full, ObjectSeedEvidence &seed,
+                                               const ScanStats &full, bool objectStoreValidated, ObjectSeedEvidence &seed,
                                                const ObjectContractScanOptions &options,
                                                size_t &remainingFieldReads,
                                                std::span<const NameValidation> nameValidations,
@@ -2538,7 +2907,7 @@ namespace nextdumper::analysis
                 bool searchComplete = true;
                 bool ambiguous = false;
                 std::vector<NamePoolWitness> witnesses = FindProvisionalNamePoolWitnesses(
-                    memory, store, header, full, nameValidations, remainingNamePoolWitnessCandidates,
+                    memory, store, header, full, objectStoreValidated, nameValidations, remainingNamePoolWitnessCandidates,
                     searchComplete, ambiguous, namePoolWitnessDiagnostics);
                 namePoolWitnessSearchComplete = namePoolWitnessSearchComplete && searchComplete;
                 namePoolWitnessAmbiguous = namePoolWitnessAmbiguous || ambiguous;
@@ -3802,7 +4171,10 @@ namespace nextdumper::analysis
             ObjectSeedEvidence &seed = calibration.Seed;
             UObjectLayoutContract uobject =
                 CalibrateUObject(memory, names, work[calibration.StoreIndex].Store, calibration.Header,
-                                 *calibration.Full, seed, options, structuralFieldBudget, nameValidations,
+                                 *calibration.Full,
+                                 result.Contracts[calibration.ContractIndex].PublicationSafe &&
+                                     result.Contracts[calibration.ContractIndex].ObjectArray.Complete(),
+                                 seed, options, structuralFieldBudget, nameValidations,
                                  remainingNamePoolWitnessCandidates,
                                  result.NamePoolWitnesses, result.NamePoolWitnessSearchComplete,
                                  result.NamePoolWitnessAmbiguous, result.NamePoolWitnessStats);

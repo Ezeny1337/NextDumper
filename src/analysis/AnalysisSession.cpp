@@ -218,6 +218,32 @@ namespace nextdumper::analysis
             return "unknown";
         }
 
+        const char *NamePoolWideSearchStopName(NamePoolWideSearchStop stop)
+        {
+            switch (stop)
+            {
+            case NamePoolWideSearchStop::EnoughWideEntries:
+                return "enough-distinct-wide-entries";
+            case NamePoolWideSearchStop::ObjectStoreExhausted:
+                return "object-store-exhausted";
+            case NamePoolWideSearchStop::ObjectBudget:
+                return "object-budget";
+            case NamePoolWideSearchStop::ReadBudget:
+                return "read-budget";
+            case NamePoolWideSearchStop::GlobalReadBudget:
+                return "global-read-budget";
+            case NamePoolWideSearchStop::GenerationChanged:
+                return "generation-changed";
+            case NamePoolWideSearchStop::SnapshotUnconfirmed:
+                return "snapshot-unconfirmed";
+            case NamePoolWideSearchStop::NameContradiction:
+                return "name-contradiction";
+            case NamePoolWideSearchStop::SearchBudget:
+                return "search-budget";
+            }
+            return "unknown";
+        }
+
         std::string DiagnosticToken(std::string value);
 
         std::string ProvisionalCaptureDetail(const NameValidation &validation)
@@ -287,6 +313,7 @@ namespace nextdumper::analysis
             appendGate(NamePoolWitnessRejectGate::WideEntries, "wide");
             appendGate(NamePoolWitnessRejectGate::IndependentAnchor, "anchor");
             appendGate(NamePoolWitnessRejectGate::InternalIndexAlias, "index-alias");
+            appendGate(NamePoolWitnessRejectGate::SupplementalNameContradiction, "supplemental-name");
             std::string nameSamples;
             if (includeNameSamples)
             {
@@ -354,6 +381,62 @@ namespace nextdumper::analysis
                               (nameSamples.empty() ? std::string("none") : nameSamples)
                         : std::string()) +
                    " reject_gates=" + (rejectedGates.empty() ? std::string("none") : rejectedGates);
+        }
+
+        std::string NamePoolWideSearchDetail(const NamePoolWideSearchDiagnostics &search)
+        {
+            std::string addedObjects;
+            for (const NamePoolObjectWitness &sample : search.AddedObjects)
+            {
+                if (!addedObjects.empty())
+                    addedObjects += ";";
+                addedObjects += "index:" + std::to_string(sample.ObjectIndex) +
+                                ",object:" + common::Hex(sample.Object) +
+                                ",name_id:" + std::to_string(sample.RawNameIndex) +
+                                ",block:" + std::to_string(sample.Block) +
+                                ",entry:" + common::Hex(sample.Entry);
+            }
+            const char *evidence = search.Stop == NamePoolWideSearchStop::EnoughWideEntries
+                                       ? "found-pending-fresh-validation"
+                                   : search.Stop == NamePoolWideSearchStop::NameContradiction ? "contradicted"
+                                                                                              : "unknown";
+            return "contract=" + std::to_string(search.ContractIndex) +
+                   " root=" + common::Hex(search.Root) +
+                   " object_root=" + common::Hex(search.ObjectRoot) +
+                   " name_offset=" + std::to_string(search.UObjectNameOffset) +
+                   " stride=" + std::to_string(search.Fields.EntryStride) +
+                   " header_offset=" + std::to_string(search.Fields.HeaderOffset) +
+                   " string_offset=" + std::to_string(search.Fields.StringOffset) +
+                   " length_shift=" + std::to_string(search.Fields.LengthShift) +
+                   " blocks_bit=" + std::to_string(search.Fields.BlocksBit) +
+                   " wide_mask=" + std::to_string(search.Fields.WideMask) +
+                   " original_objects=" + std::to_string(search.OriginalObjects) +
+                   " object_count=" + std::to_string(search.ObjectCount) +
+                   " slots_scanned=" + std::to_string(search.SlotsScanned) +
+                   " objects_checked=" + std::to_string(search.ObjectsChecked) +
+                   " empty_slots=" + std::to_string(search.EmptySlots) +
+                   " original_objects_skipped=" + std::to_string(search.OriginalObjectsSkipped) +
+                   " rejected_objects=" + std::to_string(search.RejectedObjects) +
+                   " unknown_reads=" + std::to_string(search.UnknownReads) +
+                   " read_failures=" + std::to_string(search.ReadFailures) +
+                   " names_resolved=" + std::to_string(search.NamesResolved) +
+                   " unsupported_entries=" + std::to_string(search.UnsupportedEntries) +
+                   " object_budget=" + std::to_string(search.ObjectBudget) +
+                   " read_operations=" + std::to_string(search.ReadOperations) +
+                   " read_budget=" + std::to_string(search.ReadBudget) +
+                   " total_object_budget=" + std::to_string(search.TotalObjectBudget) +
+                   " total_read_budget=" + std::to_string(search.TotalReadBudget) +
+                   " search_budget=" + std::to_string(search.SearchBudget) +
+                   " wide_before=" + std::to_string(search.WideEntriesBefore) +
+                   " wide_after=" + std::to_string(search.WideEntriesAfter) +
+                   " added_objects=" + std::to_string(search.AddedObjects.size()) +
+                   " stop=" + NamePoolWideSearchStopName(search.Stop) +
+                   " width_evidence=" + evidence +
+                   " snapshot_changed=" + std::to_string(search.SnapshotChanged) +
+                   " contradicting_object=" + std::to_string(search.ContradictingObjectIndex) +
+                   " contradicting_name_id=" + std::to_string(search.ContradictingNameIndex) +
+                   " contradiction=" + (search.ContradictionReason.empty() ? "none" : search.ContradictionReason) +
+                   " wide_object_entries=" + (addedObjects.empty() ? "none" : addedObjects);
         }
 
         std::string NamePoolProvisionalDetail(const NameValidation &validation)
@@ -1538,6 +1621,18 @@ namespace nextdumper::analysis
                          std::to_string(objectScan.NamePoolWitnessStats.RejectIndependentAnchor) +
                          " reject_index_alias=" +
                          std::to_string(objectScan.NamePoolWitnessStats.RejectInternalIndexAlias) +
+                         " reject_supplemental_name=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.RejectSupplementalNameContradiction) +
+                         " wide_search_eligible=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.WideSearchEligibleCandidates) +
+                         " wide_search_skipped=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.WideSearchCandidatesSkipped) +
+                         " wide_search_slots=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.WideSearchSlotsScanned) +
+                         " wide_search_reads=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.WideSearchReadOperations) +
+                         " wide_search_records=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.WideSearches.size()) +
                          " fresh_attempts=" +
                          std::to_string(objectScan.NamePoolWitnessStats.FreshConfirmationAttempts) +
                          " fresh_failures=" +
@@ -1574,6 +1669,12 @@ namespace nextdumper::analysis
                     result.Diagnostics.push_back(
                         {DiagnosticSeverity::Info, "ANALYSIS_NAME_POOL_PROVISIONAL",
                          detail});
+                }
+                for (const NamePoolWideSearchDiagnostics &search : objectScan.NamePoolWitnessStats.WideSearches)
+                {
+                    result.Diagnostics.push_back(
+                        {DiagnosticSeverity::Info, "ANALYSIS_NAME_POOL_WIDE_SEARCH",
+                         NamePoolWideSearchDetail(search)});
                 }
                 for (size_t index = 0; index < objectScan.NamePoolWitnessStats.NearMisses.size(); ++index)
                 {
