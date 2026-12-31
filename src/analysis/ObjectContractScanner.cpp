@@ -2074,8 +2074,13 @@ namespace nextdumper::analysis
                                 nearMiss.InternalIndexAliasLimit = samples.empty()
                                                                        ? 0
                                                                        : static_cast<uint32_t>((9 * samples.size() - 1) / 10);
-                                const size_t diagnosticSampleCount = std::min<size_t>(8, samples.size());
+                                const size_t diagnosticSampleCount =
+                                    std::min<size_t>(kMaxNamePoolWitnessSamples, samples.size());
                                 nearMiss.NameSamples.reserve(diagnosticSampleCount);
+                                std::set<uint32_t> diagnosticSampleBlocks;
+                                std::set<std::string> diagnosticSampleUniqueNames;
+                                size_t diagnosticSampleNarrow = 0;
+                                size_t diagnosticSampleWide = 0;
                                 for (size_t sample = 0; sample < diagnosticSampleCount; ++sample)
                                 {
                                     const size_t sampleIndex = diagnosticSampleCount == 1
@@ -2086,7 +2091,16 @@ namespace nextdumper::analysis
                                     nearMiss.NameSamples.push_back({nameSample.ObjectIndex, nameSample.RawIndex,
                                                                     nameSample.Name.Block, nameSample.Name.Wide,
                                                                     nameSample.Name.Text.substr(0, 48)});
+                                    diagnosticSampleBlocks.insert(nameSample.Name.Block);
+                                    diagnosticSampleUniqueNames.insert(nameSample.Name.Text);
+                                    diagnosticSampleWide += nameSample.Name.Wide;
+                                    diagnosticSampleNarrow += !nameSample.Name.Wide;
                                 }
+                                nearMiss.SampledObjects = static_cast<uint32_t>(diagnosticSampleCount);
+                                nearMiss.SampledUniqueNames = static_cast<uint32_t>(diagnosticSampleUniqueNames.size());
+                                nearMiss.SampledBlocks = static_cast<uint32_t>(diagnosticSampleBlocks.size());
+                                nearMiss.SampledNarrowEntries = static_cast<uint32_t>(diagnosticSampleNarrow);
+                                nearMiss.SampledWideEntries = static_cast<uint32_t>(diagnosticSampleWide);
                                 if (samples.size() < minimumResolved)
                                 {
                                     ++diagnostics.RejectResolvedCoverage;

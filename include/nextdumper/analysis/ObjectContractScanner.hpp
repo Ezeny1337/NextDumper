@@ -145,6 +145,11 @@ namespace nextdumper::analysis
         uint32_t BlocksWitnessed = 0;
         uint32_t NarrowEntries = 0;
         uint32_t WideEntries = 0;
+        uint32_t SampledObjects = 0;
+        uint32_t SampledUniqueNames = 0;
+        uint32_t SampledBlocks = 0;
+        uint32_t SampledNarrowEntries = 0;
+        uint32_t SampledWideEntries = 0;
         uint32_t KnownNames = 0;
         std::string KnownNamesPreview;
         uint32_t InternalIndexAliases = 0;

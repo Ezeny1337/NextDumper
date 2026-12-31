@@ -332,6 +332,11 @@ namespace nextdumper::analysis
                    " blocks=" + std::to_string(candidate.BlocksWitnessed) + "/2" +
                    " narrow_entry_sites=" + std::to_string(candidate.NarrowEntries) + "/2" +
                    " wide_entry_sites=" + std::to_string(candidate.WideEntries) + "/2" +
+                   " detailed_samples=" + std::to_string(candidate.SampledObjects) +
+                   " detailed_unique_names=" + std::to_string(candidate.SampledUniqueNames) +
+                   " detailed_blocks=" + std::to_string(candidate.SampledBlocks) +
+                   " detailed_narrow_entries=" + std::to_string(candidate.SampledNarrowEntries) +
+                   " detailed_wide_entries=" + std::to_string(candidate.SampledWideEntries) +
                    " object_known_name_anchors=" + std::to_string(candidate.KnownNames) +
                    " known_name_samples=" +
                    (candidate.KnownNamesPreview.empty() ? std::string("none") : candidate.KnownNamesPreview) +

@@ -2,12 +2,23 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <string_view>
 #include <unordered_set>
 
 namespace nextdumper::ue::schema_probe
 {
     namespace
     {
+        std::string HexAddress(uintptr_t value)
+        {
+            std::array<char, 2 + sizeof(uintptr_t) * 2> buffer{};
+            buffer[0] = '0';
+            buffer[1] = 'x';
+            const auto converted = std::to_chars(buffer.data() + 2, buffer.data() + buffer.size(), value, 16);
+            return converted.ec == std::errc{} ? std::string(buffer.data(), converted.ptr) : std::string("0x0");
+        }
+
         class FreshMemorySource final : public IMemorySource
         {
         public:
@@ -265,6 +276,42 @@ namespace nextdumper::ue::schema_probe
         };
         struct UObjectHeaderCandidate
         {
+            struct OuterSampleTrace
+            {
+                int32_t index = -1;
+                uintptr_t object = 0;
+                uintptr_t rawOuter = 0;
+                uintptr_t outer = 0;
+                bool outerRead = false;
+                bool outerNameReadable = false;
+                bool outerStored = false;
+                uintptr_t outerClass = 0;
+                bool outerClassStored = false;
+            };
+            struct JointSampleTrace
+            {
+                int32_t index = -1;
+                uintptr_t object = 0;
+                std::string outcome;
+                std::string objectName;
+                uint32_t flags = 0;
+                bool flagsRead = false;
+                bool flagsValid = false;
+                bool objectStored = false;
+                uintptr_t classObject = 0;
+                bool classStored = false;
+                std::string className;
+                uintptr_t metaClass = 0;
+                bool metaStored = false;
+                bool metaNameIsClass = false;
+                uintptr_t rawOuter = 0;
+                uintptr_t outer = 0;
+                bool outerNameReadable = false;
+                bool outerStored = false;
+                uintptr_t outerClass = 0;
+                bool outerClassStored = false;
+            };
+
             NameOffsetCandidate name;
             FNameLayoutCandidate fname;
             int32_t internalIndex = -1;
@@ -277,12 +324,129 @@ namespace nextdumper::ue::schema_probe
             size_t uniqueClassNames = 0;
             size_t jointValidSamples = 0;
             size_t jointUniqueNames = 0;
+            size_t jointUniqueClassNames = 0;
             size_t outerStoreMatches = 0;
             size_t outerClassMatches = 0;
+            size_t outerNonNull = 0;
+            size_t outerNulls = 0;
             size_t flagMatches = 0;
             size_t flagsTested = 0;
+            size_t defaultNamed = 0;
+            size_t flagsDefaultTested = 0;
+            size_t flagsDefaultFlagged = 0;
+            size_t jointDefaultNamed = 0;
+            size_t jointDefaultTested = 0;
+            size_t jointDefaultFlagged = 0;
+            size_t jointNonDefaultTested = 0;
+            size_t jointNonDefaultFlagged = 0;
+            size_t jointExactBootstrapFlags = 0;
+            bool jointFlagsValid = false;
+            std::vector<std::string> jointClassNameExamples;
+            std::vector<OuterSampleTrace> outerSampleTrace;
+            std::vector<JointSampleTrace> jointSampleTrace;
         };
         std::vector<UObjectHeaderCandidate> uobjectHeaderCandidates;
+        const auto describeHeaderCandidate = [](const UObjectHeaderCandidate &candidate)
+        {
+            const FNameSchema fname = candidate.fname.Schema();
+            std::string trace;
+            for (const UObjectHeaderCandidate::OuterSampleTrace &sample : candidate.outerSampleTrace)
+            {
+                if (!trace.empty())
+                    trace += ";";
+                trace += "i=" + std::to_string(sample.index) +
+                         ",obj=" + HexAddress(sample.object) +
+                         ",raw=" + HexAddress(sample.rawOuter) +
+                         ",outer=" + HexAddress(sample.outer) +
+                         ",read=" + std::to_string(sample.outerRead) +
+                         ",name=" + std::to_string(sample.outerNameReadable) +
+                         ",store=" + std::to_string(sample.outerStored) +
+                         ",class=" + HexAddress(sample.outerClass) +
+                         ",class_store=" + std::to_string(sample.outerClassStored);
+            }
+            std::string classNames;
+            for (const std::string &name : candidate.jointClassNameExamples)
+            {
+                if (!classNames.empty())
+                    classNames += "|";
+                classNames += name.substr(0, 48);
+            }
+            std::string jointSamples;
+            for (const UObjectHeaderCandidate::JointSampleTrace &sample : candidate.jointSampleTrace)
+            {
+                if (!jointSamples.empty())
+                    jointSamples += ";";
+                jointSamples += "i=" + std::to_string(sample.index) +
+                                ",obj=" + HexAddress(sample.object) +
+                                ",stage=" + sample.outcome +
+                                ",name=" + (sample.objectName.empty() ? std::string("-") : sample.objectName) +
+                                ",flags=" + std::to_string(sample.flags) +
+                                ",flags_read=" + std::to_string(sample.flagsRead) +
+                                ",flags_ok=" + std::to_string(sample.flagsValid) +
+                                ",index_store=" + std::to_string(sample.objectStored) +
+                                ",class=" + HexAddress(sample.classObject) +
+                                ",class_store=" + std::to_string(sample.classStored) +
+                                ",class_name=" + (sample.className.empty() ? std::string("-") : sample.className) +
+                                ",meta=" + HexAddress(sample.metaClass) +
+                                ",meta_store=" + std::to_string(sample.metaStored) +
+                                ",meta_is_Class=" + std::to_string(sample.metaNameIsClass) +
+                                ",raw_outer=" + HexAddress(sample.rawOuter) +
+                                ",outer=" + HexAddress(sample.outer) +
+                                ",outer_name=" + std::to_string(sample.outerNameReadable) +
+                                ",outer_store=" + std::to_string(sample.outerStored) +
+                                ",outer_class=" + HexAddress(sample.outerClass) +
+                                ",outer_class_store=" + std::to_string(sample.outerClassStored);
+            }
+            return "name=" + std::to_string(candidate.name.offset) +
+                   " name_hits=" + std::to_string(candidate.name.hits) +
+                   " name_unique=" + std::to_string(candidate.name.uniqueHits) +
+                   " name_known=" + std::to_string(candidate.name.knownHits) +
+                   " fname_size=" + std::to_string(candidate.fname.size) +
+                   " fname_case=" + std::to_string(candidate.fname.casePreserving) +
+                   " fname_outline=" + std::to_string(candidate.fname.outlineNumber) +
+                   " fname_display_layout=" + std::to_string(static_cast<int>(candidate.fname.displayLayout)) +
+                   " fname_comparison_offset=0" +
+                   " fname_display_offset=" + std::to_string(fname.displayIndex) +
+                   " fname_number_offset=" + std::to_string(fname.number) +
+                   " comparison_hits=" + std::to_string(candidate.fname.comparisonHits) +
+                   " display_hits=" + std::to_string(candidate.fname.displayHits) +
+                   " display_consistent=" + std::to_string(candidate.fname.displayConsistentHits) +
+                   " display_mismatch=" + std::to_string(candidate.fname.displayMismatchHits) +
+                   " fname_unique_names=" + std::to_string(candidate.fname.uniqueNames) +
+                   " number_readable=" + std::to_string(candidate.fname.numberReadable) +
+                   " number_index_matches=" + std::to_string(candidate.fname.numberIndexHits) +
+                   " outlined_number_hits=" + std::to_string(candidate.fname.outlinedNumberHits) +
+                   " index=" + std::to_string(candidate.internalIndex) +
+                   " index_matches=" + std::to_string(candidate.indexMatches) +
+                   " class=" + std::to_string(candidate.classPointer) +
+                   " class_matches=" + std::to_string(candidate.classMatches) +
+                   " meta_class_matches=" + std::to_string(candidate.metaClassMatches) +
+                   " class_unique=" + std::to_string(candidate.uniqueClassNames) +
+                   " outer=" + std::to_string(candidate.outer) +
+                   " outer_nonnull=" + std::to_string(candidate.outerNonNull) +
+                   " outer_nulls=" + std::to_string(candidate.outerNulls) +
+                   " outer_store=" + std::to_string(candidate.outerStoreMatches) +
+                   " outer_class_store=" + std::to_string(candidate.outerClassMatches) +
+                   " flags=" + std::to_string(candidate.flags) +
+                   " flags_hits=" + std::to_string(candidate.flagMatches) +
+                   " flags_tested=" + std::to_string(candidate.flagsTested) +
+                   " default_named=" + std::to_string(candidate.defaultNamed) +
+                   " flags_default_tested=" + std::to_string(candidate.flagsDefaultTested) +
+                   " flags_default_flagged=" + std::to_string(candidate.flagsDefaultFlagged) +
+                   " joint_valid=" + std::to_string(candidate.jointValidSamples) +
+                   " joint_unique_names=" + std::to_string(candidate.jointUniqueNames) +
+                   " joint_unique_classes=" + std::to_string(candidate.jointUniqueClassNames) +
+                   " joint_class_names=" + (classNames.empty() ? std::string("none") : classNames) +
+                   " joint_default_named=" + std::to_string(candidate.jointDefaultNamed) +
+                   " joint_default_tested=" + std::to_string(candidate.jointDefaultTested) +
+                   " joint_default_flagged=" + std::to_string(candidate.jointDefaultFlagged) +
+                   " joint_nondefault_tested=" + std::to_string(candidate.jointNonDefaultTested) +
+                   " joint_nondefault_flagged=" + std::to_string(candidate.jointNonDefaultFlagged) +
+                   " joint_exact_flags=" + std::to_string(candidate.jointExactBootstrapFlags) +
+                   " joint_flags_valid=" + std::to_string(candidate.jointFlagsValid) +
+                   " outer_samples=[" + (trace.empty() ? std::string("none") : trace) + "]" +
+                   " joint_samples=[" + (jointSamples.empty() ? std::string("none") : jointSamples) + "]";
+        };
         const std::array<FNameLayoutCandidate, 5> layoutSeeds = {
             FNameLayoutCandidate{0x8, false, false, FNameDisplayLayout::None},
             FNameLayoutCandidate{0xC, true, false, FNameDisplayLayout::BeforeNumber},
@@ -351,6 +515,24 @@ namespace nextdumper::ue::schema_probe
         constexpr size_t kMaxJointCandidateChecks = 262144;
         size_t jointCandidateChecks = 0;
         const uint64_t jointSearchFailuresBefore = memory_.Stats().failures;
+        size_t semanticNameFNameCandidates = 0;
+        size_t indexCandidateOffsets = 0;
+        size_t classCandidatesPassed = 0;
+        size_t outerCandidatesPassed = 0;
+        size_t flagsCandidatesPassed = 0;
+        size_t completeTuplesFound = 0;
+        int32_t bestClassOffset = -1;
+        size_t bestClassMatches = 0;
+        size_t bestClassUniqueNames = 0;
+        int32_t bestOuterOffset = -1;
+        size_t bestOuterNonNull = 0;
+        size_t bestOuterStoreMatches = 0;
+        size_t bestOuterClassMatches = 0;
+        int32_t bestFlagsOffset = -1;
+        size_t bestFlagsTested = 0;
+        size_t bestFlagsHits = 0;
+        size_t bestFlagsDefaultTested = 0;
+        size_t bestFlagsDefaultFlagged = 0;
         for (const NameOffsetCandidate &nameCandidate : nameOffsetCandidates)
         {
             for (FNameLayoutCandidate candidate : layoutSeeds)
@@ -449,16 +631,57 @@ namespace nextdumper::ue::schema_probe
                                               std::to_string(candidate.size) + " case_preserving=" +
                                               std::to_string(candidate.casePreserving) + " outline_number=" +
                                               std::to_string(candidate.outlineNumber) + " comparison_hits=" +
-                                              std::to_string(candidate.comparisonHits) + " required=" +
+                                              std::to_string(candidate.comparisonHits) + " unique_names=" +
+                                              std::to_string(candidate.uniqueNames) + " display_index=" +
+                                              std::to_string(candidate.Schema().displayIndex) + " display_hits=" +
+                                              std::to_string(candidate.displayHits) + " display_consistent=" +
+                                              std::to_string(candidate.displayConsistentHits) + " display_mismatch=" +
+                                              std::to_string(candidate.displayMismatchHits) + " display_none=" +
+                                              std::to_string(candidate.displayNoneHits) + " number_offset=" +
+                                              std::to_string(candidate.Schema().number) + " number_readable=" +
+                                              std::to_string(candidate.numberReadable) + " number_index_matches=" +
+                                              std::to_string(candidate.numberIndexHits) + " outlined_number_hits=" +
+                                              std::to_string(candidate.outlinedNumberHits) + " required=" +
                                               std::to_string(minimumAssociatedSamples));
                     continue;
                 }
-                if ((candidate.casePreserving && !hasPositiveDisplayEvidence(candidate)) ||
-                    candidate.numberIndexHits * 2 > static_cast<int32_t>(samples.size()) ||
-                    (candidate.comparisonHits >= 8 && candidate.nameIndexAliasHits * 10 >= candidate.comparisonHits * 9) ||
-                    (candidate.outlineNumber && candidate.outlinedNumberHits < 2) ||
-                    candidate.comparisonHits < 8 || candidate.uniqueNames < 8)
+                std::string fnameRejectReasons;
+                const auto addFNameRejectReason = [&](std::string_view reason)
+                {
+                    if (!fnameRejectReasons.empty())
+                        fnameRejectReasons += ",";
+                    fnameRejectReasons += reason;
+                };
+                if (candidate.casePreserving && !hasPositiveDisplayEvidence(candidate))
+                    addFNameRejectReason("display-evidence");
+                if (candidate.numberIndexHits * 2 > static_cast<int32_t>(samples.size()))
+                    addFNameRejectReason("number-aliases-index");
+                if (candidate.comparisonHits >= 8 && candidate.nameIndexAliasHits * 10 >= candidate.comparisonHits * 9)
+                    addFNameRejectReason("comparison-aliases-index");
+                if (candidate.outlineNumber && candidate.outlinedNumberHits < 2)
+                    addFNameRejectReason("outlined-number-evidence");
+                if (candidate.comparisonHits < 8)
+                    addFNameRejectReason("comparison-coverage-below-eight");
+                if (candidate.uniqueNames < 8)
+                    addFNameRejectReason("unique-name-diversity-below-eight");
+                if (!fnameRejectReasons.empty())
+                {
+                    report.evidence.push_back("UObject::Name/FName tuple rejected by FName semantic gates; name_offset=" +
+                                              std::to_string(nameCandidate.offset) + " fname_size=" +
+                                              std::to_string(candidate.size) + " case_preserving=" +
+                                              std::to_string(candidate.casePreserving) + " outline_number=" +
+                                              std::to_string(candidate.outlineNumber) + " comparison_hits=" +
+                                              std::to_string(candidate.comparisonHits) + " unique_names=" +
+                                              std::to_string(candidate.uniqueNames) + " display_hits=" +
+                                              std::to_string(candidate.displayHits) + " display_consistent=" +
+                                              std::to_string(candidate.displayConsistentHits) + " display_mismatch=" +
+                                              std::to_string(candidate.displayMismatchHits) + " number_readable=" +
+                                              std::to_string(candidate.numberReadable) + " number_index_matches=" +
+                                              std::to_string(candidate.numberIndexHits) + " outlined_number_hits=" +
+                                              std::to_string(candidate.outlinedNumberHits) + " reject=" + fnameRejectReasons);
                     continue;
+                }
+                ++semanticNameFNameCandidates;
 
                 const auto overlapsCandidate = [](int32_t left, int32_t leftSize, int32_t right, int32_t rightSize)
                 {
@@ -489,7 +712,10 @@ namespace nextdumper::ue::schema_probe
                         (void)objectIndex;
                     }
                     if (matches >= minimumAssociatedSamples)
+                    {
                         indexOffsets.emplace_back(indexOffset, matches);
+                        ++indexCandidateOffsets;
+                    }
                 }
 
                 for (const auto &[indexOffset, indexMatches] : indexOffsets)
@@ -550,17 +776,37 @@ namespace nextdumper::ue::schema_probe
                             classNames.insert(*className);
                         }
                         tuple.uniqueClassNames = classNames.size();
+                        if (tuple.classMatches > bestClassMatches ||
+                            (tuple.classMatches == bestClassMatches && tuple.uniqueClassNames > bestClassUniqueNames))
+                        {
+                            bestClassOffset = classOffset;
+                            bestClassMatches = tuple.classMatches;
+                            bestClassUniqueNames = tuple.uniqueClassNames;
+                        }
                         if (tuple.indexMatches < minimumAssociatedSamples || tuple.classMatches < minimumAssociatedSamples ||
                             tuple.uniqueClassNames < 2)
                             continue;
+                        ++classCandidatesPassed;
                         struct OuterEvidence
                         {
                             int32_t offset = -1;
                             size_t nonNull = 0;
+                            size_t nulls = 0;
                             size_t storeMatches = 0;
                             size_t classMatches = 0;
+                            std::vector<UObjectHeaderCandidate::OuterSampleTrace> samples;
                         };
                         std::vector<OuterEvidence> validOuters;
+                        constexpr size_t kMaxOuterSampleTrace = 12;
+                        std::vector<size_t> outerTraceOrdinals;
+                        const size_t outerTraceCount = std::min(kMaxOuterSampleTrace, samples.size());
+                        if (outerTraceCount == 1)
+                            outerTraceOrdinals.push_back(0);
+                        else if (outerTraceCount > 1)
+                        {
+                            for (size_t traceIndex = 0; traceIndex < outerTraceCount; ++traceIndex)
+                                outerTraceOrdinals.push_back(traceIndex * (samples.size() - 1) / (outerTraceCount - 1));
+                        }
                         for (int32_t outerOffset = pointerSize; outerOffset <= 0x80;
                              outerOffset += pointerSize)
                         {
@@ -571,8 +817,24 @@ namespace nextdumper::ue::schema_probe
                                 continue;
                             OuterEvidence outerEvidence;
                             outerEvidence.offset = outerOffset;
+                            size_t sampleOrdinal = 0;
+                            size_t traceOrdinal = 0;
                             for (const auto &[objectIndex, object] : samples)
                             {
+                                const bool traceThisSample = traceOrdinal < outerTraceOrdinals.size() &&
+                                                             sampleOrdinal == outerTraceOrdinals[traceOrdinal];
+                                UObjectHeaderCandidate::OuterSampleTrace sampleTrace;
+                                sampleTrace.index = objectIndex;
+                                sampleTrace.object = object;
+                                const auto saveSampleTrace = [&]()
+                                {
+                                    if (traceThisSample)
+                                    {
+                                        outerEvidence.samples.push_back(sampleTrace);
+                                        ++traceOrdinal;
+                                    }
+                                    ++sampleOrdinal;
+                                };
                                 if (++jointCandidateChecks > kMaxJointCandidateChecks)
                                 {
                                     report.budgetExhausted = true;
@@ -584,38 +846,86 @@ namespace nextdumper::ue::schema_probe
                                 const auto address = Add(object, outerOffset);
                                 uintptr_t rawOuter = 0;
                                 if (!address || !memory_.Read(*address, rawOuter))
+                                {
+                                    saveSampleTrace();
                                     continue;
+                                }
+                                sampleTrace.rawOuter = rawOuter;
+                                sampleTrace.outerRead = true;
                                 const uintptr_t outer = binding_.decode.objectOuter(rawOuter, *address);
-                                if (!outer || outer == object || !IsReadablePointer(memory_, outer))
+                                sampleTrace.outer = outer;
+                                if (!outer)
+                                {
+                                    ++outerEvidence.nulls;
+                                    saveSampleTrace();
                                     continue;
+                                }
+                                if (outer == object || !IsReadablePointer(memory_, outer))
+                                {
+                                    saveSampleTrace();
+                                    continue;
+                                }
                                 const auto outerNameAddress = Add(outer, nameCandidate.offset);
                                 if (!outerNameAddress || !candidateNames.ReadFName(*outerNameAddress))
+                                {
+                                    saveSampleTrace();
                                     continue;
+                                }
+                                sampleTrace.outerNameReadable = true;
                                 ++outerEvidence.nonNull;
                                 if (!storedObjectAt(outer))
+                                {
+                                    saveSampleTrace();
                                     continue;
+                                }
+                                sampleTrace.outerStored = true;
                                 ++outerEvidence.storeMatches;
                                 const auto outerClassAddress = Add(outer, classOffset);
                                 uintptr_t rawOuterClass = 0;
                                 if (!outerClassAddress || !memory_.Read(*outerClassAddress, rawOuterClass))
+                                {
+                                    saveSampleTrace();
                                     continue;
+                                }
                                 const uintptr_t outerClass = binding_.decode.objectClass(rawOuterClass, *outerClassAddress);
+                                sampleTrace.outerClass = outerClass;
                                 if (IsReadablePointer(memory_, outerClass) && storedObjectAt(outerClass))
+                                {
                                     ++outerEvidence.classMatches;
-                                (void)objectIndex;
+                                    sampleTrace.outerClassStored = true;
+                                }
+                                saveSampleTrace();
                             }
                             if (outerEvidence.nonNull >= 3 &&
                                 outerEvidence.storeMatches * 5 >= outerEvidence.nonNull * 4 &&
                                 outerEvidence.classMatches * 5 >= outerEvidence.storeMatches * 4)
+                            {
                                 validOuters.push_back(outerEvidence);
+                                ++outerCandidatesPassed;
+                            }
+                            if (outerEvidence.classMatches > bestOuterClassMatches ||
+                                (outerEvidence.classMatches == bestOuterClassMatches &&
+                                 outerEvidence.storeMatches > bestOuterStoreMatches) ||
+                                (outerEvidence.classMatches == bestOuterClassMatches &&
+                                 outerEvidence.storeMatches == bestOuterStoreMatches &&
+                                 outerEvidence.nonNull > bestOuterNonNull))
+                            {
+                                bestOuterOffset = outerOffset;
+                                bestOuterNonNull = outerEvidence.nonNull;
+                                bestOuterStoreMatches = outerEvidence.storeMatches;
+                                bestOuterClassMatches = outerEvidence.classMatches;
+                            }
                         }
                         if (validOuters.empty())
                             continue;
                         for (const OuterEvidence &outerEvidence : validOuters)
                         {
                             tuple.outer = outerEvidence.offset;
+                            tuple.outerNonNull = outerEvidence.nonNull;
+                            tuple.outerNulls = outerEvidence.nulls;
                             tuple.outerStoreMatches = outerEvidence.storeMatches;
                             tuple.outerClassMatches = outerEvidence.classMatches;
+                            tuple.outerSampleTrace = outerEvidence.samples;
                             const auto overlapsTuple = [&](int32_t offset, int32_t size)
                             {
                                 return overlapsCandidate(offset, size, nameCandidate.offset, candidate.size) ||
@@ -696,14 +1006,28 @@ namespace nextdumper::ue::schema_probe
                                                                ? defaultTested == defaultNamed && defaultFlagged == defaultTested &&
                                                                      (nonDefaultTested == 0 || nonDefaultFlagged * 4 <= nonDefaultTested)
                                                                : exactBootstrapFlags >= 3;
+                                if (hits > bestFlagsHits || (hits == bestFlagsHits && tested > bestFlagsTested))
+                                {
+                                    bestFlagsOffset = flagOffset;
+                                    bestFlagsTested = tested;
+                                    bestFlagsHits = hits;
+                                    bestFlagsDefaultTested = defaultTested;
+                                    bestFlagsDefaultFlagged = defaultFlagged;
+                                }
                                 if (tested >= minimumAssociatedSamples && hits >= 3 && cdoConsistent)
+                                {
                                     validFlags.push_back({flagOffset, tested, hits, defaultTested, defaultFlagged});
+                                    ++flagsCandidatesPassed;
+                                }
                             }
                             for (const FlagEvidence &flagEvidence : validFlags)
                             {
                                 tuple.flags = flagEvidence.offset;
                                 tuple.flagsTested = flagEvidence.tested;
                                 tuple.flagMatches = flagEvidence.hits;
+                                tuple.defaultNamed = defaultNamed;
+                                tuple.flagsDefaultTested = flagEvidence.defaultNamed;
+                                tuple.flagsDefaultFlagged = flagEvidence.defaultFlagged;
                                 size_t jointValid = 0;
                                 size_t jointDefaultNamed = 0;
                                 size_t jointDefaultTested = 0;
@@ -713,8 +1037,38 @@ namespace nextdumper::ue::schema_probe
                                 size_t jointExactBootstrapFlags = 0;
                                 std::unordered_set<std::string> jointNames;
                                 std::unordered_set<std::string> jointClassNames;
+                                constexpr size_t kMaxJointSampleTrace = 16;
+                                std::vector<size_t> jointTraceOrdinals;
+                                const size_t jointTraceCount = std::min(kMaxJointSampleTrace, samples.size());
+                                if (jointTraceCount == 1)
+                                    jointTraceOrdinals.push_back(0);
+                                else if (jointTraceCount > 1)
+                                {
+                                    for (size_t traceIndex = 0; traceIndex < jointTraceCount; ++traceIndex)
+                                        jointTraceOrdinals.push_back(traceIndex * (samples.size() - 1) /
+                                                                     (jointTraceCount - 1));
+                                }
+                                size_t jointSampleOrdinal = 0;
+                                size_t jointTraceOrdinal = 0;
+                                tuple.jointSampleTrace.clear();
                                 for (const auto &[objectIndex, object] : samples)
                                 {
+                                    const bool traceThisSample = jointTraceOrdinal < jointTraceOrdinals.size() &&
+                                                                 jointSampleOrdinal == jointTraceOrdinals[jointTraceOrdinal];
+                                    UObjectHeaderCandidate::JointSampleTrace sampleTrace;
+                                    sampleTrace.index = objectIndex;
+                                    sampleTrace.object = object;
+                                    sampleTrace.outcome = "name";
+                                    const auto saveJointSampleTrace = [&](std::string_view outcome)
+                                    {
+                                        if (traceThisSample)
+                                        {
+                                            sampleTrace.outcome = std::string(outcome);
+                                            tuple.jointSampleTrace.push_back(sampleTrace);
+                                            ++jointTraceOrdinal;
+                                        }
+                                        ++jointSampleOrdinal;
+                                    };
                                     if (++jointCandidateChecks > kMaxJointCandidateChecks)
                                     {
                                         report.budgetExhausted = true;
@@ -728,24 +1082,40 @@ namespace nextdumper::ue::schema_probe
                                                                 ? candidateNames.ReadFName(*objectNameAddress)
                                                                 : std::nullopt;
                                     if (!objectName || objectName->empty())
+                                    {
+                                        saveJointSampleTrace("name-unreadable");
                                         continue;
+                                    }
+                                    sampleTrace.objectName = objectName->substr(0, 48);
                                     const bool isDefault = objectName->rfind("Default__", 0) == 0;
                                     jointDefaultNamed += isDefault;
 
                                     const auto flagsAddress = Add(object, flagEvidence.offset);
                                     int32_t rawFlags = 0;
                                     if (!flagsAddress || !memory_.Read(*flagsAddress, rawFlags))
+                                    {
+                                        saveJointSampleTrace("flags-unreadable");
                                         continue;
+                                    }
+                                    sampleTrace.flagsRead = true;
                                     const uint32_t flags = static_cast<uint32_t>(binding_.decode.objectFlags(rawFlags, *flagsAddress));
+                                    sampleTrace.flags = flags;
                                     if ((flags & 0xFFFF0000u) != 0 || (flags & 1u) == 0)
+                                    {
+                                        saveJointSampleTrace("flags-invalid");
                                         continue;
+                                    }
+                                    sampleTrace.flagsValid = true;
                                     jointExactBootstrapFlags += flags == 0x43u;
                                     if (isDefault)
                                     {
                                         ++jointDefaultTested;
                                         jointDefaultFlagged += (flags & 0x10u) != 0;
                                         if ((flags & 0x10u) == 0)
+                                        {
+                                            saveJointSampleTrace("default-flag-missing");
                                             continue;
+                                        }
                                     }
                                     else
                                     {
@@ -754,57 +1124,136 @@ namespace nextdumper::ue::schema_probe
                                     }
 
                                     if (!storedObjectAt(object))
+                                    {
+                                        saveJointSampleTrace("object-index-store-mismatch");
                                         continue;
+                                    }
+                                    sampleTrace.objectStored = true;
                                     const auto classAddress = Add(object, classOffset);
                                     uintptr_t rawClass = 0;
                                     if (!classAddress || !memory_.Read(*classAddress, rawClass))
+                                    {
+                                        saveJointSampleTrace("class-unreadable");
                                         continue;
+                                    }
                                     const uintptr_t classObject = binding_.decode.objectClass(rawClass, *classAddress);
-                                    if (!IsReadablePointer(memory_, classObject) || !storedObjectAt(classObject))
+                                    sampleTrace.classObject = classObject;
+                                    if (!IsReadablePointer(memory_, classObject))
+                                    {
+                                        saveJointSampleTrace("class-pointer-invalid");
                                         continue;
+                                    }
+                                    if (!storedObjectAt(classObject))
+                                    {
+                                        saveJointSampleTrace("class-not-in-store");
+                                        continue;
+                                    }
+                                    sampleTrace.classStored = true;
                                     const auto classNameAddress = Add(classObject, nameCandidate.offset);
                                     const auto className = classNameAddress
                                                                ? candidateNames.ReadFName(*classNameAddress)
                                                                : std::nullopt;
                                     if (!className || className->empty())
+                                    {
+                                        saveJointSampleTrace("class-name-unreadable");
                                         continue;
+                                    }
+                                    sampleTrace.className = className->substr(0, 48);
                                     const auto metaAddress = Add(classObject, classOffset);
                                     uintptr_t rawMeta = 0;
                                     if (!metaAddress || !memory_.Read(*metaAddress, rawMeta))
+                                    {
+                                        saveJointSampleTrace("metaclass-unreadable");
                                         continue;
+                                    }
                                     const uintptr_t metaClass = binding_.decode.objectClass(rawMeta, *metaAddress);
-                                    if (!IsReadablePointer(memory_, metaClass) || !storedObjectAt(metaClass))
+                                    sampleTrace.metaClass = metaClass;
+                                    if (!IsReadablePointer(memory_, metaClass))
+                                    {
+                                        saveJointSampleTrace("metaclass-pointer-invalid");
                                         continue;
+                                    }
+                                    if (!storedObjectAt(metaClass))
+                                    {
+                                        saveJointSampleTrace("metaclass-not-in-store");
+                                        continue;
+                                    }
+                                    sampleTrace.metaStored = true;
                                     const auto metaNameAddress = Add(metaClass, nameCandidate.offset);
-                                    if (!metaNameAddress ||
-                                        candidateNames.ReadFName(*metaNameAddress) != std::optional<std::string>("Class"))
+                                    if (!metaNameAddress)
+                                    {
+                                        saveJointSampleTrace("metaclass-name-address-invalid");
                                         continue;
+                                    }
+                                    const auto metaName = candidateNames.ReadFName(*metaNameAddress);
+                                    if (!metaName || *metaName != "Class")
+                                    {
+                                        saveJointSampleTrace("metaclass-name-not-Class");
+                                        continue;
+                                    }
+                                    sampleTrace.metaNameIsClass = true;
 
                                     const auto outerAddress = Add(object, outerEvidence.offset);
                                     uintptr_t rawOuter = 0;
                                     if (!outerAddress || !memory_.Read(*outerAddress, rawOuter))
+                                    {
+                                        saveJointSampleTrace("outer-unreadable");
                                         continue;
+                                    }
+                                    sampleTrace.rawOuter = rawOuter;
                                     const uintptr_t outer = binding_.decode.objectOuter(rawOuter, *outerAddress);
+                                    sampleTrace.outer = outer;
                                     if (outer != 0)
                                     {
-                                        if (outer == object || !IsReadablePointer(memory_, outer) ||
-                                            !storedObjectAt(outer))
+                                        if (outer == object || !IsReadablePointer(memory_, outer))
+                                        {
+                                            saveJointSampleTrace("outer-pointer-invalid");
                                             continue;
+                                        }
+                                        if (!storedObjectAt(outer))
+                                        {
+                                            saveJointSampleTrace("outer-not-in-store");
+                                            continue;
+                                        }
+                                        sampleTrace.outerStored = true;
                                         const auto outerNameAddress = Add(outer, nameCandidate.offset);
-                                        if (!outerNameAddress || !candidateNames.ReadFName(*outerNameAddress))
+                                        if (!outerNameAddress)
+                                        {
+                                            saveJointSampleTrace("outer-name-address-invalid");
                                             continue;
+                                        }
+                                        const auto outerName = candidateNames.ReadFName(*outerNameAddress);
+                                        if (!outerName)
+                                        {
+                                            saveJointSampleTrace("outer-name-unreadable");
+                                            continue;
+                                        }
+                                        sampleTrace.outerNameReadable = true;
                                         const auto outerClassAddress = Add(outer, classOffset);
                                         uintptr_t rawOuterClass = 0;
                                         if (!outerClassAddress || !memory_.Read(*outerClassAddress, rawOuterClass))
+                                        {
+                                            saveJointSampleTrace("outer-class-unreadable");
                                             continue;
+                                        }
                                         const uintptr_t outerClass = binding_.decode.objectClass(rawOuterClass, *outerClassAddress);
-                                        if (!IsReadablePointer(memory_, outerClass) || !storedObjectAt(outerClass))
+                                        sampleTrace.outerClass = outerClass;
+                                        if (!IsReadablePointer(memory_, outerClass))
+                                        {
+                                            saveJointSampleTrace("outer-class-pointer-invalid");
                                             continue;
+                                        }
+                                        if (!storedObjectAt(outerClass))
+                                        {
+                                            saveJointSampleTrace("outer-class-not-in-store");
+                                            continue;
+                                        }
+                                        sampleTrace.outerClassStored = true;
                                     }
                                     ++jointValid;
                                     jointNames.insert(*objectName);
                                     jointClassNames.insert(*className);
-                                    (void)objectIndex;
+                                    saveJointSampleTrace("valid");
                                 }
                                 const bool jointFlagsValid = jointDefaultNamed > 0
                                                                  ? jointDefaultTested == jointDefaultNamed &&
@@ -817,6 +1266,23 @@ namespace nextdumper::ue::schema_probe
                                     continue;
                                 tuple.jointValidSamples = jointValid;
                                 tuple.jointUniqueNames = jointNames.size();
+                                tuple.jointUniqueClassNames = jointClassNames.size();
+                                tuple.jointDefaultNamed = jointDefaultNamed;
+                                tuple.jointDefaultTested = jointDefaultTested;
+                                tuple.jointDefaultFlagged = jointDefaultFlagged;
+                                tuple.jointNonDefaultTested = jointNonDefaultTested;
+                                tuple.jointNonDefaultFlagged = jointNonDefaultFlagged;
+                                tuple.jointExactBootstrapFlags = jointExactBootstrapFlags;
+                                tuple.jointFlagsValid = jointFlagsValid;
+                                std::vector<std::string> jointClassNameList(jointClassNames.begin(),
+                                                                            jointClassNames.end());
+                                std::sort(jointClassNameList.begin(), jointClassNameList.end());
+                                for (const std::string &className : jointClassNameList)
+                                {
+                                    if (tuple.jointClassNameExamples.size() >= 8)
+                                        break;
+                                    tuple.jointClassNameExamples.push_back(className);
+                                }
                                 const bool duplicate = std::any_of(uobjectHeaderCandidates.begin(), uobjectHeaderCandidates.end(),
                                                                    [&](const UObjectHeaderCandidate &existing)
                                                                    {
@@ -830,12 +1296,18 @@ namespace nextdumper::ue::schema_probe
                                                                               existing.outer == tuple.outer && existing.flags == tuple.flags;
                                                                    });
                                 if (!duplicate)
+                                {
                                     uobjectHeaderCandidates.push_back(tuple);
+                                    ++completeTuplesFound;
+                                }
                                 if (uobjectHeaderCandidates.size() >= 2)
                                 {
                                     report.ambiguous = true;
                                     report.failures.push_back("multiple complete UObject Name/FName/Index/Class/Outer/Flags tuples remain; checks=" +
-                                                              std::to_string(jointCandidateChecks));
+                                                              std::to_string(jointCandidateChecks) +
+                                                              " samples=" + std::to_string(samples.size()) +
+                                                              " candidate0={" + describeHeaderCandidate(uobjectHeaderCandidates[0]) +
+                                                              "} candidate1={" + describeHeaderCandidate(uobjectHeaderCandidates[1]) + "}");
                                     return false;
                                 }
                             }
@@ -856,6 +1328,21 @@ namespace nextdumper::ue::schema_probe
             report.failures.push_back("UObject::Name and FName physical candidates have no combined semantic solution; name_offsets=" +
                                       std::to_string(nameOffsetCandidates.size()) +
                                       " fname_layout_seeds=" + std::to_string(layoutSeeds.size()) +
+                                      " semantic_name_fname_candidates=" + std::to_string(semanticNameFNameCandidates) +
+                                      " index_candidate_offsets=" + std::to_string(indexCandidateOffsets) +
+                                      " class_candidates_passed=" + std::to_string(classCandidatesPassed) +
+                                      " outer_candidates_passed=" + std::to_string(outerCandidatesPassed) +
+                                      " flags_candidates_passed=" + std::to_string(flagsCandidatesPassed) +
+                                      " complete_tuples=" + std::to_string(completeTuplesFound) +
+                                      " best_class=" + std::to_string(bestClassOffset) + "/" +
+                                      std::to_string(bestClassMatches) + "/" + std::to_string(bestClassUniqueNames) +
+                                      " best_outer=" + std::to_string(bestOuterOffset) + "/" +
+                                      std::to_string(bestOuterNonNull) + "/" + std::to_string(bestOuterStoreMatches) +
+                                      "/" + std::to_string(bestOuterClassMatches) +
+                                      " best_flags=" + std::to_string(bestFlagsOffset) + "/" +
+                                      std::to_string(bestFlagsHits) + "/" + std::to_string(bestFlagsTested) +
+                                      "/" + std::to_string(bestFlagsDefaultTested) + "/" +
+                                      std::to_string(bestFlagsDefaultFlagged) +
                                       " joint_candidate_checks=" + std::to_string(jointCandidateChecks));
             return false;
         }

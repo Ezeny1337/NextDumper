@@ -495,7 +495,10 @@ namespace nextdumper::binding
                             if (progress)
                             {
                                 progress("binding_semantics status=rejected object_root=" + Hex(objectRoot.address) +
-                                         " name_root=" + Hex(nameRoot));
+                                         " name_root=" + Hex(nameRoot) +
+                                         " object_layout={" + DescribeObjectLayout(objectLayout) +
+                                         "} name_candidate_index=" + std::to_string(nameIndex) +
+                                         " name_layout={" + DescribeNameLayout(nameLayout) + "}");
                                 for (const auto &failure : semantics.failures)
                                     progress("binding_semantics failure=" + failure);
                                 for (const auto &evidence : semantics.evidence)
