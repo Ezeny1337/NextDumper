@@ -949,6 +949,9 @@ namespace nextdumper::analysis
                      " block_index_roles=" + std::to_string(recognition.BlockIndexRoles) +
                      " entry_index_roles=" + std::to_string(recognition.EntryIndexRoles) +
                      " block_slot_load_attempts=" + std::to_string(recognition.BlockSlotLoadAttempts) +
+                     " global_base_load_attempts=" + std::to_string(recognition.GlobalBaseLoadAttempts) +
+                     " global_base_pointer_loads=" + std::to_string(recognition.GlobalBasePointerLoads) +
+                     " global_base_other_loads=" + std::to_string(recognition.GlobalBaseOtherLoads) +
                      " block_pointer_loads=" + std::to_string(recognition.BlockPointerLoads) +
                      " entry_combine_candidates=" + std::to_string(recognition.EntryCombineCandidates) +
                      " entry_load_attempts=" + std::to_string(recognition.EntryLoadAttempts) +

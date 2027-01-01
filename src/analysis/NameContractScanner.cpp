@@ -136,7 +136,12 @@ namespace nextdumper::analysis
             RoleKind Kind = RoleKind::None;
             uint64_t InputId = 0;
             int32_t BlocksBit = -1;
+            int32_t BlocksOffset = -1;
             int32_t EntryStride = 0;
+            int32_t HeaderOffset = 0;
+            int32_t StringOffset = 2;
+            int32_t LengthShift = 0;
+            uint16_t WideMask = 0;
             uint8_t Shift = 0;
             uint8_t AddressShift = 0;
             uint8_t Width = 0;
@@ -149,10 +154,12 @@ namespace nextdumper::analysis
             int Argument = -1;
             int IndexArgument = -1;
             int64_t Offset = 0;
+            int64_t ResultOffset = 0;
             uint8_t ArgumentShift = 0;
             uint8_t IndexShift = 0;
             bool Dereference = false;
             bool PageBase = false;
+            bool ValuePageBase = false;
             bool ScalarKnown = false;
             uint64_t Scalar = 0;
             uintptr_t GlobalSite = 0;
@@ -161,6 +168,9 @@ namespace nextdumper::analysis
             uintptr_t EntryIndexSite = 0;
             uintptr_t EntrySite = 0;
             uintptr_t HeaderSite = 0;
+            uintptr_t LengthSite = 0;
+            uintptr_t TestSite = 0;
+            uintptr_t TextSite = 0;
         };
 
         struct TraceStep
@@ -210,12 +220,15 @@ namespace nextdumper::analysis
 
         RoleSnapshot Snapshot(const Role &role)
         {
-            return {role.Kind, role.InputId, role.BlocksBit, role.EntryStride, role.Shift, role.AddressShift,
+            return {role.Kind, role.InputId, role.BlocksBit, role.BlocksOffset, role.EntryStride,
+                    role.HeaderOffset, role.StringOffset, role.LengthShift, role.WideMask,
+                    role.Shift, role.AddressShift,
                     role.Width, role.InputWidth, role.IndexViewWidth, role.IdMask, role.IndexOriginsMatch,
                     role.Global, role.Value.Address, role.Value.Argument, role.Value.IndexArgument, role.Value.Offset,
-                    role.Value.ArgumentShift, role.Value.IndexShift, role.Value.Dereference, role.PageBase,
+                    role.Value.ResultOffset, role.Value.ArgumentShift, role.Value.IndexShift, role.Value.Dereference,
+                    role.PageBase, role.Value.PageBase,
                     role.ScalarKnown, role.Scalar, role.GlobalSite, role.BlockSlotSite, role.TableLoadSite,
-                    role.EntryIndexSite, role.EntrySite, role.HeaderSite};
+                    role.EntryIndexSite, role.EntrySite, role.HeaderSite, role.LengthSite, role.TestSite, role.TextSite};
         }
 
         std::string DescribeRole(const RoleSnapshot &role)
@@ -226,12 +239,19 @@ namespace nextdumper::analysis
             value += "(id=" + std::to_string(role.InputId) + " bit=" + std::to_string(role.BlocksBit) +
                      " shift=" + std::to_string(role.Shift) + " addr_shift=" + std::to_string(role.AddressShift) +
                      " width=" + std::to_string(role.Width) + " input_width=" + std::to_string(role.InputWidth) +
-                     " index_width=" + std::to_string(role.IndexViewWidth) + " stride=" + std::to_string(role.EntryStride) +
-                     " mask=" + Hex(role.IdMask) + " origin=" + std::to_string(role.IndexOriginsMatch) +
+                     " index_width=" + std::to_string(role.IndexViewWidth) +
+                     " blocks_offset=" + std::to_string(role.BlocksOffset) +
+                     " stride=" + std::to_string(role.EntryStride) +
+                     " header_offset=" + std::to_string(role.HeaderOffset) +
+                     " string_offset=" + std::to_string(role.StringOffset) +
+                     " length_shift=" + std::to_string(role.LengthShift) +
+                     " wide_mask=" + Hex(role.WideMask) + " id_mask=" + Hex(role.IdMask) +
+                     " origin=" + std::to_string(role.IndexOriginsMatch) +
                      " arg=" + std::to_string(role.Argument) + " index_arg=" + std::to_string(role.IndexArgument) +
                      " arg_shift=" + std::to_string(role.ArgumentShift) + " index_shift=" + std::to_string(role.IndexShift) +
-                     " offset=" + std::to_string(role.Offset) + " deref=" + std::to_string(role.Dereference) +
-                     " page=" + std::to_string(role.PageBase) + " scalar=" +
+                     " offset=" + std::to_string(role.Offset) + " result_offset=" + std::to_string(role.ResultOffset) +
+                     " deref=" + std::to_string(role.Dereference) + " page=" + std::to_string(role.PageBase) +
+                     " value_page=" + std::to_string(role.ValuePageBase) + " scalar=" +
                      (role.ScalarKnown ? Hex(role.Scalar) : std::string("unknown"));
             if (role.Global != 0)
                 value += " global=" + Hex(role.Global);
@@ -249,6 +269,12 @@ namespace nextdumper::analysis
                 value += " entry_site=" + Hex(role.EntrySite);
             if (role.HeaderSite != 0)
                 value += " header_site=" + Hex(role.HeaderSite);
+            if (role.LengthSite != 0)
+                value += " length_site=" + Hex(role.LengthSite);
+            if (role.TestSite != 0)
+                value += " test_site=" + Hex(role.TestSite);
+            if (role.TextSite != 0)
+                value += " text_site=" + Hex(role.TextSite);
             value += ")";
             return value;
         }
@@ -661,7 +687,6 @@ namespace nextdumper::analysis
 
                 result.FetchedBytes = window.BytesFetched();
                 result.Recognition = recognition_;
-                result.DiagnosticTraces = std::move(diagnosticTraces_);
                 result.Contracts = std::move(contracts_);
                 result.RootHints = std::move(rootHints_);
                 return result;
@@ -680,6 +705,14 @@ namespace nextdumper::analysis
                 return kind == RoleKind::Global || kind == RoleKind::BlockIndex || kind == RoleKind::BlockSlot ||
                        kind == RoleKind::BlockPointer || kind == RoleKind::EntryIndex || kind == RoleKind::Entry ||
                        kind == RoleKind::Header || kind == RoleKind::ArrayWithin || kind == RoleKind::ArrayEntrySlot ||
+                       kind == RoleKind::ArrayEntryPointer || kind == RoleKind::ArrayIndexField || kind == RoleKind::ArrayText;
+            }
+
+            static bool IsFlowRole(RoleKind kind)
+            {
+                return kind == RoleKind::BlockIndex || kind == RoleKind::BlockSlot || kind == RoleKind::BlockPointer ||
+                       kind == RoleKind::EntryIndex || kind == RoleKind::Entry || kind == RoleKind::Header ||
+                       kind == RoleKind::Length || kind == RoleKind::ArrayWithin || kind == RoleKind::ArrayEntrySlot ||
                        kind == RoleKind::ArrayEntryPointer || kind == RoleKind::ArrayIndexField || kind == RoleKind::ArrayText;
             }
 
@@ -732,7 +765,8 @@ namespace nextdumper::analysis
                 traceActive_ = false;
                 traceStage_ = 0;
                 traceSteps_.clear();
-                preTraceSteps_.clear();
+                preTraceCount_ = 0;
+                preTraceWrite_ = 0;
                 traceStopReason_ = "entry-bound";
                 traceStopSite_ = 0;
                 traceProgressAtStart_ = progress;
@@ -773,6 +807,41 @@ namespace nextdumper::analysis
                 return false;
             }
 
+            static bool TraceStartKind(InstructionKind kind)
+            {
+                switch (kind)
+                {
+                case InstructionKind::SetBase:
+                case InstructionKind::AddImmediate:
+                case InstructionKind::AddShiftedRegister:
+                case InstructionKind::AddExtendedRegister:
+                case InstructionKind::LoadLiteral:
+                case InstructionKind::MoveImmediate:
+                case InstructionKind::MoveRegister:
+                case InstructionKind::LogicalShiftRight:
+                case InstructionKind::ArithmeticShiftRight:
+                case InstructionKind::BitfieldInsert:
+                case InstructionKind::BitfieldExtract:
+                case InstructionKind::AndImmediate:
+                    return true;
+                case InstructionKind::Other:
+                case InstructionKind::Load:
+                case InstructionKind::Store:
+                case InstructionKind::LoadPair:
+                case InstructionKind::StorePair:
+                case InstructionKind::SignExtend:
+                case InstructionKind::TestBit:
+                case InstructionKind::Call:
+                case InstructionKind::Branch:
+                case InstructionKind::ConditionalBranch:
+                case InstructionKind::Return:
+                case InstructionKind::Prologue:
+                case InstructionKind::IfThen:
+                    return false;
+                }
+                return false;
+            }
+
             bool HasTraceRole(int reg) const
             {
                 if (reg < 0 || static_cast<size_t>(reg) >= roles_.size())
@@ -784,10 +853,26 @@ namespace nextdumper::analysis
 
             size_t BeginTraceStep(const Instruction &instruction, uintptr_t site, const uint8_t *bytes)
             {
-                const bool hasRole = HasTraceRole(instruction.Base) || HasTraceRole(instruction.Source) ||
-                                     HasTraceRole(instruction.MemoryIndex) || HasTraceRole(instruction.Dest);
-                if ((traceActive_ && traceSteps_.size() >= kMaxTraceSteps) ||
-                    (!TraceRelevantKind(instruction.Kind) && !hasRole))
+                if (traceActive_ && traceSteps_.size() >= kMaxTraceSteps)
+                    return kNoTraceStep;
+                const bool startsTrace = TraceStartKind(instruction.Kind);
+                const bool relevantActiveStep = traceActive_ && TraceRelevantKind(instruction.Kind);
+                bool hasRole = false;
+                if (!startsTrace && !relevantActiveStep)
+                {
+                    if (instruction.Kind == InstructionKind::Load || instruction.Kind == InstructionKind::Store)
+                        hasRole = HasTraceRole(instruction.Base) || HasTraceRole(instruction.Dest);
+                    else if (instruction.Kind == InstructionKind::Other ||
+                             instruction.Kind == InstructionKind::SignExtend ||
+                             instruction.Kind == InstructionKind::LoadPair ||
+                             instruction.Kind == InstructionKind::StorePair)
+                        hasRole = HasTraceRole(instruction.Base) || HasTraceRole(instruction.Source) ||
+                                  HasTraceRole(instruction.Dest) || HasTraceRole(instruction.Dest2);
+                    else
+                        hasRole = HasTraceRole(instruction.Base) || HasTraceRole(instruction.Source) ||
+                                  HasTraceRole(instruction.Dest);
+                }
+                if (!startsTrace && !relevantActiveStep && !hasRole)
                     return kNoTraceStep;
 
                 TraceStep step;
@@ -837,10 +922,11 @@ namespace nextdumper::analysis
                     traceSteps_.push_back(std::move(step));
                     return traceSteps_.size() - 1;
                 }
-                if (preTraceSteps_.size() >= kMaxPrefaceSteps)
-                    preTraceSteps_.erase(preTraceSteps_.begin());
-                preTraceSteps_.push_back(std::move(step));
-                return kPrefaceTraceBit | (preTraceSteps_.size() - 1);
+                const size_t slot = preTraceWrite_;
+                preTraceSteps_[slot] = std::move(step);
+                preTraceWrite_ = (preTraceWrite_ + 1) % kMaxPrefaceSteps;
+                preTraceCount_ = std::min(preTraceCount_ + 1, kMaxPrefaceSteps);
+                return kPrefaceTraceBit | slot;
             }
 
             void CompleteTraceStep(size_t index)
@@ -849,10 +935,9 @@ namespace nextdumper::analysis
                     return;
                 const bool preface = (index & kPrefaceTraceBit) != 0;
                 const size_t stepIndex = index & ~kPrefaceTraceBit;
-                auto &steps = preface ? preTraceSteps_ : traceSteps_;
-                if (stepIndex >= steps.size())
+                if ((!preface && stepIndex >= traceSteps_.size()) || (preface && stepIndex >= kMaxPrefaceSteps))
                     return;
-                TraceStep &step = steps[stepIndex];
+                TraceStep &step = preface ? preTraceSteps_[stepIndex] : traceSteps_[stepIndex];
                 step.SourceAfter = Snapshot(CopyRole(step.Source));
                 step.IndexAfter = Snapshot(CopyRole(step.MemoryIndex));
                 step.DestAfter = Snapshot(CopyRole(step.Dest));
@@ -862,8 +947,12 @@ namespace nextdumper::analysis
                 if (!traceActive_ && traceStage_ != 0)
                 {
                     traceActive_ = true;
-                    traceSteps_ = std::move(preTraceSteps_);
-                    preTraceSteps_.clear();
+                    traceSteps_.clear();
+                    const size_t oldest = preTraceCount_ == kMaxPrefaceSteps ? preTraceWrite_ : 0;
+                    for (size_t offset = 0; offset < preTraceCount_; ++offset)
+                        traceSteps_.push_back(preTraceSteps_[(oldest + offset) % kMaxPrefaceSteps]);
+                    preTraceCount_ = 0;
+                    preTraceWrite_ = 0;
                 }
             }
 
@@ -1055,9 +1144,13 @@ namespace nextdumper::analysis
                         assigned.InputId = ++nextInputId_;
                     const RoleKind previous = roles_[static_cast<size_t>(reg)].Kind;
                     if (IsTrackedRole(previous) && previous != assigned.Kind)
+                    {
                         ++recognition_.TrackedRoleOverwrites;
-                    if (previous != assigned.Kind && (IsTrackedRole(previous) || IsTrackedRole(assigned.Kind)))
+                    }
+                    if (previous != assigned.Kind && (IsFlowRole(previous) || IsFlowRole(assigned.Kind)))
+                    {
                         ++recognition_.RoleTransitions[std::string(RoleName(previous)) + "->" + RoleName(assigned.Kind)];
+                    }
                     if (previous != assigned.Kind && assigned.Kind == RoleKind::BlockIndex)
                         ++recognition_.BlockIndexRoles;
                     if (previous != assigned.Kind && assigned.Kind == RoleKind::EntryIndex)
@@ -1891,7 +1984,7 @@ namespace nextdumper::analysis
                     (base.Kind == RoleKind::ArrayWithin || base.Kind == RoleKind::EntryIndex))
                     std::swap(base, source);
 
-                if (base.Kind != RoleKind::None || source.Kind != RoleKind::None)
+                if (IsFlowRole(base.Kind) || IsFlowRole(source.Kind))
                 {
                     const char *shiftBucket = shift == 0 ? "0" : shift <= 3 ? "1-3"
                                                                             : "4+";
@@ -2059,9 +2152,18 @@ namespace nextdumper::analysis
 
             void ProcessLoad(const Instruction &instruction, const Role &base, uintptr_t site)
             {
-                ++recognition_.LoadBaseRoles[std::string(RoleName(base.Kind)) + ":width" +
-                                             std::to_string(instruction.AccessWidth) +
-                                             ":sign" + std::to_string(instruction.bSignExtends)];
+                if (base.Kind == RoleKind::Global)
+                {
+                    ++recognition_.GlobalBaseLoadAttempts;
+                    if (instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
+                        ++recognition_.GlobalBasePointerLoads;
+                    else
+                        ++recognition_.GlobalBaseOtherLoads;
+                }
+                else if (IsFlowRole(base.Kind))
+                    ++recognition_.LoadBaseRoles[std::string(RoleName(base.Kind)) + ":width" +
+                                                 std::to_string(instruction.AccessWidth) +
+                                                 ":sign" + std::to_string(instruction.bSignExtends)];
                 if (base.Kind == RoleKind::BlockSlot)
                 {
                     ++recognition_.BlockSlotLoadAttempts;
@@ -2657,8 +2759,9 @@ namespace nextdumper::analysis
             uint64_t nextInputId_ = 0;
             NameContractRecognitionStats recognition_;
             std::vector<TraceStep> traceSteps_;
-            std::vector<TraceStep> preTraceSteps_;
-            std::vector<NameContractDiagnosticTrace> diagnosticTraces_;
+            std::array<TraceStep, kMaxPrefaceSteps> preTraceSteps_{};
+            size_t preTraceCount_ = 0;
+            size_t preTraceWrite_ = 0;
             std::map<std::string, size_t> stopSamplesPerReason_;
             FunctionProgress traceProgressAtStart_{};
             uint64_t traceStage_ = 0;

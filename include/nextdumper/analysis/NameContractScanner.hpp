@@ -76,6 +76,9 @@ namespace nextdumper::analysis
         uint64_t EntryCombineOriginMismatch = 0;
         uint64_t EntryCombineMaskInvalid = 0;
         uint64_t BlockSlotLoadAttempts = 0;
+        uint64_t GlobalBaseLoadAttempts = 0;
+        uint64_t GlobalBasePointerLoads = 0;
+        uint64_t GlobalBaseOtherLoads = 0;
         uint64_t EntryLoadAttempts = 0;
         uint64_t UnindexedBlockPointerCombinations = 0;
         uint64_t ConditionalChainWritesInvalidated = 0;
