@@ -1010,6 +1010,7 @@ namespace nextdumper::analysis
                                              static_cast<uint64_t>(functionConfidence_)});
                 contract.Evidence.push_back({EvidenceKind::CodeModeWitness, functionStart_,
                                              static_cast<uint64_t>(functionMode_)});
+                contract.Evidence.push_back({EvidenceKind::CodeScanBoundWitness, functionStart_, functionLimit_});
                 contract.NamePool.BlocksOffset = role.BlocksOffset;
                 contract.NamePool.BlocksBit = role.BlocksBit;
                 contract.NamePool.EntryStride = role.EntryStride;
@@ -1118,6 +1119,7 @@ namespace nextdumper::analysis
                                              static_cast<uint64_t>(functionConfidence_)});
                 contract.Evidence.push_back({EvidenceKind::CodeModeWitness, functionStart_,
                                              static_cast<uint64_t>(functionMode_)});
+                contract.Evidence.push_back({EvidenceKind::CodeScanBoundWitness, functionStart_, functionLimit_});
                 contract.NameArray = {role.BlocksOffset, role.BlocksBit, role.EntryStride,
                                       static_cast<int32_t>(role.EntryIndexOffset), role.StringOffset};
 

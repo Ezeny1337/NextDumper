@@ -1091,12 +1091,36 @@ namespace nextdumper::analysis
                 wideMaskUniquelyAnchoredByNarrowPrefix = compatibleWideMasks == 1 && candidateWideMaskCompatible;
                 narrowPrefixValidated = true;
             }
+            const auto trustedCodeWidthWitness = [&](const EvidenceStep &widthTest)
+            {
+                if (widthTest.Kind != EvidenceKind::WidthTest || widthTest.Site == 0 ||
+                    widthTest.Value != fields.WideMask)
+                    return false;
+                for (const EvidenceStep &entry : contract.Evidence)
+                {
+                    if (entry.Kind != EvidenceKind::FunctionEntryWitness || entry.Site == 0 || entry.Value < 2 ||
+                        widthTest.Site < entry.Site)
+                        continue;
+                    const auto mode = std::find_if(contract.Evidence.begin(), contract.Evidence.end(),
+                                                   [&](const EvidenceStep &step)
+                                                   {
+                                                       return step.Kind == EvidenceKind::CodeModeWitness &&
+                                                              step.Site == entry.Site && step.Value >= 1 && step.Value <= 3;
+                                                   });
+                    const auto bound = std::find_if(contract.Evidence.begin(), contract.Evidence.end(),
+                                                    [&](const EvidenceStep &step)
+                                                    {
+                                                        return step.Kind == EvidenceKind::CodeScanBoundWitness &&
+                                                               step.Site == entry.Site && step.Value > entry.Site;
+                                                    });
+                    if (mode != contract.Evidence.end() && bound != contract.Evidence.end() &&
+                        widthTest.Site < bound->Value)
+                        return true;
+                }
+                return false;
+            };
             const bool codeWidthWitness = std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
-                                                      [&](const EvidenceStep &step)
-                                                      {
-                                                          return step.Kind == EvidenceKind::WidthTest && step.Site != 0 &&
-                                                                 step.Value == fields.WideMask;
-                                                      });
+                                                      trustedCodeWidthWitness);
             std::set<uintptr_t> objectNameWitnessSites;
             std::set<uintptr_t> wideNameEntryWitnessSites;
             for (const EvidenceStep &step : contract.Evidence)

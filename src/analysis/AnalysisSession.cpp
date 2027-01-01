@@ -1071,6 +1071,15 @@ namespace nextdumper::analysis
                     else if (step.Kind == EvidenceKind::NameWidthDataWitness)
                         contractMessage += " name_width_data_witness=" + common::Hex(step.Site) +
                                            ":" + std::to_string(step.Value);
+                    else if (step.Kind == EvidenceKind::FunctionEntryWitness)
+                        contractMessage += " function_entry_witness=" + common::Hex(step.Site) +
+                                           ":confidence=" + std::to_string(step.Value);
+                    else if (step.Kind == EvidenceKind::CodeModeWitness)
+                        contractMessage += " code_mode_witness=" + common::Hex(step.Site) +
+                                           ":mode=" + std::to_string(step.Value);
+                    else if (step.Kind == EvidenceKind::CodeScanBoundWitness)
+                        contractMessage += " code_scan_bound_witness=" + common::Hex(step.Site) +
+                                           ":end=" + common::Hex(step.Value);
                 }
                 result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_CONTRACT", std::move(contractMessage)});
                 if (validation.ProvisionalCaptureStatus != ProvisionalPoolCaptureStatus::NotAttempted)

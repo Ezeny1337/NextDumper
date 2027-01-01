@@ -652,7 +652,7 @@ namespace nextdumper::analysis
         }
         std::sort(result.executable_.begin(), result.executable_.end());
         size_t mergedCount = 0;
-        for (const auto range : result.executable_)
+        for (const auto &range : result.executable_)
         {
             if (mergedCount != 0 && range.first <= result.executable_[mergedCount - 1].second)
                 result.executable_[mergedCount - 1].second = std::max(result.executable_[mergedCount - 1].second,
