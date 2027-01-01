@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <iterator>
+#include <limits>
+#include <utility>
 #include <vector>
 
 namespace nextdumper::analysis
@@ -21,6 +24,46 @@ namespace nextdumper::analysis
         constexpr uint64_t kMaxProgramHeaderOffset = 1024 * 1024;
         constexpr uint32_t kMaxCieBytes = 256;
         constexpr uint32_t kMaxFdeBytes = 4096;
+        constexpr size_t kMaxEhFrameEntries = 4 * 1024 * 1024;
+
+        bool AddSigned(uint64_t base, int64_t delta, uint64_t &value)
+        {
+            if (delta < 0)
+            {
+                const uint64_t magnitude = static_cast<uint64_t>(-(delta + 1)) + 1;
+                if (base < magnitude)
+                    return false;
+                value = base - magnitude;
+            }
+            else
+            {
+                const uint64_t positive = static_cast<uint64_t>(delta);
+                if (base > UINT64_MAX - positive)
+                    return false;
+                value = base + positive;
+            }
+            return true;
+        }
+
+        bool ContainsBytes(uint64_t address, uint64_t size, uint64_t base, uint64_t end)
+        {
+            return size != 0 && address >= base && address < end && size <= end - address &&
+                   address <= UINTPTR_MAX && size - 1 <= UINTPTR_MAX - address;
+        }
+
+        void AppendSource(std::string &source, const std::string &addition)
+        {
+            if (addition.empty())
+                return;
+            for (size_t found = source.find(addition); found != std::string::npos;
+                 found = source.find(addition, found + 1))
+                if ((found == 0 || source[found - 1] == '+') &&
+                    (found + addition.size() == source.size() || source[found + addition.size()] == '+'))
+                    return;
+            if (!source.empty())
+                source += '+';
+            source += addition;
+        }
 
         uint16_t ReadU16(const uint8_t *data)
         {
@@ -158,6 +201,8 @@ namespace nextdumper::analysis
             while (offset < size && shift < 64)
             {
                 const uint8_t byte = data[offset++];
+                if (shift == 63 && (byte & 0x7E) != 0)
+                    return false;
                 value |= static_cast<uint64_t>(byte & 0x7F) << shift;
                 if ((byte & 0x80) == 0)
                     return true;
@@ -174,6 +219,8 @@ namespace nextdumper::analysis
             while (offset < size && shift < 64)
             {
                 byte = data[offset++];
+                if (shift == 63 && (byte & 0x7F) != 0 && (byte & 0x7F) != 0x7F)
+                    return false;
                 raw |= static_cast<uint64_t>(byte & 0x7F) << shift;
                 shift += 7;
                 if ((byte & 0x80) == 0)
@@ -187,14 +234,16 @@ namespace nextdumper::analysis
             return false;
         }
 
-        bool ParseCie(const MemoryView &memory, uint64_t cie, bool elf64, uint8_t &fdeEncoding)
+        bool ParseCie(const MemoryView &memory, uint64_t cie, bool elf64, uint64_t moduleEnd,
+                      uint8_t &fdeEncoding)
         {
-            if (cie > UINTPTR_MAX || cie > UINTPTR_MAX - 4 - kMaxCieBytes)
+            if (!ContainsBytes(cie, 4, 0, moduleEnd))
                 return false;
 
             uint32_t length = 0;
             const auto lengthRead = memory.ReadBytes(static_cast<uintptr_t>(cie), &length, sizeof(length));
-            if (!lengthRead.Ok() || length < 4 || length > kMaxCieBytes)
+            if (!lengthRead.Ok() || length < 4 || length > kMaxCieBytes ||
+                !ContainsBytes(cie, uint64_t{length} + 4, 0, moduleEnd))
                 return false;
 
             std::array<uint8_t, kMaxCieBytes> body{};
@@ -273,40 +322,11 @@ namespace nextdumper::analysis
         }
     } // namespace
 
-    bool FunctionIndex::ReadStart(size_t index, uint64_t &start) const
+    bool FunctionIndex::ReadFdeRange(uint64_t expectedStart, uint64_t fde, FunctionRange &out,
+                                     bool &conflicted) const
     {
-        if (memory_ == nullptr || index >= count_)
-            return false;
-        const uint64_t offset = static_cast<uint64_t>(index) * kEntryBytes;
-        if (table_ > UINTPTR_MAX - 4 || offset > UINTPTR_MAX - table_ - 4)
-            return false;
-
-        int32_t delta = 0;
-        const auto read = memory_->ReadBytes(static_cast<uintptr_t>(table_ + offset), &delta, sizeof(delta));
-        if (!read.Ok())
-            return false;
-
-        const int64_t value = static_cast<int64_t>(section_) + delta;
-        if (value <= 0 || static_cast<uint64_t>(value) > UINTPTR_MAX)
-            return false;
-        start = static_cast<uint64_t>(value);
-        return start >= moduleBase_ && start < moduleEnd_;
-    }
-
-    bool FunctionIndex::ReadFdeOffset(size_t index, int32_t &offset) const
-    {
-        if (memory_ == nullptr || index >= count_)
-            return false;
-        const uint64_t entryOffset = static_cast<uint64_t>(index) * kEntryBytes;
-        if (table_ > UINTPTR_MAX - 4 || entryOffset > UINTPTR_MAX - table_ - 4)
-            return false;
-        const auto read = memory_->ReadBytes(static_cast<uintptr_t>(table_ + entryOffset + 4), &offset, sizeof(offset));
-        return read.Ok();
-    }
-
-    bool FunctionIndex::ReadFdeRange(uint64_t expectedStart, uint64_t fde, FunctionRange &out) const
-    {
-        if (memory_ == nullptr || fde > UINTPTR_MAX || fde > UINTPTR_MAX - 8)
+        conflicted = false;
+        if (memory_ == nullptr || !ContainsBytes(fde, 8, moduleBase_, moduleEnd_))
             return false;
 
         std::array<uint8_t, 8> header{};
@@ -315,7 +335,8 @@ namespace nextdumper::analysis
             return false;
         const uint32_t length = ReadU32(header.data());
         const uint32_t ciePointer = ReadU32(header.data() + 4);
-        if (length < 12 || length > kMaxFdeBytes || ciePointer == 0)
+        if (length < 12 || length > kMaxFdeBytes || ciePointer == 0 ||
+            !ContainsBytes(fde, uint64_t{length} + 4, moduleBase_, moduleEnd_))
             return false;
 
         const uint64_t cieField = fde + 4;
@@ -326,7 +347,7 @@ namespace nextdumper::analysis
             return false;
 
         uint8_t fdeEncoding = 0;
-        if (!ParseCie(*memory_, cie, elf64_, fdeEncoding))
+        if (!ParseCie(*memory_, cie, elf64_, moduleEnd_, fdeEncoding))
             return false;
 
         size_t initialSize = 0;
@@ -336,60 +357,85 @@ namespace nextdumper::analysis
             return false;
         if (length < 4 + initialSize + initialSize)
             return false;
-        if (initialSize > UINTPTR_MAX - 8 || fde > UINTPTR_MAX - 8 - initialSize * 2)
-            return false;
-
         const uint64_t initialField = fde + 8;
         uint64_t initialValue = 0;
-        if (pcrel && signedValue)
+        if (signedValue)
         {
             int64_t signedInitial = 0;
-            if (!ReadSigned(*memory_, static_cast<uintptr_t>(initialField), initialSize, signedInitial))
+            if (!ReadSigned(*memory_, static_cast<uintptr_t>(initialField), initialSize, signedInitial) ||
+                !AddSigned(pcrel ? initialField : 0, signedInitial, initialValue))
                 return false;
-            initialValue = static_cast<uint64_t>(static_cast<int64_t>(initialField) + signedInitial);
         }
         else
         {
             if (!ReadUnsigned(*memory_, static_cast<uintptr_t>(initialField), initialSize, initialValue))
                 return false;
             if (pcrel)
+            {
+                if (initialValue > UINT64_MAX - initialField)
+                    return false;
                 initialValue += initialField;
+            }
         }
         if (initialValue != expectedStart)
+        {
+            conflicted = true;
             return false;
+        }
 
         uint64_t range = 0;
-        if (!ReadUnsigned(*memory_, static_cast<uintptr_t>(initialField + initialSize), initialSize, range) || range == 0)
+        if (signedValue)
+        {
+            int64_t signedRange = 0;
+            if (!ReadSigned(*memory_, static_cast<uintptr_t>(initialField + initialSize), initialSize, signedRange) ||
+                signedRange <= 0)
+                return false;
+            range = static_cast<uint64_t>(signedRange);
+        }
+        else if (!ReadUnsigned(*memory_, static_cast<uintptr_t>(initialField + initialSize), initialSize, range) ||
+                 range == 0)
+        {
             return false;
+        }
 
+        if (!ContainsBytes(expectedStart, range, moduleBase_, moduleEnd_) ||
+            range > std::numeric_limits<size_t>::max())
+            return false;
         const uint64_t end = expectedStart + range;
-        if (end < expectedStart || end > moduleEnd_ || expectedStart < moduleBase_ ||
-            expectedStart > UINTPTR_MAX || end - 1 > UINTPTR_MAX)
-            return false;
-        if (!memory_->IsExecutable(static_cast<uintptr_t>(expectedStart), 1) ||
-            !memory_->IsExecutable(static_cast<uintptr_t>(end - 1), 1))
+        if (end > ExecutableLimit(expectedStart) ||
+            !memory_->IsExecutable(static_cast<uintptr_t>(expectedStart), static_cast<size_t>(range)))
             return false;
 
+        out = {};
         out.Start = expectedStart;
         out.End = end;
+        out.Mode = CodeMode::Arm64;
+        out.Source = "gnu-eh-frame";
+        out.Confidence = CodeEvidenceConfidence::Authoritative;
+        out.ExtentPrecise = true;
         return true;
     }
 
-    FunctionIndex FunctionIndex::Build(const ImageModel &image, std::string &error)
+    uint64_t FunctionIndex::ExecutableLimit(uint64_t address) const
+    {
+        const auto after = std::upper_bound(executable_.begin(), executable_.end(), address,
+                                            [](uint64_t value, const auto &range)
+                                            { return value < range.first; });
+        if (after == executable_.begin())
+            return 0;
+        const auto &range = *std::prev(after);
+        return address < range.second ? range.second : 0;
+    }
+
+    bool FunctionIndex::ReadEhFrame(const ImageModel &image, std::string &error)
     {
         error.clear();
-        if (!image.IsValid())
-        {
-            error = "image-invalid";
-            return {};
-        }
-
         const MemoryView &memory = image.Memory();
         const uintptr_t base = image.Base();
         if (!memory.IsReadable(base, 16))
         {
             error = "elf-header-unreadable";
-            return {};
+            return false;
         }
 
         std::array<uint8_t, 64> header{};
@@ -397,22 +443,22 @@ namespace nextdumper::analysis
         if (!magicRead.Ok() || std::memcmp(header.data(), "\177ELF", 4) != 0 || header[5] != 1)
         {
             error = "elf-header-invalid";
-            return {};
+            return false;
         }
 
         const bool elf64 = header[4] == 2;
         if (!elf64 && header[4] != 1)
         {
             error = "elf-class-unsupported";
-            return {};
+            return false;
         }
 
         const size_t headerSize = elf64 ? 64 : 52;
         const auto headerRead = memory.ReadBytes(base, header.data(), headerSize);
-        if (!headerRead.Ok())
+        if (!headerRead.Ok() || !elf64 || ReadU16(header.data() + 18) != 183)
         {
-            error = "elf-header-short-read";
-            return {};
+            error = headerRead.Ok() ? "eh-frame-architecture-mismatch" : "elf-header-short-read";
+            return false;
         }
 
         const uint64_t programOffset = elf64 ? ReadU64(header.data() + 0x20) : ReadU32(header.data() + 0x1C);
@@ -421,10 +467,11 @@ namespace nextdumper::analysis
         const size_t expectedEntrySize = elf64 ? 56 : 32;
         if (programEntrySize != expectedEntrySize || programCount == 0 ||
             programCount > kMaxProgramHeaders || programOffset < headerSize ||
-            programOffset > kMaxProgramHeaderOffset || programOffset > UINTPTR_MAX - base)
+            programOffset > kMaxProgramHeaderOffset || programOffset > UINTPTR_MAX - base ||
+            !ContainsBytes(base + programOffset, uint64_t{programCount} * expectedEntrySize, base, image.End()))
         {
             error = "program-headers-invalid";
-            return {};
+            return false;
         }
 
         const size_t programBytes = static_cast<size_t>(programCount) * expectedEntrySize;
@@ -434,7 +481,7 @@ namespace nextdumper::analysis
         if (!programRead.Ok())
         {
             error = "program-headers-unreadable";
-            return {};
+            return false;
         }
 
         bool haveLoad = false;
@@ -461,22 +508,21 @@ namespace nextdumper::analysis
         if (!haveLoad || base < firstLoadVaddr || !haveEhFrame || ehFrameAvailable < kHeaderBytes)
         {
             error = "eh-frame-header-missing";
-            return {};
+            return false;
         }
 
         const uint64_t loadBias = static_cast<uint64_t>(base) - firstLoadVaddr;
         if (ehFrameVaddr > UINTPTR_MAX - loadBias)
         {
             error = "eh-frame-address-overflow";
-            return {};
+            return false;
         }
         const uint64_t section = loadBias + ehFrameVaddr;
-        if (section > UINTPTR_MAX || section > UINTPTR_MAX - kHeaderBytes ||
-            section < base || section >= image.End() ||
+        if (!ContainsBytes(section, kHeaderBytes, base, image.End()) ||
             !memory.IsReadable(static_cast<uintptr_t>(section), kHeaderBytes))
         {
             error = "eh-frame-header-unreadable";
-            return {};
+            return false;
         }
 
         std::array<uint8_t, kHeaderBytes> tableHeader{};
@@ -488,75 +534,45 @@ namespace nextdumper::analysis
             tableHeader[3] != kTableSdata4Datarel)
         {
             error = "eh-frame-encoding-unsupported";
-            return {};
+            return false;
         }
 
         const uint32_t count = ReadU32(tableHeader.data() + 8);
         if (count == 0)
         {
             error = "eh-frame-empty";
-            return {};
+            return false;
         }
-        if (static_cast<uint64_t>(count) * kEntryBytes > ehFrameAvailable - kHeaderBytes)
+        if (count > kMaxEhFrameEntries)
+        {
+            ++budgetHits_;
+            error = "eh-frame-entry-budget-exhausted";
+            return false;
+        }
+        const uint64_t table = section + kHeaderBytes;
+        const uint64_t tableBytes = uint64_t{count} * kEntryBytes;
+        if (tableBytes > ehFrameAvailable - kHeaderBytes ||
+            !ContainsBytes(table, tableBytes, base, image.End()))
         {
             error = "eh-frame-table-truncated";
-            return {};
-        }
-
-        FunctionIndex result;
-        result.memory_ = &memory;
-        result.moduleBase_ = base;
-        result.moduleEnd_ = image.End();
-        result.section_ = section;
-        result.table_ = section + kHeaderBytes;
-        result.count_ = count;
-        result.elf64_ = elf64;
-
-        if (!result.ReadStart(0, result.firstStart_) ||
-            !result.ReadStart(count - 1, result.lastStart_) ||
-            result.firstStart_ > result.lastStart_ ||
-            !memory.IsExecutable(static_cast<uintptr_t>(result.firstStart_), 1) ||
-            !memory.IsExecutable(static_cast<uintptr_t>(result.lastStart_), 1))
-        {
-            error = "eh-frame-starts-invalid";
-            return {};
-        }
-
-        return result;
-    }
-
-    bool FunctionIndex::StartAt(size_t index, uint64_t &start) const
-    {
-        return ReadStart(index, start);
-    }
-
-    bool FunctionIndex::CopyStarts(std::vector<uint64_t> &starts, std::string &error) const
-    {
-        error.clear();
-        if (!IsValid())
-        {
-            error = "function-index-invalid";
-            return false;
-        }
-        if (table_ > UINTPTR_MAX - kEntryBytes || count_ > (UINTPTR_MAX - table_) / kEntryBytes)
-        {
-            error = "function-table-address-overflow";
             return false;
         }
 
-        starts.resize(count_);
         constexpr size_t kChunkEntries = 1024;
         std::array<uint8_t, kChunkEntries * kEntryBytes> buffer{};
+        std::vector<EhFrameEntry> entries;
+        entries.reserve(count);
         size_t done = 0;
-        while (done < count_)
+        uint64_t previousStart = 0;
+        while (done < count)
         {
-            const size_t chunk = std::min(kChunkEntries, count_ - done);
+            const size_t chunk = std::min(kChunkEntries, static_cast<size_t>(count) - done);
             const uint64_t offset = static_cast<uint64_t>(done) * kEntryBytes;
-            const auto read = memory_->ReadBytes(static_cast<uintptr_t>(table_ + offset),
-                                                 buffer.data(), chunk * kEntryBytes);
+            const auto read = memory.ReadBytes(static_cast<uintptr_t>(table + offset),
+                                               buffer.data(), chunk * kEntryBytes);
             if (!read.Ok())
             {
-                error = "function-table-read-failed";
+                error = "eh-frame-table-read-failed";
                 return false;
             }
 
@@ -564,57 +580,493 @@ namespace nextdumper::analysis
             {
                 int32_t delta = 0;
                 std::memcpy(&delta, buffer.data() + index * kEntryBytes, sizeof(delta));
-                const int64_t value = static_cast<int64_t>(section_) + delta;
-                if (value <= 0 || static_cast<uint64_t>(value) > UINTPTR_MAX)
+                int32_t fdeDelta = 0;
+                std::memcpy(&fdeDelta, buffer.data() + index * kEntryBytes + 4, sizeof(fdeDelta));
+                uint64_t start = 0;
+                uint64_t fde = 0;
+                if (!AddSigned(section, delta, start) || !AddSigned(section, fdeDelta, fde) ||
+                    start <= previousStart || (start & 3u) != 0 ||
+                    !ContainsBytes(start, 4, base, image.End()) || ExecutableLimit(start) < start + 4 ||
+                    !ContainsBytes(fde, 8, base, image.End()) ||
+                    !memory.IsReadable(static_cast<uintptr_t>(fde), 8))
                 {
-                    error = "function-table-start-invalid";
+                    discarded_ += count;
+                    error = "eh-frame-starts-invalid";
                     return false;
                 }
-                starts[done + index] = static_cast<uint64_t>(value);
+                previousStart = start;
+                entries.push_back({start, fde});
             }
             done += chunk;
+        }
+        elf64_ = elf64;
+        ehFrames_ = std::move(entries);
+        return true;
+    }
+
+    FunctionIndex FunctionIndex::Build(const ImageModel &image, std::string &error)
+    {
+        std::string rangeError;
+        CodeRangeSet ranges = RecoverCodeRanges(image.Memory(), image.Module(), rangeError);
+        FunctionIndex result = Build(image, ranges, error);
+        if (!rangeError.empty() &&
+            std::find(result.diagnostics_.begin(), result.diagnostics_.end(), rangeError) == result.diagnostics_.end())
+            result.diagnostics_.push_back(rangeError);
+        return result;
+    }
+
+    FunctionIndex FunctionIndex::Build(const ImageModel &image, const CodeRangeSet &ranges, std::string &error)
+    {
+        error.clear();
+        FunctionIndex result;
+        result.complete_ = ranges.Complete;
+        result.rangeStats_ = ranges.Stats;
+        result.budgetHits_ = ranges.Stats.BudgetExhaustions;
+        result.diagnostics_ = ranges.Diagnostics;
+        if (!image.IsValid())
+        {
+            result.complete_ = false;
+            result.diagnostics_.push_back("image-invalid");
+            error = "image-invalid";
+            return result;
+        }
+
+        result.memory_ = &image.Memory();
+        result.moduleBase_ = image.Base();
+        result.moduleEnd_ = image.End();
+        size_t rejectedMappings = 0;
+        for (const auto &segment : image.Module().segments)
+        {
+            if (!segment.executable || segment.end <= segment.start)
+                continue;
+            const uint64_t start = std::max(segment.start, image.Base());
+            const uint64_t end = std::min(segment.end, image.End());
+            if (end <= start || !image.Memory().IsExecutable(static_cast<uintptr_t>(start),
+                                                             static_cast<size_t>(end - start)))
+            {
+                result.complete_ = false;
+                ++rejectedMappings;
+                continue;
+            }
+            result.executable_.emplace_back(start, end);
+        }
+        std::sort(result.executable_.begin(), result.executable_.end());
+        size_t mergedCount = 0;
+        for (const auto range : result.executable_)
+        {
+            if (mergedCount != 0 && range.first <= result.executable_[mergedCount - 1].second)
+                result.executable_[mergedCount - 1].second = std::max(result.executable_[mergedCount - 1].second,
+                                                                      range.second);
+            else
+                result.executable_[mergedCount++] = range;
+        }
+        result.executable_.resize(mergedCount);
+        if (rejectedMappings != 0)
+            result.diagnostics_.push_back("executable-mappings-rejected:" + std::to_string(rejectedMappings));
+        if (result.executable_.empty())
+        {
+            result.complete_ = false;
+            result.diagnostics_.push_back("executable-mappings-unavailable");
+        }
+
+        const auto countSource = [&result](const std::string &source)
+        {
+            const auto found = std::find_if(result.sources_.begin(), result.sources_.end(),
+                                            [&source](const auto &entry)
+                                            { return entry.first == source; });
+            if (found == result.sources_.end())
+                result.sources_.emplace_back(source, 1);
+            else
+                ++found->second;
+        };
+        result.entries_.reserve(ranges.Entries.size());
+        for (FunctionRange entry : ranges.Entries)
+        {
+            if (entry.Source.empty())
+                entry.Source = "unspecified";
+            countSource(entry.Source);
+            const uint64_t limit = result.ExecutableLimit(entry.Start);
+            const bool arm64 = image.Module().architecture == module::ModuleArchitecture::Arm64;
+            const bool arm32 = image.Module().architecture == module::ModuleArchitecture::Arm32;
+            const size_t stride = entry.Mode == CodeMode::Thumb ? 2 : entry.Mode == CodeMode::Arm32 || entry.Mode == CodeMode::Arm64 ? 4
+                                                                                                                                     : 1;
+            if (limit == 0 || entry.Start < image.Base() || entry.Start > UINTPTR_MAX ||
+                (entry.Start & (stride - 1)) != 0 || limit - entry.Start < stride ||
+                (entry.End != 0 && (entry.End <= entry.Start || entry.End > image.End())))
+            {
+                ++result.discarded_;
+                continue;
+            }
+            if ((arm64 && entry.Mode != CodeMode::Unknown && entry.Mode != CodeMode::Arm64) ||
+                (arm32 && entry.Mode == CodeMode::Arm64) || (!arm64 && !arm32))
+            {
+                entry.Conflicted = true;
+                entry.Mode = CodeMode::Unknown;
+                entry.Confidence = CodeEvidenceConfidence::Unknown;
+                ++result.modeConflicts_;
+            }
+            if (entry.End == 0 || entry.End > limit)
+            {
+                entry.End = limit;
+                entry.ExtentPrecise = false;
+            }
+            if (entry.End - entry.Start < stride)
+            {
+                ++result.discarded_;
+                continue;
+            }
+            result.entries_.push_back(std::move(entry));
+        }
+
+        if (image.Module().architecture == module::ModuleArchitecture::Arm64)
+        {
+            std::string ehError;
+            if (result.ReadEhFrame(image, ehError))
+            {
+                result.entries_.reserve(result.entries_.size() + result.ehFrames_.size());
+                for (size_t index = 0; index < result.ehFrames_.size(); ++index)
+                {
+                    FunctionRange entry;
+                    entry.Start = result.ehFrames_[index].Start;
+                    entry.End = result.ExecutableLimit(entry.Start);
+                    if (index + 1 < result.ehFrames_.size())
+                        entry.End = std::min(entry.End, result.ehFrames_[index + 1].Start);
+                    entry.Mode = CodeMode::Arm64;
+                    entry.Source = "gnu-eh-frame";
+                    entry.Confidence = CodeEvidenceConfidence::Authoritative;
+                    result.entries_.push_back(std::move(entry));
+                }
+                const auto found = std::find_if(result.sources_.begin(), result.sources_.end(),
+                                                [](const auto &source)
+                                                { return source.first == "gnu-eh-frame"; });
+                if (found == result.sources_.end())
+                    result.sources_.emplace_back("gnu-eh-frame", result.ehFrames_.size());
+                else
+                    found->second += result.ehFrames_.size();
+            }
+            else
+            {
+                result.diagnostics_.push_back(ehError);
+                if (ehError != "eh-frame-header-missing" && ehError != "eh-frame-empty")
+                    result.complete_ = false;
+            }
+        }
+
+        std::sort(result.entries_.begin(), result.entries_.end(), [](const auto &left, const auto &right)
+                  { return left.Start < right.Start; });
+        std::vector<uint64_t> preciseClaims;
+        preciseClaims.reserve(result.entries_.size());
+        mergedCount = 0;
+        for (size_t begin = 0; begin < result.entries_.size();)
+        {
+            size_t end = begin + 1;
+            while (end < result.entries_.size() && result.entries_[end].Start == result.entries_[begin].Start)
+                ++end;
+            FunctionRange entry = std::move(result.entries_[begin]);
+            uint64_t preciseEnd = entry.ExtentPrecise ? entry.End : 0;
+            bool modeConflict = false;
+            bool entryConflict = entry.Conflicted;
+            for (size_t index = begin + 1; index < end; ++index)
+            {
+                const FunctionRange &other = result.entries_[index];
+                AppendSource(entry.Source, other.Source);
+                entry.End = std::min(entry.End, other.End);
+                entryConflict = entryConflict || other.Conflicted;
+                if (other.ExtentPrecise)
+                {
+                    if (preciseEnd != 0 && preciseEnd != other.End)
+                        entryConflict = true;
+                    preciseEnd = other.End;
+                }
+                if (entry.Mode != CodeMode::Unknown && other.Mode != CodeMode::Unknown && entry.Mode != other.Mode)
+                    modeConflict = true;
+                else if (entry.Mode == CodeMode::Unknown && other.Mode != CodeMode::Unknown)
+                {
+                    entry.Mode = other.Mode;
+                    entry.Confidence = other.Confidence;
+                }
+                else if (entry.Mode == other.Mode)
+                    entry.Confidence = std::max(entry.Confidence, other.Confidence);
+            }
+            entry.ExtentPrecise = preciseEnd != 0 && preciseEnd == entry.End;
+            if (modeConflict || entryConflict)
+            {
+                result.modeConflicts_ += modeConflict;
+                result.entryConflicts_ += entryConflict;
+                entry.Conflicted = true;
+                entry.Mode = CodeMode::Unknown;
+                entry.Confidence = CodeEvidenceConfidence::Unknown;
+                entry.ExtentPrecise = false;
+            }
+            preciseClaims.push_back(entry.CanUseForContract() ? preciseEnd : 0);
+            result.entries_[mergedCount++] = std::move(entry);
+            begin = end;
+        }
+        result.entries_.resize(mergedCount);
+
+        // 未知模式区间不是硬边界，只有显式数据、冲突或另一已确认模式能截断入口的上界
+        constexpr std::array<CodeMode, 3> modes{CodeMode::Arm64, CodeMode::Arm32, CodeMode::Thumb};
+        std::array<std::vector<std::pair<uint64_t, uint64_t>>, modes.size()> barriers;
+        for (const auto &range : ranges.Ranges)
+        {
+            if (range.End <= range.Start)
+                continue;
+            for (size_t index = 0; index < modes.size(); ++index)
+                if (range.Conflicted || range.Mode == CodeMode::Data ||
+                    (range.HasConfirmedMode() && range.Mode != modes[index]))
+                    barriers[index].emplace_back(range.Start, range.End);
+        }
+        for (auto &modeBarriers : barriers)
+        {
+            std::sort(modeBarriers.begin(), modeBarriers.end());
+            size_t count = 0;
+            for (const auto &barrier : modeBarriers)
+            {
+                if (count != 0 && barrier.first <= modeBarriers[count - 1].second)
+                    modeBarriers[count - 1].second = std::max(modeBarriers[count - 1].second, barrier.second);
+                else
+                    modeBarriers[count++] = barrier;
+            }
+            modeBarriers.resize(count);
+        }
+        for (size_t index = 0; index < result.entries_.size(); ++index)
+        {
+            FunctionRange &entry = result.entries_[index];
+            const auto mode = std::find(modes.begin(), modes.end(), entry.Mode);
+            if (mode == modes.end())
+                continue;
+            const auto &modeBarriers = barriers[static_cast<size_t>(mode - modes.begin())];
+            const auto barrier = std::lower_bound(modeBarriers.begin(), modeBarriers.end(), entry.Start,
+                                                  [](const auto &range, uint64_t start)
+                                                  { return range.second <= start; });
+            if (barrier == modeBarriers.end())
+                continue;
+            if (barrier->first <= entry.Start)
+            {
+                if (!entry.Conflicted)
+                    ++result.modeConflicts_;
+                entry.Conflicted = true;
+                entry.Mode = CodeMode::Unknown;
+                entry.Confidence = CodeEvidenceConfidence::Unknown;
+                entry.ExtentPrecise = false;
+                preciseClaims[index] = 0;
+                AppendSource(entry.Source, "code-mode-conflict");
+            }
+            else
+            {
+                if (barrier->first < entry.End)
+                {
+                    entry.End = barrier->first;
+                    entry.ExtentPrecise = false;
+                }
+                if (preciseClaims[index] > barrier->first)
+                    preciseClaims[index] = barrier->first;
+            }
+        }
+
+        // 两个可信入口不能同时声称互相重叠的精确函数范围
+        size_t preciseIndex = result.entries_.size();
+        uint64_t preciseEnd = 0;
+        const auto conflictEntry = [&result](size_t index)
+        {
+            FunctionRange &entry = result.entries_[index];
+            if (!entry.Conflicted)
+                ++result.entryConflicts_;
+            entry.Conflicted = true;
+            entry.Mode = CodeMode::Unknown;
+            entry.Confidence = CodeEvidenceConfidence::Unknown;
+            entry.ExtentPrecise = false;
+            AppendSource(entry.Source, "entry-overlap-conflict");
+        };
+        for (size_t index = 0; index < result.entries_.size(); ++index)
+        {
+            const FunctionRange &entry = result.entries_[index];
+            if (!entry.CanUseForContract())
+                continue;
+            if (entry.Start < preciseEnd)
+            {
+                conflictEntry(preciseIndex);
+                conflictEntry(index);
+            }
+            if (preciseClaims[index] > preciseEnd)
+            {
+                preciseIndex = index;
+                preciseEnd = preciseClaims[index];
+            }
+        }
+        uint64_t nextTrusted = 0;
+        for (size_t index = result.entries_.size(); index-- > 0;)
+        {
+            FunctionRange &entry = result.entries_[index];
+            if (nextTrusted != 0 && entry.End > nextTrusted)
+            {
+                entry.End = nextTrusted;
+                entry.ExtentPrecise = false;
+            }
+            if (entry.CanUseForContract())
+                nextTrusted = entry.Start;
+        }
+        for (size_t index = 0; index < result.entries_.size(); ++index)
+            if (result.entries_[index].CanUseForContract())
+                result.trusted_.push_back(index);
+            else
+                ++result.untrustedEntries_;
+        if (result.untrustedEntries_ != 0)
+            result.complete_ = false;
+
+        if (!result.IsValid())
+            error = "trusted-function-entries-missing";
+        else if (!result.complete_)
+            error = "function-index-incomplete";
+        return result;
+    }
+
+    uint64_t FunctionIndex::FirstStart() const
+    {
+        return trusted_.empty() ? 0 : entries_[trusted_.front()].Start;
+    }
+
+    uint64_t FunctionIndex::LastStart() const
+    {
+        return trusted_.empty() ? 0 : entries_[trusted_.back()].Start;
+    }
+
+    bool FunctionIndex::StartAt(size_t index, uint64_t &start) const
+    {
+        if (index >= trusted_.size())
+            return false;
+        start = entries_[trusted_[index]].Start;
+        return true;
+    }
+
+    bool FunctionIndex::EntryAt(size_t index, FunctionRange &out) const
+    {
+        if (index >= trusted_.size())
+            return false;
+        out = entries_[trusted_[index]];
+        return true;
+    }
+
+    bool FunctionIndex::GetEntry(uint64_t start, FunctionRange &out) const
+    {
+        const auto entry = std::lower_bound(entries_.begin(), entries_.end(), start,
+                                            [](const auto &range, uint64_t value)
+                                            { return range.Start < value; });
+        if (entry == entries_.end() || entry->Start != start)
+            return false;
+        out = *entry;
+        return true;
+    }
+
+    bool FunctionIndex::ContainsStart(uint64_t start) const
+    {
+        FunctionRange entry;
+        return GetEntry(start, entry) && entry.CanUseForContract();
+    }
+
+    bool FunctionIndex::CopyStarts(std::vector<uint64_t> &starts, std::string &error) const
+    {
+        starts.clear();
+        error.clear();
+        if (!IsValid())
+        {
+            error = "function-index-invalid";
+            return false;
+        }
+        starts.reserve(trusted_.size());
+        uint64_t previous = 0;
+        for (size_t index : trusted_)
+        {
+            const FunctionRange &entry = entries_[index];
+            if (!entry.CanUseForContract() || entry.Start <= previous ||
+                !ContainsBytes(entry.Start, entry.End - entry.Start, moduleBase_, moduleEnd_) ||
+                entry.End > ExecutableLimit(entry.Start))
+            {
+                starts.clear();
+                error = "function-entries-invalid";
+                return false;
+            }
+            starts.push_back(entry.Start);
+            previous = entry.Start;
         }
         return true;
     }
 
     bool FunctionIndex::Find(uint64_t address, FunctionRange &out) const
     {
-        if (!IsValid() || address < firstStart_ || address > lastStart_)
+        if (!IsValid() || address < moduleBase_ || address >= moduleEnd_)
+            return false;
+        const auto after = std::upper_bound(entries_.begin(), entries_.end(), address,
+                                            [](uint64_t value, const auto &entry)
+                                            { return value < entry.Start; });
+        if (after == entries_.begin())
+            return false;
+        const FunctionRange &entry = *std::prev(after);
+        if (!entry.CanUseForContract() || address >= entry.End)
             return false;
 
-        size_t low = 0;
-        size_t high = count_;
-        while (low < high)
+        FunctionRange range = entry;
+        const auto fde = std::lower_bound(ehFrames_.begin(), ehFrames_.end(), entry.Start,
+                                          [](const auto &frame, uint64_t value)
+                                          { return frame.Start < value; });
+        if (fde != ehFrames_.end() && fde->Start == entry.Start)
         {
-            const size_t mid = low + (high - low) / 2;
-            uint64_t start = 0;
-            if (!ReadStart(mid, start))
+            FunctionRange decoded;
+            bool conflicted = false;
+            if (ReadFdeRange(entry.Start, fde->Fde, decoded, conflicted))
+            {
+                if (entry.ExtentPrecise && entry.End != decoded.End)
+                    return false;
+                range.End = std::min(entry.End, decoded.End);
+                range.ExtentPrecise = range.End == decoded.End;
+            }
+            else if (conflicted)
+            {
                 return false;
-            if (start <= address)
-                low = mid + 1;
-            else
-                high = mid;
+            }
         }
-        if (low == 0)
+        if (address >= range.End)
             return false;
-
-        const size_t entry = low - 1;
-        uint64_t start = 0;
-        int32_t fdeOffset = 0;
-        if (!ReadStart(entry, start) || !ReadFdeOffset(entry, fdeOffset))
-            return false;
-
-        const int64_t fdeValue = static_cast<int64_t>(section_) + fdeOffset;
-        if (fdeValue <= 0 || static_cast<uint64_t>(fdeValue) > UINTPTR_MAX)
-            return false;
-        const uint64_t fde = static_cast<uint64_t>(fdeValue);
-        if (fde < moduleBase_ || fde >= moduleEnd_)
-            return false;
-
-        FunctionRange range;
-        if (!ReadFdeRange(start, fde, range) || address < range.Start || address >= range.End)
-            return false;
-        out = range;
+        out = std::move(range);
         return true;
+    }
+
+    std::string FunctionIndex::DescribeStats() const
+    {
+        size_t precise = 0;
+        for (size_t index : trusted_)
+            precise += entries_[index].ExtentPrecise;
+        std::string sources;
+        for (const auto &[source, count] : sources_)
+        {
+            if (!sources.empty())
+                sources += ',';
+            sources += source + ':' + std::to_string(count);
+        }
+        std::string diagnostics;
+        for (const auto &diagnostic : diagnostics_)
+        {
+            if (!diagnostics.empty())
+                diagnostics += ',';
+            diagnostics += diagnostic;
+        }
+        return "sources=" + (sources.empty() ? std::string("none") : sources) +
+               " entries=" + std::to_string(entries_.size()) + " trusted_entries=" + std::to_string(Count()) +
+               " untrusted_entries=" + std::to_string(untrustedEntries_) +
+               " mode_conflicts=" + std::to_string(modeConflicts_) +
+               " entry_conflicts=" + std::to_string(entryConflicts_) + " discarded=" + std::to_string(discarded_) +
+               " extent_precise=" + std::to_string(precise) + " bounded=" + std::to_string(Count() - precise) +
+               " lazy_fdes=" + std::to_string(ehFrames_.size()) + " budget_hits=" + std::to_string(budgetHits_) +
+               " metadata_bytes=" + std::to_string(rangeStats_.MetadataBytesRead) + '/' +
+               std::to_string(rangeStats_.MetadataByteBudget) +
+               " symbols=" + std::to_string(rangeStats_.SymbolsVisited) + '/' + std::to_string(rangeStats_.SymbolBudget) +
+               " exidx=" + std::to_string(rangeStats_.ExidxEntries) + '/' + std::to_string(rangeStats_.ExidxEntryBudget) +
+               " hash_words=" + std::to_string(rangeStats_.HashWordsVisited) + '/' +
+               std::to_string(rangeStats_.HashWordBudget) +
+               " range_conflicts=" + std::to_string(rangeStats_.ConflictRanges) +
+               " range_read_failures=" + std::to_string(rangeStats_.ReadFailures) +
+               " eh_frame_budget=" + std::to_string(kMaxEhFrameEntries) +
+               " complete=" + std::to_string(complete_) +
+               " diagnostics=" + (diagnostics.empty() ? std::string("none") : diagnostics);
     }
 } // namespace nextdumper::analysis
