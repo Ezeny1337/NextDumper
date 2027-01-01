@@ -413,10 +413,14 @@ namespace nextdumper::analysis
     std::unique_ptr<InstructionDecoder> CreateInstructionDecoder(module::ModuleArchitecture architecture,
                                                                  CodeMode mode)
     {
+        if (mode == CodeMode::Data)
+            return nullptr;
         switch (architecture)
         {
         case module::ModuleArchitecture::Arm64:
-            return std::make_unique<Arm64InstructionDecoder>();
+            return mode == CodeMode::Unknown || mode == CodeMode::Arm64
+                       ? std::make_unique<Arm64InstructionDecoder>()
+                       : nullptr;
         case module::ModuleArchitecture::Arm32:
             return CreateArm32Decoder(mode);
         case module::ModuleArchitecture::Unknown:

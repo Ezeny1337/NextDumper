@@ -2,196 +2,486 @@
 
 #include <algorithm>
 #include <array>
-#include <cstring>
+#include <set>
+#include <tuple>
 #include <utility>
+
+#include "ElfCodeEvidence.hpp"
 
 namespace nextdumper::analysis
 {
     namespace
     {
-        constexpr uint32_t kPtLoad = 1;
-        constexpr uint32_t kPtArmExidx = 0x70000001;
-        constexpr size_t kMaxProgramHeaders = 1024;
-        constexpr uint64_t kMaxProgramHeaderOffset = 1024 * 1024;
-        constexpr uint64_t kMaxExidxEntries = 4 * 1024 * 1024;
-
-        uint16_t ReadU16(const uint8_t *data)
+        struct ExecutableRange
         {
-            uint16_t value = 0;
-            std::memcpy(&value, data, sizeof(value));
-            return value;
-        }
-
-        uint32_t ReadU32(const uint8_t *data)
-        {
-            uint32_t value = 0;
-            std::memcpy(&value, data, sizeof(value));
-            return value;
-        }
-
-        uint64_t ReadU64(const uint8_t *data)
-        {
-            uint64_t value = 0;
-            std::memcpy(&value, data, sizeof(value));
-            return value;
-        }
-
-        struct ProgramView
-        {
-            uint32_t Type = 0;
-            uint64_t Offset = 0;
-            uint64_t Vaddr = 0;
-            uint64_t Filesz = 0;
-            uint64_t Memsz = 0;
+            uint64_t Start = 0, End = 0;
         };
 
-        ProgramView ReadProgram(const uint8_t *data, bool elf64)
+        struct ModeSpan
         {
-            ProgramView program;
-            program.Type = ReadU32(data);
-            if (elf64)
-            {
-                program.Offset = ReadU64(data + 8);
-                program.Vaddr = ReadU64(data + 16);
-                program.Filesz = ReadU64(data + 32);
-                program.Memsz = ReadU64(data + 40);
-            }
-            else
-            {
-                program.Offset = ReadU32(data + 4);
-                program.Vaddr = ReadU32(data + 8);
-                program.Filesz = ReadU32(data + 16);
-                program.Memsz = ReadU32(data + 20);
-            }
-            return program;
-        }
+            uint64_t Start = 0, End = 0;
+            CodeMode Mode = CodeMode::Unknown;
+            CodeEvidenceConfidence Confidence = CodeEvidenceConfidence::Unknown;
+            std::string Source;
+            unsigned Priority = 0;
+            bool Precise = false;
+            bool Conflicted = false;
+        };
 
-        uint64_t BackedBytes(uint64_t filesz, uint64_t memsz)
-        {
-            if (filesz == 0)
-                return memsz;
-            return memsz == 0 ? filesz : std::min(filesz, memsz);
-        }
-
-        // PREL31：低 31 位为有符号相对位移，目标 = 字段地址 + 位移
-        bool Prel31Target(uint32_t value, uint64_t fieldAddress, uint64_t &target)
-        {
-            int32_t offset = static_cast<int32_t>(value & 0x7FFFFFFFu);
-            if ((value & 0x40000000u) != 0)
-                offset |= static_cast<int32_t>(0x80000000u);
-            const int64_t resolved = static_cast<int64_t>(fieldAddress) + offset;
-            if (resolved < 0)
-                return false;
-            target = static_cast<uint64_t>(resolved);
-            return true;
-        }
-
-        struct ModeProbe
+        struct StrictPrologue
         {
             CodeMode Mode = CodeMode::Unknown;
-            bool Confident = false;
+            size_t Bytes = 0;
+            const char *Source = "strict-prologue-unavailable";
+            bool Ambiguous = false;
         };
 
-        // 只有命中明确的序言编码才给出确定结论
-        // 否则按 Android ARMv7 以 Thumb 为主的事实给出推断，并标记为不可信
-        // 由解码与契约校验决定该范围是否可用
-        ModeProbe ProbeMode(const MemoryView &memory, uint64_t start, uint64_t end)
+        std::vector<ExecutableRange> ExecutableRanges(const module::ModuleImage &module)
         {
-            ModeProbe probe;
-            if (start + 4 > end)
+            std::vector<ExecutableRange> ranges;
+            for (const auto &segment : module.segments)
+                if (segment.executable && segment.readable && segment.end > segment.start)
+                    ranges.push_back({segment.start, segment.end});
+            std::sort(ranges.begin(), ranges.end(), [](const auto &a, const auto &b)
+                      { return a.Start < b.Start; });
+            std::vector<ExecutableRange> merged;
+            for (const auto &range : ranges)
             {
-                probe.Mode = CodeMode::Thumb;
-                return probe;
+                if (!merged.empty() && range.Start < merged.back().End)
+                    merged.back().End = std::max(merged.back().End, range.End);
+                else
+                    merged.push_back(range);
             }
-            std::array<uint8_t, 4> raw{};
-            if (!memory.ReadBytes(static_cast<uintptr_t>(start), raw.data(), raw.size()).Ok())
-            {
-                probe.Mode = CodeMode::Thumb;
-                return probe;
-            }
-
-            const uint32_t word = ReadU32(raw.data());
-            const uint16_t half = ReadU16(raw.data());
-            // A32：cond=E 的块传送，例如 push {...,lr} 的 E92Dxxxx
-            if ((word & 0xFFFF0000u) == 0xE92D0000u || (word & 0x0E000000u) == 0x0A000000u)
-            {
-                probe.Mode = CodeMode::Arm32;
-                probe.Confident = true;
-                return probe;
-            }
-            // Thumb：16 位 push / mov sp / 32 位前缀
-            if ((half & 0xFE00u) == 0xB400u || (half & 0xFF80u) == 0xB080u || (half >> 11) >= 0x1Du)
-            {
-                probe.Mode = CodeMode::Thumb;
-                probe.Confident = true;
-                return probe;
-            }
-            probe.Mode = CodeMode::Thumb;
-            return probe;
+            return merged;
         }
 
-        // 该地址是否落在可执行段内
-        // exidx 的填充项与损坏项会解析出段外地址
-        // 若直接当作函数起点会生成跨越整个模块的伪区间
-        bool IsExecutableAddress(const module::ModuleImage &module, uint64_t address)
+        uint64_t ExecutableLimit(const std::vector<ExecutableRange> &ranges, uint64_t address)
         {
-            for (const module::ModuleImage::Segment &segment : module.segments)
-            {
-                if (segment.executable && segment.end > segment.start && address >= segment.start &&
-                    address < segment.end)
-                    return true;
-            }
-            return false;
+            const auto at = std::upper_bound(ranges.begin(), ranges.end(), address,
+                                             [](uint64_t value, const auto &range)
+                                             { return value < range.Start; });
+            if (at == ranges.begin())
+                return 0;
+            const auto &range = *std::prev(at);
+            return address < range.End ? range.End : 0;
         }
 
-        // 返回包含该地址的可执行段终点，用于约束区间上界
-        uint64_t ExecutableLimit(const module::ModuleImage &module, uint64_t address)
+        void AddSpan(std::vector<ModeSpan> &spans, const std::vector<ExecutableRange> &executable,
+                     uint64_t start, uint64_t end, CodeMode mode, CodeEvidenceConfidence confidence,
+                     const std::string &source, unsigned priority, bool precise = false, bool conflicted = false)
         {
-            for (const module::ModuleImage::Segment &segment : module.segments)
-            {
-                if (segment.executable && segment.end > segment.start && address >= segment.start &&
-                    address < segment.end)
-                    return segment.end;
-            }
-            return 0;
-        }
-
-        void AppendRange(CodeRangeSet &set, uint64_t start, uint64_t end, CodeMode mode, const char *source,
-                         bool precise)
-        {
-            if (start == 0 || end <= start)
+            if (end <= start)
                 return;
-            CodeRange range;
-            range.Start = start;
-            range.End = end;
-            range.Mode = mode;
-            range.Source = source;
-            range.Precise = precise;
-            set.Ranges.push_back(std::move(range));
+            auto at = std::lower_bound(executable.begin(), executable.end(), start,
+                                       [](const auto &range, uint64_t value)
+                                       { return range.End <= value; });
+            for (; at != executable.end() && at->Start < end; ++at)
+            {
+                const uint64_t low = std::max(start, at->Start), high = std::min(end, at->End);
+                if (high > low)
+                    spans.push_back({low, high, mode, confidence, source, priority,
+                                     precise && low == start && high == end, conflicted});
+            }
         }
 
-        // 相邻且同模式的精确范围合并，减少扫描循环次数
-        void MergeRanges(CodeRangeSet &set)
+        bool SameRangeEvidence(const CodeRange &left, const CodeRange &right)
         {
-            std::sort(set.Ranges.begin(), set.Ranges.end(),
-                      [](const CodeRange &left, const CodeRange &right)
-                      { return left.Start < right.Start; });
-            std::vector<CodeRange> merged;
-            for (const CodeRange &range : set.Ranges)
+            return left.Mode == right.Mode && left.Source == right.Source && left.Precise == right.Precise &&
+                   left.ModeConfidence == right.ModeConfidence && left.ModeSource == right.ModeSource &&
+                   left.Conflicted == right.Conflicted;
+        }
+
+        // mapping 是字节模式证据，函数 size 只提供推断覆盖，不能覆盖 $d 或入口处的硬冲突
+        std::vector<CodeRange> ResolveRanges(const std::vector<ModeSpan> &spans)
+        {
+            struct Event
             {
-                if (!merged.empty())
+                uint64_t Address;
+                size_t Span;
+                bool Add;
+            };
+            std::vector<Event> events;
+            events.reserve(spans.size() * 2);
+            for (size_t index = 0; index < spans.size(); ++index)
+            {
+                events.push_back({spans[index].Start, index, true});
+                events.push_back({spans[index].End, index, false});
+            }
+            std::sort(events.begin(), events.end(), [](const auto &a, const auto &b)
+                      { return std::tie(a.Address, a.Add, a.Span) < std::tie(b.Address, b.Add, b.Span); });
+            std::array<std::set<std::pair<CodeEvidenceConfidence, size_t>>, 4> active;
+            std::array<std::array<size_t, 5>, 4> counts{};
+            std::array<size_t, 4> conflicts{};
+            const auto distinct = [&](unsigned priority)
+            {
+                return std::count_if(counts[priority].begin(), counts[priority].end(),
+                                     [](size_t count)
+                                     { return count != 0; });
+            };
+            const auto representative = [&](unsigned priority) -> const ModeSpan &
+            { return spans[active[priority].rbegin()->second]; };
+            std::vector<CodeRange> ranges;
+            for (size_t index = 0; index < events.size();)
+            {
+                const uint64_t start = events[index].Address;
+                do
                 {
-                    CodeRange &previous = merged.back();
-                    if (previous.Mode == range.Mode && previous.Precise == range.Precise &&
-                        previous.Source == range.Source && range.Start <= previous.End)
+                    const auto &event = events[index];
+                    const auto &span = spans[event.Span];
+                    auto &bucket = active[span.Priority];
+                    auto &count = counts[span.Priority][static_cast<size_t>(span.Mode)];
+                    if (event.Add)
                     {
-                        previous.End = std::max(previous.End, range.End);
-                        continue;
+                        bucket.insert({span.Confidence, event.Span});
+                        ++count;
+                        conflicts[span.Priority] += span.Conflicted;
+                    }
+                    else
+                    {
+                        bucket.erase({span.Confidence, event.Span});
+                        --count;
+                        conflicts[span.Priority] -= span.Conflicted;
+                    }
+                    ++index;
+                } while (index < events.size() && events[index].Address == start);
+                if (index == events.size() || active[0].empty())
+                    continue;
+                const uint64_t end = events[index].Address;
+                unsigned priority = !active[3].empty() ? 3 : !active[2].empty() ? 2
+                                                         : !active[1].empty()   ? 1
+                                                                                : 0;
+                const ModeSpan &chosen = representative(priority);
+                bool conflicted = conflicts[priority] != 0 || distinct(priority) > 1;
+                // 入口 ABI 模式与 mapping 不一致时不能按优先级择一
+                if (priority == 3 && !active[2].empty())
+                    conflicted = conflicted || conflicts[2] != 0 || distinct(2) > 1 ||
+                                 representative(2).Mode != chosen.Mode;
+                CodeRange range;
+                range.Start = start;
+                range.End = end;
+                range.Mode = conflicted ? CodeMode::Unknown : chosen.Mode;
+                range.Source = conflicted ? "mapped-elf-conflict" : chosen.Source;
+                range.ModeConfidence = conflicted ? CodeEvidenceConfidence::Unknown : chosen.Confidence;
+                range.ModeSource = conflicted ? "mode-conflict" : chosen.Source;
+                range.Precise = !conflicted && chosen.Precise;
+                range.Conflicted = conflicted;
+                if (!ranges.empty() && ranges.back().End == range.Start && SameRangeEvidence(ranges.back(), range))
+                    ranges.back().End = range.End;
+                else
+                    ranges.push_back(std::move(range));
+            }
+            return ranges;
+        }
+
+        const CodeRange *RangeAt(const std::vector<CodeRange> &ranges, uint64_t address)
+        {
+            const auto at = std::upper_bound(ranges.begin(), ranges.end(), address,
+                                             [](uint64_t value, const CodeRange &range)
+                                             { return value < range.Start; });
+            if (at == ranges.begin())
+                return nullptr;
+            const CodeRange &range = *std::prev(at);
+            return address < range.End ? &range : nullptr;
+        }
+
+        StrictPrologue ProbeStrictPrologue(const MemoryView &memory, uint64_t start, uint64_t end,
+                                           CodeEvidenceStats &stats, detail::MappedElfCodeEvidence &metadata)
+        {
+            StrictPrologue result;
+            if (end <= start || end - start < 2 || start > UINTPTR_MAX)
+                return result;
+            const size_t size = static_cast<size_t>(std::min<uint64_t>(4, end - start));
+            if (size > stats.PrologueByteBudget - stats.PrologueBytesRead)
+            {
+                metadata.Budget("entry-prologue-byte-budget-exhausted");
+                return result;
+            }
+            ++stats.PrologueCandidates;
+            stats.PrologueBytesRead += size;
+            std::array<uint8_t, 4> bytes{};
+            if (!memory.IsReadable(static_cast<uintptr_t>(start), size) ||
+                !memory.ReadBytes(static_cast<uintptr_t>(start), bytes.data(), size).Ok())
+            {
+                ++stats.ReadFailures;
+                metadata.Note("entry-prologue-unreadable", true);
+                return result;
+            }
+            const uint16_t first = detail::U16(bytes.data());
+            bool armPush = false;
+            bool thumbPush16 = false;
+            bool thumbPush32 = false;
+            if (size == 4 && start % 4 == 0)
+            {
+                const uint32_t word = detail::U32(bytes.data());
+                const uint16_t registers = static_cast<uint16_t>(word);
+                armPush = (word & 0xFFFF0000u) == 0xE92D0000u &&
+                          (registers & 0x4000u) && !(registers & 0xA000u);
+            }
+            if (start % 2 == 0 && (first & 0xFF00u) == 0xB500u)
+                thumbPush16 = true;
+            if (size == 4 && start % 2 == 0 && first == 0xE92Du)
+            {
+                const uint16_t registers = detail::U16(bytes.data() + 2);
+                if ((registers & 0x4000u) && !(registers & 0xA000u) && (registers & 0x1FFFu))
+                    thumbPush32 = true;
+            }
+            if (armPush && thumbPush32)
+            {
+                ++stats.ModeProbeAmbiguities;
+                metadata.Note("arm32-prologue-bytes-match-arm-and-thumb-push");
+                result.Source = "strict-prologue-isa-ambiguous";
+                result.Ambiguous = true;
+                return result;
+            }
+            if (armPush)
+                return {CodeMode::Arm32, 4, "strict-arm-push-lr"};
+            if (thumbPush16)
+                return {CodeMode::Thumb, 2, "strict-thumb-push-lr"};
+            if (thumbPush32)
+                return {CodeMode::Thumb, 4, "strict-thumb32-push-lr"};
+            return result;
+        }
+
+        void AddMappingSpans(detail::MappedElfCodeEvidence &metadata, const std::vector<ExecutableRange> &executable,
+                             std::vector<ModeSpan> &spans)
+        {
+            auto &mappings = metadata.Mappings;
+            std::sort(mappings.begin(), mappings.end(), [](const auto &a, const auto &b)
+                      { return std::tie(a.Section, a.Source, a.Table, a.Start, a.Mode) <
+                               std::tie(b.Section, b.Source, b.Table, b.Start, b.Mode); });
+            for (size_t index = 0; index < mappings.size();)
+            {
+                const auto &first = mappings[index];
+                size_t next = index + 1;
+                bool conflicted = false;
+                while (next < mappings.size() && mappings[next].Section == first.Section &&
+                       mappings[next].Source == first.Source && mappings[next].Table == first.Table &&
+                       mappings[next].Start == first.Start)
+                {
+                    conflicted = conflicted || mappings[next].Mode != first.Mode;
+                    ++next;
+                }
+                uint64_t sectionStart = 0, sectionEnd = 0;
+                if (metadata.SectionBounds(first.Section, sectionStart, sectionEnd))
+                {
+                    const uint64_t end = next < mappings.size() && mappings[next].Section == first.Section &&
+                                                 mappings[next].Source == first.Source && mappings[next].Table == first.Table
+                                             ? mappings[next].Start
+                                             : sectionEnd;
+                    const std::string source = first.Source + "-mapping-" + CodeModeName(first.Mode);
+                    AddSpan(spans, executable, first.Start, end, first.Mode, CodeEvidenceConfidence::Authoritative,
+                            source, 3, true, conflicted);
+                }
+                index = next;
+            }
+        }
+
+        void AddFunctionEntries(detail::MappedElfCodeEvidence &metadata, const std::vector<ExecutableRange> &executable,
+                                std::vector<ModeSpan> &spans, CodeRangeSet &set)
+        {
+            auto &functions = metadata.Functions;
+            std::sort(functions.begin(), functions.end(), [](const auto &a, const auto &b)
+                      { return std::tie(a.Start, a.Mode, a.Size, a.Source, a.Section) <
+                               std::tie(b.Start, b.Mode, b.Size, b.Source, b.Section); });
+            functions.erase(std::unique(functions.begin(), functions.end(), [](const auto &a, const auto &b)
+                                        { return a.Start == b.Start && a.Mode == b.Mode && a.Size == b.Size &&
+                                                 a.Source == b.Source && a.Section == b.Section; }),
+                            functions.end());
+            for (const auto &function : functions)
+            {
+                uint64_t limit = ExecutableLimit(executable, function.Start);
+                if (!limit)
+                    continue;
+                uint64_t sectionStart = 0, sectionEnd = 0;
+                if (metadata.SectionBounds(function.Section, sectionStart, sectionEnd))
+                    limit = std::min(limit, sectionEnd);
+                const uint64_t stride = function.Mode == CodeMode::Thumb ? 2 : 4;
+                const bool sizeValid = function.Size >= stride && function.Size <= limit - function.Start;
+                if (function.Size && !sizeValid)
+                    metadata.Note("function-symbol-extent-invalid-or-outside-executable-section", true);
+                CodeEntryEvidence entry;
+                entry.Start = function.Start;
+                entry.End = sizeValid ? function.Start + function.Size : limit;
+                entry.Mode = function.Mode;
+                entry.Source = function.Source + "-func";
+                entry.Confidence = CodeEvidenceConfidence::Authoritative;
+                entry.ExtentPrecise = sizeValid;
+                set.Entries.push_back(entry);
+                if (function.Mode == CodeMode::Arm64)
+                    continue;
+                if (sizeValid)
+                    AddSpan(spans, executable, function.Start, entry.End, function.Mode, CodeEvidenceConfidence::Inferred,
+                            function.Source + "-func-extent", 1);
+                AddSpan(spans, executable, function.Start, std::min(limit, function.Start + stride), function.Mode,
+                        CodeEvidenceConfidence::Authoritative, function.Source + "-func-entry-abi", 2);
+            }
+        }
+
+        void AddExidxEntries(const MemoryView &memory, detail::MappedElfCodeEvidence &metadata,
+                             const std::vector<ExecutableRange> &executable, const std::vector<CodeRange> &baseRanges,
+                             std::vector<ModeSpan> &spans, CodeRangeSet &set)
+        {
+            auto &exidx = metadata.Exidx;
+            std::sort(exidx.begin(), exidx.end(), [](const auto &a, const auto &b)
+                      { return a.Start < b.Start; });
+            std::vector<detail::ElfExidx> boundaries;
+            for (const auto &boundary : exidx)
+            {
+                if (!boundaries.empty() && boundaries.back().Start == boundary.Start)
+                {
+                    auto &previous = boundaries.back();
+                    previous.ThumbConflict = previous.ThumbConflict || boundary.ThumbConflict ||
+                                             previous.Thumb != boundary.Thumb;
+                    previous.CantUnwind = previous.CantUnwind || boundary.CantUnwind;
+                    previous.DescriptorValid = previous.DescriptorValid && boundary.DescriptorValid;
+                }
+                else
+                    boundaries.push_back(boundary);
+            }
+            for (size_t index = 0; index < boundaries.size(); ++index)
+            {
+                const auto &boundary = boundaries[index];
+                const uint64_t execEnd = ExecutableLimit(executable, boundary.Start);
+                if (!execEnd)
+                {
+                    metadata.Note("arm-exidx-boundary-not-in-readable-executable-segment");
+                    continue;
+                }
+                const bool trailingCantUnwind = boundary.CantUnwind && index + 1 == boundaries.size();
+                ++set.Stats.ExidxCandidates;
+                const uint64_t unwindEnd = index + 1 < boundaries.size()
+                                               ? std::min(execEnd, boundaries[index + 1].Start)
+                                               : execEnd;
+                CodeEntryEvidence entry;
+                entry.Start = boundary.Start;
+                // 尾部 CANTUNWIND 是非精确上界证据，不能独立成为入口
+                // 但同址若有 STT_FUNC 需要与其合并，不能用零长度边界遮掉独立入口证据
+                entry.End = unwindEnd;
+                entry.Source = boundary.CantUnwind ? "arm-exidx-cantunwind-boundary" : "arm-exidx-boundary";
+                entry.Confidence = CodeEvidenceConfidence::Inferred;
+                const CodeRange *range = RangeAt(baseRanges, boundary.Start);
+                if (!range || range->Conflicted || range->Mode == CodeMode::Data)
+                {
+                    entry.Mode = range && range->Mode == CodeMode::Data ? CodeMode::Data : CodeMode::Unknown;
+                    entry.Conflicted = range && range->Conflicted;
+                    entry.Confidence = CodeEvidenceConfidence::Unknown;
+                    set.Entries.push_back(std::move(entry));
+                    continue;
+                }
+                const bool explicitMode = range->HasConfirmedMode();
+                const auto function = std::lower_bound(metadata.Functions.begin(), metadata.Functions.end(), boundary.Start,
+                                                       [](const auto &value, uint64_t address)
+                                                       { return value.Start < address; });
+                const bool directFunction = function != metadata.Functions.end() && function->Start == boundary.Start;
+                CodeMode mode = explicitMode ? range->Mode : boundary.Thumb ? CodeMode::Thumb
+                                                                            : CodeMode::Unknown;
+                bool conflicted = boundary.ThumbConflict ||
+                                  (explicitMode && boundary.Thumb && mode != CodeMode::Thumb);
+                StrictPrologue prologue;
+                uint64_t probeEnd = unwindEnd;
+                auto hard = std::lower_bound(baseRanges.begin(), baseRanges.end(), boundary.Start,
+                                             [](const auto &value, uint64_t address)
+                                             { return value.End <= address; });
+                for (; hard != baseRanges.end() && hard->Start < probeEnd; ++hard)
+                    if (hard->Conflicted || hard->Mode == CodeMode::Data ||
+                        (mode != CodeMode::Unknown && hard->HasConfirmedMode() && hard->Mode != mode))
+                    {
+                        probeEnd = std::max(boundary.Start, hard->Start);
+                        break;
+                    }
+                // 显式模式不能被偶然碰撞的另一 ISA push 编码改写
+                if (!conflicted && boundary.DescriptorValid &&
+                    !trailingCantUnwind &&
+                    (mode == CodeMode::Unknown || (boundary.CantUnwind && !directFunction)))
+                    prologue = ProbeStrictPrologue(memory, boundary.Start, probeEnd, set.Stats, metadata);
+                const bool matchingPrologue = prologue.Mode != CodeMode::Unknown &&
+                                              (mode == CodeMode::Unknown || mode == prologue.Mode);
+                if (mode == CodeMode::Unknown && matchingPrologue)
+                    mode = prologue.Mode;
+                const bool trusted = boundary.DescriptorValid && !conflicted && mode != CodeMode::Unknown &&
+                                     (!boundary.CantUnwind || directFunction ||
+                                      (!trailingCantUnwind && matchingPrologue));
+                entry.Mode = conflicted ? CodeMode::Unknown : mode;
+                entry.Conflicted = conflicted;
+                if (trusted)
+                {
+                    entry.End = unwindEnd;
+                    entry.Confidence = CodeEvidenceConfidence::Corroborated;
+                    entry.Source = boundary.CantUnwind ? "arm-exidx-cantunwind" : "arm-exidx";
+                    entry.Source += directFunction ? "+func" : explicitMode ? "+mapping"
+                                                           : boundary.Thumb ? "+thumb-bit"
+                                                                            : "+strict-prologue";
+                    if (matchingPrologue)
+                        entry.Source += "+" + std::string(prologue.Source);
+                    const uint64_t bytes = matchingPrologue ? prologue.Bytes : mode == CodeMode::Thumb ? 2
+                                                                                                       : 4;
+                    AddSpan(spans, executable, boundary.Start, std::min(unwindEnd, boundary.Start + bytes), mode,
+                            explicitMode || boundary.Thumb ? CodeEvidenceConfidence::Authoritative
+                                                           : CodeEvidenceConfidence::Corroborated,
+                            entry.Source + "-entry-mode", 2);
+                }
+                else if (conflicted)
+                {
+                    entry.Confidence = CodeEvidenceConfidence::Unknown;
+                    entry.Source += "+mode-conflict";
+                    AddSpan(spans, executable, boundary.Start, std::min(unwindEnd, boundary.Start + 2), CodeMode::Unknown,
+                            CodeEvidenceConfidence::Unknown, "arm-exidx-mode-conflict", 2, false, true);
+                }
+                set.Entries.push_back(std::move(entry));
+            }
+        }
+
+        void FinalizeEntries(CodeRangeSet &set)
+        {
+            std::sort(set.Entries.begin(), set.Entries.end(), [](const auto &a, const auto &b)
+                      { return std::tie(a.Start, a.Source, a.Mode, a.End) < std::tie(b.Start, b.Source, b.Mode, b.End); });
+            std::vector<uint64_t> starts;
+            for (const auto &entry : set.Entries)
+                if (starts.empty() || starts.back() != entry.Start)
+                    starts.push_back(entry.Start);
+            for (auto &entry : set.Entries)
+            {
+                const CodeRange *range = RangeAt(set.Ranges, entry.Start);
+                if (!range || range->Conflicted || range->Mode == CodeMode::Data ||
+                    (range->HasConfirmedMode() && entry.Mode != CodeMode::Unknown && range->Mode != entry.Mode))
+                {
+                    entry.Conflicted = range && (range->Conflicted || range->Mode == CodeMode::Data ||
+                                                 (entry.Mode != CodeMode::Unknown && range->Mode != entry.Mode));
+                    entry.Mode = CodeMode::Unknown;
+                    entry.Confidence = CodeEvidenceConfidence::Unknown;
+                    entry.ExtentPrecise = false;
+                    entry.Source += "+unusable-mode";
+                }
+                const auto next = std::upper_bound(starts.begin(), starts.end(), entry.Start);
+                if (next != starts.end() && *next < entry.End)
+                {
+                    entry.End = *next;
+                    entry.ExtentPrecise = false;
+                }
+                auto at = std::lower_bound(set.Ranges.begin(), set.Ranges.end(), entry.Start,
+                                           [](const auto &value, uint64_t address)
+                                           { return value.End <= address; });
+                for (; at != set.Ranges.end() && at->Start < entry.End; ++at)
+                {
+                    const bool hardBoundary = at->Conflicted || at->Mode == CodeMode::Data ||
+                                              (at->HasConfirmedMode() && at->Mode != entry.Mode);
+                    if (hardBoundary)
+                    {
+                        entry.End = std::max(entry.Start, at->Start);
+                        entry.ExtentPrecise = false;
+                        break;
                     }
                 }
-                merged.push_back(range);
+                if (entry.Source.starts_with("arm-exidx"))
+                {
+                    if (entry.CanUseForContract())
+                        ++set.Stats.TrustedExidxEntries;
+                    else
+                        ++set.Stats.UncorroboratedExidx;
+                }
+                else if (entry.CanUseForContract())
+                    ++set.Stats.TrustedFunctionEntries;
             }
-            set.Ranges = std::move(merged);
         }
     } // namespace
 
@@ -199,166 +489,69 @@ namespace nextdumper::analysis
     {
         error.clear();
         CodeRangeSet set;
-        if (!module.IsValid() || !memory.IsReadable(module.base, 64))
+        detail::MappedElfCodeEvidence metadata(memory, module, set);
+        if (!metadata.Initialize(error))
         {
-            error = "module-invalid";
+            set.Complete = false;
             return set;
         }
-
-        std::array<uint8_t, 64> header{};
-        if (!memory.ReadBytes(module.base, header.data(), sizeof(header)).Ok() ||
-            std::memcmp(header.data(), "\177ELF", 4) != 0 || header[5] != 1)
+        const auto executable = ExecutableRanges(module);
+        if (executable.empty())
         {
-            error = "elf-header-invalid";
+            error = "no-readable-executable-range";
+            set.Complete = false;
             return set;
         }
-        const bool elf64 = header[4] == 2;
-        if (!elf64 && header[4] != 1)
+        metadata.Collect();
+        std::vector<ModeSpan> spans;
+        const bool arm64 = module.architecture == module::ModuleArchitecture::Arm64;
+        for (const auto &range : executable)
+            AddSpan(spans, executable, range.Start, range.End, arm64 ? CodeMode::Arm64 : CodeMode::Unknown,
+                    arm64 ? CodeEvidenceConfidence::Authoritative : CodeEvidenceConfidence::Unknown,
+                    arm64 ? "executable-segment-arm64" : "executable-segment", 0);
+        AddMappingSpans(metadata, executable, spans);
+        AddFunctionEntries(metadata, executable, spans, set);
+        if (!metadata.Exidx.empty())
         {
-            error = "elf-class-unsupported";
-            return set;
+            const auto baseRanges = ResolveRanges(spans);
+            AddExidxEntries(memory, metadata, executable, baseRanges, spans, set);
         }
-
-        const uint64_t programOffset = elf64 ? ReadU64(header.data() + 0x20) : ReadU32(header.data() + 0x1C);
-        const uint16_t programEntrySize = ReadU16(header.data() + (elf64 ? 0x36 : 0x2A));
-        const uint16_t programCount = ReadU16(header.data() + (elf64 ? 0x38 : 0x2C));
-        const size_t expectedEntrySize = elf64 ? 56 : 32;
-        if (programEntrySize != expectedEntrySize || programCount == 0 || programCount > kMaxProgramHeaders ||
-            programOffset > kMaxProgramHeaderOffset || programOffset > UINTPTR_MAX - module.base)
+        set.Ranges = ResolveRanges(spans);
+        FinalizeEntries(set);
+        set.Source = metadata.Functions.empty() && metadata.Mappings.empty() && metadata.Exidx.empty()
+                         ? "executable-segment"
+                         : "mapped-elf-code-evidence";
+        set.Precise = !set.Ranges.empty();
+        for (const auto &range : set.Ranges)
         {
-            error = "program-headers-invalid";
-            return set;
-        }
-
-        const size_t programBytes = static_cast<size_t>(programCount) * expectedEntrySize;
-        std::vector<uint8_t> programs(programBytes);
-        if (!memory.ReadBytes(module.base + static_cast<uintptr_t>(programOffset), programs.data(), programBytes).Ok())
-        {
-            error = "program-headers-unreadable";
-            return set;
-        }
-
-        bool haveLoad = false;
-        uint64_t firstLoadVaddr = 0;
-        uint64_t exidxVaddr = 0;
-        uint64_t exidxBytes = 0;
-        bool haveExidx = false;
-        for (size_t index = 0; index < programCount; ++index)
-        {
-            const ProgramView program = ReadProgram(programs.data() + index * expectedEntrySize, elf64);
-            if (program.Type == kPtLoad && program.Offset == 0 && !haveLoad)
+            const uint64_t bytes = range.End - range.Start;
+            set.Stats.ExecutableBytes += bytes;
+            set.Precise = set.Precise && range.Precise;
+            if (range.Conflicted)
             {
-                firstLoadVaddr = program.Vaddr;
-                haveLoad = true;
-            }
-            // PT_ARM_EXIDX 在 32 位 ARM 目标上提供 unwind 索引
-            if (program.Type == kPtArmExidx && !haveExidx)
-            {
-                exidxVaddr = program.Vaddr;
-                exidxBytes = BackedBytes(program.Filesz, program.Memsz);
-                haveExidx = true;
-            }
-        }
-        if (!haveLoad || module.base < firstLoadVaddr)
-        {
-            error = "load-segment-missing";
-            return set;
-        }
-
-        const uint64_t loadBias = static_cast<uint64_t>(module.base) - firstLoadVaddr;
-        if (haveExidx && exidxBytes >= 8)
-            set.Source = "arm-exidx";
-        else
-            set.Source = "unavailable";
-
-        if (haveExidx)
-        {
-            if (exidxVaddr > UINTPTR_MAX - loadBias)
-            {
-                error = "exidx-address-overflow";
-                return set;
-            }
-            const uint64_t table = loadBias + exidxVaddr;
-            const uint64_t entries = std::min<uint64_t>(exidxBytes / 8, kMaxExidxEntries);
-            // 索引表按函数地址升序排列，每一项的第一个字是函数起点的 PREL31
-            // 第二个字是 unwind 描述符（compact 模型或 .ARM.extab 指针）
-            // 因此终点只能取下一项的起点，最后一项取所在可执行段的末尾
-            // 同时保留 Thumb 标记，供第二遍确定执行模式
-            std::vector<std::pair<uint64_t, bool>> starts;
-            uint64_t previousStart = 0;
-            for (uint64_t index = 0; index < entries; ++index)
-            {
-                const uint64_t entryAddress = table + index * 8;
-                if (entryAddress > UINTPTR_MAX - 8)
-                    break;
-                uint32_t first = 0;
-                if (!memory.ReadBytes(static_cast<uintptr_t>(entryAddress), &first, sizeof(first)).Ok())
-                    break;
-
-                uint64_t start = 0;
-                if (!Prel31Target(first, entryAddress, start))
-                    continue;
-                // 最低位为 Thumb 标记：去掉后按 Thumb 解码，避免半字对齐错位
-                const bool thumbEntry = (start & 1u) != 0;
-                start &= ~uint64_t{1};
-                // 全零填充项经 PREL31 解析后落在索引表或段外地址上
-                if (!IsExecutableAddress(module, start) || start <= previousStart)
-                    continue;
-                previousStart = start;
-                starts.push_back({start, thumbEntry});
-            }
-
-            for (size_t index = 0; index < starts.size(); ++index)
-            {
-                const uint64_t start = starts[index].first;
-                const bool thumbEntry = starts[index].second;
-                uint64_t finish = index + 1 < starts.size() ? starts[index + 1].first : ExecutableLimit(module, start);
-                if (finish <= start)
-                    continue;
-
-                // 32 位 ARM 目标的执行模式需要单独判定；exidx 只提供边界
-                CodeMode mode = CodeMode::Arm64;
-                bool confident = true;
-                if (module.architecture == module::ModuleArchitecture::Arm32)
-                {
-                    if (thumbEntry)
-                    {
-                        mode = CodeMode::Thumb;
-                    }
-                    else
-                    {
-                        const ModeProbe probe = ProbeMode(memory, start, finish);
-                        mode = probe.Mode;
-                        confident = probe.Confident;
-                    }
-                }
-                if (!confident)
-                    ++set.UnknownModeRanges;
-                AppendRange(set, start, finish, mode, "arm-exidx", false);
-            }
-            set.Precise = false;
-        }
-
-        if (set.Ranges.empty())
-        {
-            const CodeMode fallbackMode =
-                module.architecture == module::ModuleArchitecture::Arm64 ? CodeMode::Arm64 : CodeMode::Unknown;
-            for (const module::ModuleImage::Segment &segment : module.segments)
-            {
-                if (!segment.executable || !segment.readable || segment.end <= segment.start)
-                    continue;
-                AppendRange(set, segment.start, segment.end, fallbackMode, "executable-segment", false);
-            }
-            if (set.Ranges.empty())
-                error = "no-executable-range";
-        }
-
-        for (const CodeRange &range : set.Ranges)
-        {
-            if (range.Mode == CodeMode::Unknown)
+                ++set.Stats.ConflictRanges;
                 ++set.UnknownModeRanges;
+                set.Stats.ConflictBytes += bytes;
+            }
+            else if (range.Mode == CodeMode::Data)
+            {
+                ++set.Stats.DataRanges;
+                set.Stats.DataBytes += bytes;
+            }
+            else if (range.HasConfirmedMode())
+                set.Stats.KnownModeBytes += bytes;
+            else
+            {
+                ++set.UnknownModeRanges;
+                set.Stats.UnknownModeBytes += bytes;
+            }
         }
-        MergeRanges(set);
+        if (set.Stats.UncorroboratedExidx)
+            metadata.Note("arm-exidx-boundaries-without-trusted-entry-corroboration");
+        if (set.Stats.ConflictRanges)
+            metadata.Note("conflicting-code-modes-or-data-at-entry");
+        if (set.Stats.UnknownModeBytes)
+            metadata.Note("executable-byte-mode-coverage-incomplete");
         return set;
     }
 } // namespace nextdumper::analysis

@@ -9,13 +9,14 @@
 
 namespace nextdumper::analysis
 {
-    // 代码执行状态；同一个 ARM32 模块可以混合 A32 与 Thumb 函数，因此模式属于代码范围而不是模块级属性
+    // 代码执行状态，同一个 ARM32 模块可以混合 A32 与 Thumb 函数，因此模式属于代码范围而不是模块级属性
     enum class CodeMode : uint8_t
     {
         Unknown,
         Arm64,
         Arm32,
         Thumb,
+        Data,
     };
 
     [[nodiscard]] inline const char *CodeModeName(CodeMode mode)
@@ -28,6 +29,8 @@ namespace nextdumper::analysis
             return "arm";
         case CodeMode::Thumb:
             return "thumb";
+        case CodeMode::Data:
+            return "data";
         case CodeMode::Unknown:
             break;
         }
@@ -51,7 +54,7 @@ namespace nextdumper::analysis
         [[nodiscard]] virtual int LinkRegister() const = 0;
     };
 
-    // 按执行模式创建解码器；A32 与 Thumb 共用同一 ARM32 目标语义
+    // 按执行模式创建解码器，A32 与 Thumb 共用同一 ARM32 目标语义
     [[nodiscard]] std::unique_ptr<InstructionDecoder> CreateInstructionDecoder(module::ModuleArchitecture architecture,
                                                                                CodeMode mode = CodeMode::Unknown);
 } // namespace nextdumper::analysis
