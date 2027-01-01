@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "nextdumper/analysis/CodeRanges.hpp"
 #include "nextdumper/analysis/CodeWindow.hpp"
@@ -501,6 +502,24 @@ namespace nextdumper::analysis
             return value.empty() ? "none" : value;
         }
 
+        std::string DiagnosticCounterListLimited(const std::map<std::string, uint64_t> &counters, size_t limit)
+        {
+            std::vector<std::pair<std::string, uint64_t>> ordered(counters.begin(), counters.end());
+            std::sort(ordered.begin(), ordered.end(), [](const auto &left, const auto &right)
+                      { return left.second != right.second ? left.second > right.second : left.first < right.first; });
+            std::string value;
+            const size_t count = std::min(limit, ordered.size());
+            for (size_t index = 0; index < count; ++index)
+            {
+                if (!value.empty())
+                    value += ",";
+                value += ordered[index].first + ":" + std::to_string(ordered[index].second);
+            }
+            if (ordered.size() > count)
+                value += (value.empty() ? "" : ",") + std::string("omitted:") + std::to_string(ordered.size() - count);
+            return value.empty() ? "none" : value;
+        }
+
         std::string DiagnosticToken(std::string value)
         {
             if (value.size() > 160)
@@ -927,7 +946,36 @@ namespace nextdumper::analysis
                      " accessor_limit_hits=" + std::to_string(recognition.AccessorLimitHits) +
                      " untrusted_accessor_entries=" + std::to_string(recognition.UntrustedAccessorEntries) +
                      " untrusted_contract_entries=" + std::to_string(recognition.UntrustedContractEntries) +
+                     " block_index_roles=" + std::to_string(recognition.BlockIndexRoles) +
+                     " entry_index_roles=" + std::to_string(recognition.EntryIndexRoles) +
+                     " block_slot_load_attempts=" + std::to_string(recognition.BlockSlotLoadAttempts) +
+                     " block_pointer_loads=" + std::to_string(recognition.BlockPointerLoads) +
+                     " entry_combine_candidates=" + std::to_string(recognition.EntryCombineCandidates) +
+                     " entry_load_attempts=" + std::to_string(recognition.EntryLoadAttempts) +
+                     " entry_combine_shift_rejected=" + std::to_string(recognition.EntryCombineShiftRejected) +
+                     " entry_combine_block_bits_rejected=" + std::to_string(recognition.EntryCombineBlockBitsRejected) +
+                     " entry_combine_origin_mismatch=" + std::to_string(recognition.EntryCombineOriginMismatch) +
+                     " entry_combine_mask_invalid=" + std::to_string(recognition.EntryCombineMaskInvalid) +
+                     " unindexed_block_pointer_combinations=" +
+                     std::to_string(recognition.UnindexedBlockPointerCombinations) +
+                     " conditional_chain_writes_invalidated=" +
+                     std::to_string(recognition.ConditionalChainWritesInvalidated) +
+                     " tracked_role_overwrites=" + std::to_string(recognition.TrackedRoleOverwrites) +
+                     " arm32_predicated_processed=" +
+                     std::to_string(recognition.Arm32PredicatedInstructionsProcessed) +
+                     " arm32_predicated_control_stops=" + std::to_string(recognition.Arm32PredicatedControlStops) +
+                     " thumb32_push_decoded=" + std::to_string(recognition.Thumb32PushDecoded) +
+                     " thumb32_push_not_decoded=" + std::to_string(recognition.Thumb32PushNotDecoded) +
                      " root_hints_complete=" + std::to_string(scan.RootHintsComplete())});
+            result.Diagnostics.push_back(
+                {DiagnosticSeverity::Info, "ANALYSIS_CONTRACT_FLOW",
+                 "role_combinations=" + DiagnosticCounterListLimited(recognition.RoleCombinations, 24) +
+                     " role_transitions=" + DiagnosticCounterListLimited(recognition.RoleTransitions, 24) +
+                     " role_combine_rejections=" + DiagnosticCounterListLimited(recognition.RoleCombineRejections, 24) +
+                     " load_base_roles=" + DiagnosticCounterListLimited(recognition.LoadBaseRoles, 24) +
+                     " block_slot_load_results=" + DiagnosticCounterListLimited(recognition.BlockSlotLoadResults, 24) +
+                     " entry_load_results=" + DiagnosticCounterListLimited(recognition.EntryLoadResults, 24) +
+                     " accessor_results=" + DiagnosticCounterListLimited(recognition.AccessorResults, 24)});
             if (!scan.Error.empty())
             {
                 result.Diagnostics.push_back({DiagnosticSeverity::Warning, "ANALYSIS_CONTRACT_SCAN_FAILED",
@@ -954,7 +1002,28 @@ namespace nextdumper::analysis
                      " range_evidence_complete=" + std::to_string(scan.RangeEvidenceComplete) +
                      " function_evidence_complete=" + std::to_string(scan.FunctionEvidenceComplete) +
                      " budget_exhausted=" + std::to_string(scan.BudgetExhausted) +
+                     " stop_reason_kinds=" + std::to_string(scan.BasicBlockStopReasons.size()) +
+                     " stop_samples=" + std::to_string(scan.BasicBlockStopSamples.size()) +
+                     " diagnostic_traces=" + std::to_string(scan.DiagnosticTraces.size()) +
                      " complete=" + std::to_string(result.Coverage.CodeScanComplete)});
+            for (const auto &[reason, count] : scan.BasicBlockStopReasons)
+            {
+                result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_CODE_SCAN_STOP_REASON",
+                                              "reason=" + reason + " count=" + std::to_string(count)});
+            }
+            for (const std::string &sample : scan.BasicBlockStopSamples)
+                result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_CODE_SCAN_STOP_SAMPLE", sample});
+            for (size_t traceIndex = 0; traceIndex < scan.DiagnosticTraces.size(); ++traceIndex)
+            {
+                const NameContractDiagnosticTrace &trace = scan.DiagnosticTraces[traceIndex];
+                result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_CODE_TRACE",
+                                              "id=" + std::to_string(traceIndex) + " " + trace.Summary});
+                for (size_t stepIndex = 0; stepIndex < trace.Steps.size(); ++stepIndex)
+                    result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_CODE_TRACE_STEP",
+                                                  "id=" + std::to_string(traceIndex) +
+                                                      " step=" + std::to_string(stepIndex) + " " +
+                                                      trace.Steps[stepIndex]});
+            }
             result.NameStores = scan.Contracts;
             nameRootHints.insert(nameRootHints.end(), scan.RootHints.begin(), scan.RootHints.end());
         }

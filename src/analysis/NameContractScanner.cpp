@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
@@ -95,6 +96,210 @@ namespace nextdumper::analysis
             uintptr_t LengthSite = 0;
             uintptr_t TestSite = 0;
             uintptr_t TextSite = 0;
+        };
+
+        const char *RoleName(RoleKind kind)
+        {
+            static constexpr const char *names[] = {"none", "input", "global", "block-index", "block-slot",
+                                                    "block-pointer", "entry-index", "entry", "header", "length",
+                                                    "text", "array-within", "array-entry-slot", "array-entry-pointer",
+                                                    "array-index-field", "array-text"};
+            const size_t index = static_cast<size_t>(kind);
+            return index < std::size(names) ? names[index] : "invalid";
+        }
+
+        const char *InstructionName(InstructionKind kind)
+        {
+            static constexpr const char *names[] = {"other", "set-base", "add-imm", "add-shifted", "add-extended",
+                                                    "load-literal", "load", "store", "load-pair", "store-pair",
+                                                    "move-imm", "move-reg", "lsr", "asr", "sign-extend", "bitfield-insert",
+                                                    "bitfield-extract", "and-imm", "test-bit", "call", "branch",
+                                                    "conditional-branch", "return", "prologue", "if-then"};
+            const size_t index = static_cast<size_t>(kind);
+            return index < std::size(names) ? names[index] : "invalid";
+        }
+
+        std::string Hex(uint64_t value)
+        {
+            char buffer[2 + sizeof(value) * 2]{};
+            char *cursor = buffer;
+            *cursor++ = '0';
+            *cursor++ = 'x';
+            const auto converted = std::to_chars(cursor, buffer + sizeof(buffer), value, 16);
+            if (converted.ec != std::errc{})
+                return "0x?";
+            return std::string(buffer, converted.ptr);
+        }
+
+        struct RoleSnapshot
+        {
+            RoleKind Kind = RoleKind::None;
+            uint64_t InputId = 0;
+            int32_t BlocksBit = -1;
+            int32_t EntryStride = 0;
+            uint8_t Shift = 0;
+            uint8_t AddressShift = 0;
+            uint8_t Width = 0;
+            uint8_t InputWidth = 0;
+            uint8_t IndexViewWidth = 0;
+            uint64_t IdMask = 0;
+            bool IndexOriginsMatch = false;
+            uintptr_t Global = 0;
+            uintptr_t Address = 0;
+            int Argument = -1;
+            int IndexArgument = -1;
+            int64_t Offset = 0;
+            uint8_t ArgumentShift = 0;
+            uint8_t IndexShift = 0;
+            bool Dereference = false;
+            bool PageBase = false;
+            bool ScalarKnown = false;
+            uint64_t Scalar = 0;
+            uintptr_t GlobalSite = 0;
+            uintptr_t BlockSlotSite = 0;
+            uintptr_t TableLoadSite = 0;
+            uintptr_t EntryIndexSite = 0;
+            uintptr_t EntrySite = 0;
+            uintptr_t HeaderSite = 0;
+        };
+
+        struct TraceStep
+        {
+            uintptr_t Site = 0;
+            uint32_t Raw = 0;
+            InstructionKind Kind = InstructionKind::Other;
+            int Dest = -1;
+            int Dest2 = -1;
+            int Base = -1;
+            int Source = -1;
+            int MemoryIndex = -1;
+            uint64_t Value = 0;
+            uint64_t ValueMask = UINT64_MAX;
+            uint64_t Mask = 0;
+            int64_t Offset = 0;
+            uint8_t Length = 0;
+            uint8_t OperandWidth = 0;
+            uint8_t AccessWidth = 0;
+            uint8_t Shift = 0;
+            uint8_t MemoryIndexShift = 0;
+            uint8_t Bit = 0;
+            uint8_t BitWidth = 0;
+            ShiftKind ShiftType = ShiftKind::None;
+            ExtendKind Extend = ExtendKind::None;
+            bool Conditional = false;
+            bool ClobbersAll = false;
+            bool WritesBack = false;
+            bool SignExtends = false;
+            bool Unprivileged = false;
+            bool Composes = false;
+            bool ExactAddress = false;
+            bool AddressLike = false;
+            bool SwitchesMode = false;
+            bool BranchesOnTest = false;
+            RoleSnapshot BaseBefore;
+            RoleSnapshot SourceBefore;
+            RoleSnapshot IndexBefore;
+            RoleSnapshot DestBefore;
+            RoleSnapshot Dest2Before;
+            RoleSnapshot SourceAfter;
+            RoleSnapshot IndexAfter;
+            RoleSnapshot DestAfter;
+            RoleSnapshot Dest2After;
+            RoleSnapshot BaseAfter;
+        };
+
+        RoleSnapshot Snapshot(const Role &role)
+        {
+            return {role.Kind, role.InputId, role.BlocksBit, role.EntryStride, role.Shift, role.AddressShift,
+                    role.Width, role.InputWidth, role.IndexViewWidth, role.IdMask, role.IndexOriginsMatch,
+                    role.Global, role.Value.Address, role.Value.Argument, role.Value.IndexArgument, role.Value.Offset,
+                    role.Value.ArgumentShift, role.Value.IndexShift, role.Value.Dereference, role.PageBase,
+                    role.ScalarKnown, role.Scalar, role.GlobalSite, role.BlockSlotSite, role.TableLoadSite,
+                    role.EntryIndexSite, role.EntrySite, role.HeaderSite};
+        }
+
+        std::string DescribeRole(const RoleSnapshot &role)
+        {
+            std::string value = RoleName(role.Kind);
+            if (role.Kind == RoleKind::None)
+                return value;
+            value += "(id=" + std::to_string(role.InputId) + " bit=" + std::to_string(role.BlocksBit) +
+                     " shift=" + std::to_string(role.Shift) + " addr_shift=" + std::to_string(role.AddressShift) +
+                     " width=" + std::to_string(role.Width) + " input_width=" + std::to_string(role.InputWidth) +
+                     " index_width=" + std::to_string(role.IndexViewWidth) + " stride=" + std::to_string(role.EntryStride) +
+                     " mask=" + Hex(role.IdMask) + " origin=" + std::to_string(role.IndexOriginsMatch) +
+                     " arg=" + std::to_string(role.Argument) + " index_arg=" + std::to_string(role.IndexArgument) +
+                     " arg_shift=" + std::to_string(role.ArgumentShift) + " index_shift=" + std::to_string(role.IndexShift) +
+                     " offset=" + std::to_string(role.Offset) + " deref=" + std::to_string(role.Dereference) +
+                     " page=" + std::to_string(role.PageBase) + " scalar=" +
+                     (role.ScalarKnown ? Hex(role.Scalar) : std::string("unknown"));
+            if (role.Global != 0)
+                value += " global=" + Hex(role.Global);
+            if (role.Address != 0)
+                value += " address=" + Hex(role.Address);
+            if (role.GlobalSite != 0)
+                value += " global_site=" + Hex(role.GlobalSite);
+            if (role.BlockSlotSite != 0)
+                value += " block_slot_site=" + Hex(role.BlockSlotSite);
+            if (role.TableLoadSite != 0)
+                value += " table_load_site=" + Hex(role.TableLoadSite);
+            if (role.EntryIndexSite != 0)
+                value += " entry_index_site=" + Hex(role.EntryIndexSite);
+            if (role.EntrySite != 0)
+                value += " entry_site=" + Hex(role.EntrySite);
+            if (role.HeaderSite != 0)
+                value += " header_site=" + Hex(role.HeaderSite);
+            value += ")";
+            return value;
+        }
+
+        std::string DescribeTraceStep(const TraceStep &step)
+        {
+            const auto registerName = [](int value)
+            { return value < 0 ? std::string("-") : std::string("r") + std::to_string(value); };
+            return "site=" + Hex(step.Site) + " raw=" + Hex(step.Raw) + " kind=" + InstructionName(step.Kind) +
+                   " len=" + std::to_string(step.Length) + " d=" + registerName(step.Dest) +
+                   " d2=" + registerName(step.Dest2) + " base=" + registerName(step.Base) +
+                   " src=" + registerName(step.Source) + " index=" + registerName(step.MemoryIndex) +
+                   " width=" + std::to_string(step.OperandWidth) + " access=" + std::to_string(step.AccessWidth) +
+                   " shift=" + std::to_string(step.Shift) + " shift_type=" + std::to_string(static_cast<unsigned>(step.ShiftType)) +
+                   " extend=" + std::to_string(static_cast<unsigned>(step.Extend)) +
+                   " index_shift=" + std::to_string(step.MemoryIndexShift) + " offset=" + std::to_string(step.Offset) +
+                   " value=" + Hex(step.Value) + " value_mask=" + Hex(step.ValueMask) + " mask=" + Hex(step.Mask) +
+                   " bit=" + std::to_string(step.Bit) + " bit_width=" + std::to_string(step.BitWidth) +
+                   " flags={cond:" + std::to_string(step.Conditional) + ",clobber:" +
+                   std::to_string(step.ClobbersAll) + ",wb:" + std::to_string(step.WritesBack) +
+                   ",sign:" + std::to_string(step.SignExtends) + ",unpriv:" +
+                   std::to_string(step.Unprivileged) + ",compose:" + std::to_string(step.Composes) +
+                   ",exact:" + std::to_string(step.ExactAddress) + ",address_like:" +
+                   std::to_string(step.AddressLike) + ",switch:" + std::to_string(step.SwitchesMode) +
+                   ",test_branch:" + std::to_string(step.BranchesOnTest) + "}" +
+                   " roles_before={base:" + DescribeRole(step.BaseBefore) +
+                   ";src:" + DescribeRole(step.SourceBefore) + ";index:" + DescribeRole(step.IndexBefore) +
+                   ";dest:" + DescribeRole(step.DestBefore) + ";dest2:" + DescribeRole(step.Dest2Before) +
+                   "} roles_after={src:" + DescribeRole(step.SourceAfter) + ";index:" + DescribeRole(step.IndexAfter) +
+                   ";dest:" + DescribeRole(step.DestAfter) +
+                   ";dest2:" + DescribeRole(step.Dest2After) + ";base:" + DescribeRole(step.BaseAfter) + "}";
+        }
+
+        struct FunctionProgress
+        {
+            uint64_t BaseInstructions = 0;
+            uint64_t LiteralSlots = 0;
+            uint64_t ArrayChunkShifts = 0;
+            uint64_t BlockIndexRoles = 0;
+            uint64_t EntryIndexRoles = 0;
+            uint64_t BlockSlots = 0;
+            uint64_t BlockPointerLoads = 0;
+            uint64_t EntryCombineCandidates = 0;
+            uint64_t ArrayChunkSlots = 0;
+            uint64_t EntryAddresses = 0;
+            uint64_t ArrayEntrySlots = 0;
+            uint64_t ArrayEntryLoads = 0;
+            uint64_t HeaderLoads = 0;
+            uint64_t ArrayIndexLoads = 0;
+            uint64_t RecordAttempts = 0;
+            uint64_t ArrayRecordAttempts = 0;
         };
 
         Role InputRole()
@@ -310,23 +515,29 @@ namespace nextdumper::analysis
                     functionConfidence_ = entry.Confidence;
                     functionEntryTrusted_ = true;
                     ResetRoles();
+                    const FunctionProgress progressAtEntry = CurrentProgress();
+                    const uint64_t instructionsAtEntry = result.Instructions;
+                    BeginFunctionTrace(progressAtEntry);
                     while (address < end)
                     {
                         if (result.Instructions >= options_.MaxInstructions)
                         {
                             result.BudgetExhausted = true;
+                            RecordStop(result, "instruction-budget", entry, address, nullptr, nullptr);
                             break;
                         }
                         const size_t available = static_cast<size_t>(std::min<uint64_t>(maxBytes, end - address));
                         if (available < stride)
                         {
                             ++result.ExtentTruncatedSegments;
+                            RecordStop(result, "extent-short-instruction", entry, address, nullptr, nullptr);
                             break;
                         }
                         const uint8_t *bytes = window.At(address, available);
                         if (!bytes)
                         {
                             ++result.ReadTruncatedSegments;
+                            RecordStop(result, "read-truncated", entry, address, nullptr, nullptr);
                             break;
                         }
 
@@ -335,6 +546,7 @@ namespace nextdumper::analysis
                         {
                             ++result.DecodeTruncatedSegments;
                             result.RecoveredAfterDecodeFailures += startIndex + 1 < starts.size();
+                            RecordStop(result, "decode-failed", entry, address, nullptr, bytes);
                             break;
                         }
 
@@ -342,13 +554,26 @@ namespace nextdumper::analysis
                         if (length < stride || length > available || length % stride != 0)
                         {
                             ++result.ExtentTruncatedSegments;
+                            RecordStop(result, "invalid-instruction-length", entry, address, &instruction, bytes);
                             break;
                         }
+                        if (entry.Mode == CodeMode::Thumb && length == 4 &&
+                            (static_cast<uint16_t>(bytes[0]) | (static_cast<uint16_t>(bytes[1]) << 8u)) == 0xE92Du)
+                        {
+                            if (instruction.Kind == InstructionKind::Store && instruction.Base == 13 &&
+                                instruction.bWritesBackBase && !instruction.bClobbersAll)
+                                ++recognition_.Thumb32PushDecoded;
+                            else
+                                ++recognition_.Thumb32PushNotDecoded;
+                        }
                         ++result.Instructions;
+                        const size_t traceStep = BeginTraceStep(instruction, address, bytes);
                         if (instruction.bClobbersAll)
                         {
                             ++result.DecodeTruncatedSegments;
                             result.RecoveredAfterDecodeFailures += startIndex + 1 < starts.size();
+                            CompleteTraceStep(traceStep);
+                            RecordStop(result, "unknown-clobber", entry, address, &instruction, bytes);
                             break;
                         }
                         if (instruction.bConditional &&
@@ -358,7 +583,11 @@ namespace nextdumper::analysis
                              instruction.bSwitchesMode || instruction.bBranchesOnTest))
                         {
                             ++result.BasicBlockStops;
+                            if (entry.Mode == CodeMode::Arm32 && instruction.bConditional)
+                                ++recognition_.Arm32PredicatedControlStops;
                             address += length;
+                            CompleteTraceStep(traceStep);
+                            RecordStop(result, "conditional-control", entry, address - length, &instruction, bytes);
                             break;
                         }
                         const int pc = decoder_->ProgramCounter();
@@ -366,30 +595,65 @@ namespace nextdumper::analysis
                         {
                             ++result.BasicBlockStops;
                             address += length;
+                            CompleteTraceStep(traceStep);
+                            RecordStop(result, "pc-write", entry, address - length, &instruction, bytes);
                             break;
                         }
                         lastCallSummarized_ = false;
                         Process(instruction, address);
+                        if (entry.Mode == CodeMode::Arm32 && instruction.bConditional)
+                            ++recognition_.Arm32PredicatedInstructionsProcessed;
                         if (result.Instructions >= options_.MaxInstructions)
                             result.BudgetExhausted = true;
+                        CompleteTraceStep(traceStep);
                         address += length;
                         if (instruction.Kind == InstructionKind::Branch ||
                             instruction.Kind == InstructionKind::ConditionalBranch ||
-                            instruction.Kind == InstructionKind::Return || instruction.Kind == InstructionKind::IfThen ||
-                            instruction.bSwitchesMode || instruction.bBranchesOnTest ||
-                            (instruction.Kind == InstructionKind::Call && !lastCallSummarized_))
+                            instruction.Kind == InstructionKind::Return)
                         {
                             ++result.BasicBlockStops;
+                            RecordStop(result, "branch-or-return", entry, address - length, &instruction, bytes);
                             break;
                         }
-                        if (result.BudgetExhausted)
+                        if (instruction.Kind == InstructionKind::IfThen)
+                        {
+                            ++result.BasicBlockStops;
+                            RecordStop(result, "if-then", entry, address - length, &instruction, bytes);
                             break;
+                        }
+                        if (instruction.bSwitchesMode)
+                        {
+                            ++result.BasicBlockStops;
+                            RecordStop(result, "mode-switch", entry, address - length, &instruction, bytes);
+                            break;
+                        }
+                        if (instruction.bBranchesOnTest)
+                        {
+                            ++result.BasicBlockStops;
+                            RecordStop(result, "branch-on-test", entry, address - length, &instruction, bytes);
+                            break;
+                        }
+                        if (instruction.Kind == InstructionKind::Call && !lastCallSummarized_)
+                        {
+                            ++result.BasicBlockStops;
+                            RecordStop(result, "unsummarized-call", entry, address - length, &instruction, bytes);
+                            break;
+                        }
+                        if (address >= end && !result.BudgetExhausted)
+                            RecordStop(result, "entry-bound", entry, address, nullptr, nullptr);
+                        if (result.BudgetExhausted)
+                        {
+                            RecordStop(result, "instruction-budget", entry, address, nullptr, nullptr);
+                            break;
+                        }
                     }
                     if (address > coveredStart)
                         result.DecodedBytes += address - coveredStart;
                     if (address < end)
                         result.UnvisitedEntryBytes += end - address;
                     functionEntryTrusted_ = false;
+                    ConsiderFunctionTrace(entry, progressAtEntry, result.Instructions - instructionsAtEntry,
+                                          address, result);
 
                     if (result.BudgetExhausted)
                         break;
@@ -397,12 +661,343 @@ namespace nextdumper::analysis
 
                 result.FetchedBytes = window.BytesFetched();
                 result.Recognition = recognition_;
+                result.DiagnosticTraces = std::move(diagnosticTraces_);
                 result.Contracts = std::move(contracts_);
                 result.RootHints = std::move(rootHints_);
                 return result;
             }
 
         private:
+            static constexpr size_t kMaxDiagnosticTraces = 8;
+            static constexpr size_t kMaxTraceSteps = 32;
+            static constexpr size_t kMaxPrefaceSteps = 8;
+            static constexpr size_t kMaxStopSamples = 32;
+            static constexpr size_t kNoTraceStep = static_cast<size_t>(-1);
+            static constexpr size_t kPrefaceTraceBit = size_t{1} << (sizeof(size_t) * 8u - 1u);
+
+            static bool IsTrackedRole(RoleKind kind)
+            {
+                return kind == RoleKind::Global || kind == RoleKind::BlockIndex || kind == RoleKind::BlockSlot ||
+                       kind == RoleKind::BlockPointer || kind == RoleKind::EntryIndex || kind == RoleKind::Entry ||
+                       kind == RoleKind::Header || kind == RoleKind::ArrayWithin || kind == RoleKind::ArrayEntrySlot ||
+                       kind == RoleKind::ArrayEntryPointer || kind == RoleKind::ArrayIndexField || kind == RoleKind::ArrayText;
+            }
+
+            FunctionProgress CurrentProgress() const
+            {
+                return {recognition_.BaseInstructions, recognition_.LiteralSlots, recognition_.ArrayChunkShifts,
+                        recognition_.BlockIndexRoles, recognition_.EntryIndexRoles, recognition_.BlockSlots,
+                        recognition_.BlockPointerLoads, recognition_.EntryCombineCandidates,
+                        recognition_.ArrayChunkSlots, recognition_.EntryAddresses,
+                        recognition_.ArrayEntrySlots, recognition_.ArrayEntryLoads, recognition_.HeaderLoads,
+                        recognition_.ArrayIndexLoads, recognition_.RecordAttempts, recognition_.ArrayRecordAttempts};
+            }
+
+            static uint64_t ProgressDelta(uint64_t value, uint64_t before)
+            {
+                return value >= before ? value - before : 0;
+            }
+
+            static uint64_t ProgressStage(const FunctionProgress &current, const FunctionProgress &before)
+            {
+                if (ProgressDelta(current.RecordAttempts, before.RecordAttempts) != 0 ||
+                    ProgressDelta(current.ArrayRecordAttempts, before.ArrayRecordAttempts) != 0)
+                    return 8;
+                if (ProgressDelta(current.HeaderLoads, before.HeaderLoads) != 0 ||
+                    ProgressDelta(current.ArrayIndexLoads, before.ArrayIndexLoads) != 0)
+                    return 7;
+                if (ProgressDelta(current.EntryAddresses, before.EntryAddresses) != 0 ||
+                    ProgressDelta(current.ArrayEntrySlots, before.ArrayEntrySlots) != 0 ||
+                    ProgressDelta(current.ArrayEntryLoads, before.ArrayEntryLoads) != 0)
+                    return 6;
+                if (ProgressDelta(current.BlockPointerLoads, before.BlockPointerLoads) != 0 ||
+                    ProgressDelta(current.EntryCombineCandidates, before.EntryCombineCandidates) != 0)
+                    return 5;
+                if (ProgressDelta(current.BlockSlots, before.BlockSlots) != 0 ||
+                    ProgressDelta(current.ArrayChunkSlots, before.ArrayChunkSlots) != 0)
+                    return 4;
+                if (ProgressDelta(current.BlockIndexRoles, before.BlockIndexRoles) != 0 ||
+                    ProgressDelta(current.EntryIndexRoles, before.EntryIndexRoles) != 0)
+                    return 3;
+                if (ProgressDelta(current.ArrayChunkShifts, before.ArrayChunkShifts) != 0)
+                    return 2;
+                if (ProgressDelta(current.BaseInstructions, before.BaseInstructions) != 0 ||
+                    ProgressDelta(current.LiteralSlots, before.LiteralSlots) != 0)
+                    return 1;
+                return 0;
+            }
+
+            void BeginFunctionTrace(const FunctionProgress &progress)
+            {
+                traceActive_ = false;
+                traceStage_ = 0;
+                traceSteps_.clear();
+                preTraceSteps_.clear();
+                traceStopReason_ = "entry-bound";
+                traceStopSite_ = 0;
+                traceProgressAtStart_ = progress;
+            }
+
+            static bool TraceRelevantKind(InstructionKind kind)
+            {
+                switch (kind)
+                {
+                case InstructionKind::SetBase:
+                case InstructionKind::AddImmediate:
+                case InstructionKind::AddShiftedRegister:
+                case InstructionKind::AddExtendedRegister:
+                case InstructionKind::LoadLiteral:
+                case InstructionKind::Load:
+                case InstructionKind::Store:
+                case InstructionKind::MoveImmediate:
+                case InstructionKind::MoveRegister:
+                case InstructionKind::LogicalShiftRight:
+                case InstructionKind::ArithmeticShiftRight:
+                case InstructionKind::BitfieldInsert:
+                case InstructionKind::BitfieldExtract:
+                case InstructionKind::AndImmediate:
+                case InstructionKind::TestBit:
+                case InstructionKind::Call:
+                case InstructionKind::Branch:
+                case InstructionKind::ConditionalBranch:
+                case InstructionKind::Return:
+                case InstructionKind::IfThen:
+                    return true;
+                case InstructionKind::Other:
+                case InstructionKind::LoadPair:
+                case InstructionKind::StorePair:
+                case InstructionKind::SignExtend:
+                case InstructionKind::Prologue:
+                    return false;
+                }
+                return false;
+            }
+
+            bool HasTraceRole(int reg) const
+            {
+                if (reg < 0 || static_cast<size_t>(reg) >= roles_.size())
+                    return false;
+                const Role &role = roles_[static_cast<size_t>(reg)];
+                return role.Kind != RoleKind::None &&
+                       (role.Kind != RoleKind::Input || role.ScalarKnown || role.Value.IndexArgument >= 0);
+            }
+
+            size_t BeginTraceStep(const Instruction &instruction, uintptr_t site, const uint8_t *bytes)
+            {
+                const bool hasRole = HasTraceRole(instruction.Base) || HasTraceRole(instruction.Source) ||
+                                     HasTraceRole(instruction.MemoryIndex) || HasTraceRole(instruction.Dest);
+                if ((traceActive_ && traceSteps_.size() >= kMaxTraceSteps) ||
+                    (!TraceRelevantKind(instruction.Kind) && !hasRole))
+                    return kNoTraceStep;
+
+                TraceStep step;
+                step.Site = site;
+                if (bytes)
+                {
+                    const size_t rawLength = std::min<size_t>(instruction.Length, sizeof(step.Raw));
+                    for (size_t index = 0; index < rawLength; ++index)
+                        step.Raw |= static_cast<uint32_t>(bytes[index]) << (index * 8u);
+                }
+                step.Kind = instruction.Kind;
+                step.Dest = instruction.Dest;
+                step.Dest2 = instruction.Dest2;
+                step.Base = instruction.Base;
+                step.Source = instruction.Source;
+                step.MemoryIndex = instruction.MemoryIndex;
+                step.Value = instruction.Value;
+                step.ValueMask = instruction.ValueMask;
+                step.Mask = instruction.Mask;
+                step.Offset = instruction.Offset;
+                step.Length = instruction.Length;
+                step.OperandWidth = instruction.OperandWidth;
+                step.AccessWidth = instruction.AccessWidth;
+                step.Shift = instruction.Shift;
+                step.MemoryIndexShift = instruction.MemoryIndexShift;
+                step.Bit = instruction.Bit;
+                step.BitWidth = instruction.BitWidth;
+                step.ShiftType = instruction.ShiftType;
+                step.Extend = instruction.Extend;
+                step.Conditional = instruction.bConditional;
+                step.ClobbersAll = instruction.bClobbersAll;
+                step.WritesBack = instruction.bWritesBackBase;
+                step.SignExtends = instruction.bSignExtends;
+                step.Unprivileged = instruction.bUnprivilegedAccess;
+                step.Composes = instruction.bComposes;
+                step.ExactAddress = instruction.bExactAddress;
+                step.AddressLike = instruction.bAddressLike;
+                step.SwitchesMode = instruction.bSwitchesMode;
+                step.BranchesOnTest = instruction.bBranchesOnTest;
+                step.BaseBefore = Snapshot(CopyRole(instruction.Base));
+                step.SourceBefore = Snapshot(CopyRole(instruction.Source));
+                step.IndexBefore = Snapshot(CopyRole(instruction.MemoryIndex));
+                step.DestBefore = Snapshot(CopyRole(instruction.Dest));
+                step.Dest2Before = Snapshot(CopyRole(instruction.Dest2));
+                if (traceActive_)
+                {
+                    traceSteps_.push_back(std::move(step));
+                    return traceSteps_.size() - 1;
+                }
+                if (preTraceSteps_.size() >= kMaxPrefaceSteps)
+                    preTraceSteps_.erase(preTraceSteps_.begin());
+                preTraceSteps_.push_back(std::move(step));
+                return kPrefaceTraceBit | (preTraceSteps_.size() - 1);
+            }
+
+            void CompleteTraceStep(size_t index)
+            {
+                if (index == kNoTraceStep)
+                    return;
+                const bool preface = (index & kPrefaceTraceBit) != 0;
+                const size_t stepIndex = index & ~kPrefaceTraceBit;
+                auto &steps = preface ? preTraceSteps_ : traceSteps_;
+                if (stepIndex >= steps.size())
+                    return;
+                TraceStep &step = steps[stepIndex];
+                step.SourceAfter = Snapshot(CopyRole(step.Source));
+                step.IndexAfter = Snapshot(CopyRole(step.MemoryIndex));
+                step.DestAfter = Snapshot(CopyRole(step.Dest));
+                step.Dest2After = Snapshot(CopyRole(step.Dest2));
+                step.BaseAfter = Snapshot(CopyRole(step.Base));
+                traceStage_ = std::max(traceStage_, ProgressStage(CurrentProgress(), traceProgressAtStart_));
+                if (!traceActive_ && traceStage_ != 0)
+                {
+                    traceActive_ = true;
+                    traceSteps_ = std::move(preTraceSteps_);
+                    preTraceSteps_.clear();
+                }
+            }
+
+            void ConsiderFunctionTrace(const FunctionRange &entry, const FunctionProgress &before,
+                                       uint64_t instructions, uintptr_t stopAddress, NameContractScanResult &result)
+            {
+                const uint64_t stage = std::max(traceStage_, ProgressStage(CurrentProgress(), before));
+                if (stage == 0 || traceSteps_.empty())
+                    return;
+                NameContractDiagnosticTrace trace;
+                trace.Stage = stage;
+                const auto progress = CurrentProgress();
+                const uint64_t records = ProgressDelta(progress.RecordAttempts, before.RecordAttempts) +
+                                         ProgressDelta(progress.ArrayRecordAttempts, before.ArrayRecordAttempts);
+                const uint64_t headers = ProgressDelta(progress.HeaderLoads, before.HeaderLoads) +
+                                         ProgressDelta(progress.ArrayIndexLoads, before.ArrayIndexLoads);
+                const uint64_t entries = ProgressDelta(progress.EntryAddresses, before.EntryAddresses) +
+                                         ProgressDelta(progress.ArrayEntrySlots, before.ArrayEntrySlots) +
+                                         ProgressDelta(progress.ArrayEntryLoads, before.ArrayEntryLoads);
+                const uint64_t blocks = ProgressDelta(progress.BlockSlots, before.BlockSlots) +
+                                        ProgressDelta(progress.ArrayChunkSlots, before.ArrayChunkSlots);
+                const uint64_t shifts = ProgressDelta(progress.ArrayChunkShifts, before.ArrayChunkShifts);
+                const auto bounded = [](uint64_t value)
+                { return std::min<uint64_t>(value, 100000); };
+                trace.Score = bounded(records) * 1000000000000ull + bounded(headers) * 10000000000ull +
+                              bounded(entries) * 100000000ull + bounded(blocks) * 1000000ull + bounded(shifts) * 10000ull +
+                              bounded(ProgressDelta(progress.LiteralSlots, before.LiteralSlots));
+                const auto local = [&](uint64_t value, uint64_t baseline)
+                { return std::to_string(ProgressDelta(value, baseline)); };
+                trace.Summary = "entry=" + Hex(entry.Start) + " end=" + Hex(entry.End) +
+                                " mode=" + CodeModeName(entry.Mode) + " source=" + entry.Source +
+                                " confidence=" + CodeEvidenceConfidenceName(entry.Confidence) +
+                                " precise=" + std::to_string(entry.ExtentPrecise) + " stage=" +
+                                std::to_string(stage) + " score=" + std::to_string(trace.Score) +
+                                " local={base:" + local(progress.BaseInstructions, before.BaseInstructions) +
+                                ",literal:" + local(progress.LiteralSlots, before.LiteralSlots) +
+                                ",chunk_shift:" + local(progress.ArrayChunkShifts, before.ArrayChunkShifts) +
+                                ",block_index:" + local(progress.BlockIndexRoles, before.BlockIndexRoles) +
+                                ",entry_index:" + local(progress.EntryIndexRoles, before.EntryIndexRoles) +
+                                ",block_slot:" + local(progress.BlockSlots, before.BlockSlots) +
+                                ",block_ptr_load:" + local(progress.BlockPointerLoads, before.BlockPointerLoads) +
+                                ",entry_pair:" + local(progress.EntryCombineCandidates, before.EntryCombineCandidates) +
+                                ",entry_addr:" + local(progress.EntryAddresses, before.EntryAddresses) +
+                                ",header:" + local(progress.HeaderLoads, before.HeaderLoads) +
+                                ",record:" + local(progress.RecordAttempts, before.RecordAttempts) + "}" +
+                                " stop=" + traceStopReason_ + " stop_site=" + Hex(traceStopSite_ != 0 ? traceStopSite_ : stopAddress) +
+                                " bb_instructions=" + std::to_string(instructions) +
+                                " bb_bytes=" + std::to_string(stopAddress >= entry.Start ? stopAddress - entry.Start : 0) +
+                                " trace_steps=" + std::to_string(traceSteps_.size());
+                for (const TraceStep &step : traceSteps_)
+                    trace.Steps.push_back(DescribeTraceStep(step));
+
+                const size_t sameMode = static_cast<size_t>(std::count_if(
+                    result.DiagnosticTraces.begin(), result.DiagnosticTraces.end(), [&](const auto &existing)
+                    { return existing.Summary.find("mode=" + std::string(CodeModeName(entry.Mode)) + " source=") !=
+                             std::string::npos; }));
+                if (result.DiagnosticTraces.size() < kMaxDiagnosticTraces && sameMode < kMaxDiagnosticTraces / 2)
+                {
+                    result.DiagnosticTraces.push_back(std::move(trace));
+                    return;
+                }
+                auto replace = result.DiagnosticTraces.end();
+                for (auto current = result.DiagnosticTraces.begin(); current != result.DiagnosticTraces.end(); ++current)
+                {
+                    const bool same = current->Summary.find("mode=" + std::string(CodeModeName(entry.Mode)) + " source=") !=
+                                      std::string::npos;
+                    if (sameMode >= kMaxDiagnosticTraces / 2 && !same)
+                        continue;
+                    if (replace == result.DiagnosticTraces.end() || current->Stage < replace->Stage ||
+                        (current->Stage == replace->Stage && current->Score < replace->Score))
+                        replace = current;
+                }
+                if (replace != result.DiagnosticTraces.end() &&
+                    (trace.Stage > replace->Stage || (trace.Stage == replace->Stage && trace.Score > replace->Score)))
+                    *replace = std::move(trace);
+            }
+
+            void RecordStop(NameContractScanResult &result, const char *reason, const FunctionRange &entry,
+                            uintptr_t site, const Instruction *instruction, const uint8_t *bytes)
+            {
+                traceStopReason_ = reason;
+                traceStopSite_ = site;
+                ++result.BasicBlockStopReasons[reason];
+                size_t &samplesForReason = stopSamplesPerReason_[reason];
+                if (samplesForReason >= 2 || result.BasicBlockStopSamples.size() >= kMaxStopSamples)
+                    return;
+                ++samplesForReason;
+                std::string sample = "entry=" + Hex(entry.Start) + " mode=" + CodeModeName(entry.Mode) +
+                                     " end=" + Hex(entry.End) + " precise=" + std::to_string(entry.ExtentPrecise) +
+                                     " source=" + entry.Source + " confidence=" +
+                                     CodeEvidenceConfidenceName(entry.Confidence) + " stop=" + reason +
+                                     " site=" + Hex(site);
+                if (instruction)
+                {
+                    TraceStep step;
+                    step.Site = site;
+                    step.Kind = instruction->Kind;
+                    step.Length = instruction->Length;
+                    if (bytes)
+                    {
+                        for (size_t index = 0; index < std::min<size_t>(instruction->Length, sizeof(step.Raw)); ++index)
+                            step.Raw |= static_cast<uint32_t>(bytes[index]) << (index * 8u);
+                    }
+                    sample += " raw=" + Hex(step.Raw) + " kind=" + InstructionName(step.Kind) +
+                              " clobbers_all=" + std::to_string(instruction->bClobbersAll) +
+                              " conditional=" + std::to_string(instruction->bConditional) +
+                              " writes_back=" + std::to_string(instruction->bWritesBackBase) +
+                              " switches_mode=" + std::to_string(instruction->bSwitchesMode) +
+                              " d=" + std::to_string(instruction->Dest) + " d2=" + std::to_string(instruction->Dest2) +
+                              " base=" + std::to_string(instruction->Base) + " src=" + std::to_string(instruction->Source) +
+                              " index=" + std::to_string(instruction->MemoryIndex) +
+                              " width=" + std::to_string(instruction->OperandWidth) +
+                              " access=" + std::to_string(instruction->AccessWidth) +
+                              " shift=" + std::to_string(instruction->Shift) + " offset=" +
+                              std::to_string(instruction->Offset);
+                }
+                else if (bytes && decoder_)
+                {
+                    uint32_t raw = 0;
+                    for (size_t index = 0; index < std::min<size_t>(decoder_->Stride(), sizeof(raw)); ++index)
+                        raw |= static_cast<uint32_t>(bytes[index]) << (index * 8u);
+                    sample += " raw=" + Hex(raw) + " decoder_stride=" + std::to_string(decoder_->Stride());
+                }
+                size_t liveRoleCount = 0;
+                for (size_t reg = 0; reg < roles_.size() && liveRoleCount < 8; ++reg)
+                {
+                    if (roles_[reg].Kind == RoleKind::None)
+                        continue;
+                    sample += " live_r" + std::to_string(reg) + "=" + DescribeRole(Snapshot(roles_[reg]));
+                    ++liveRoleCount;
+                }
+                result.BasicBlockStopSamples.push_back(std::move(sample));
+            }
+
             uint64_t EntryCodeLimit(const FunctionRange &entry) const
             {
                 uint64_t limit = std::min<uint64_t>(entry.End, image_.Module().end);
@@ -458,6 +1053,15 @@ namespace nextdumper::analysis
                     Role assigned = role;
                     if (assigned.Kind == RoleKind::Input && assigned.InputId == 0)
                         assigned.InputId = ++nextInputId_;
+                    const RoleKind previous = roles_[static_cast<size_t>(reg)].Kind;
+                    if (IsTrackedRole(previous) && previous != assigned.Kind)
+                        ++recognition_.TrackedRoleOverwrites;
+                    if (previous != assigned.Kind && (IsTrackedRole(previous) || IsTrackedRole(assigned.Kind)))
+                        ++recognition_.RoleTransitions[std::string(RoleName(previous)) + "->" + RoleName(assigned.Kind)];
+                    if (previous != assigned.Kind && assigned.Kind == RoleKind::BlockIndex)
+                        ++recognition_.BlockIndexRoles;
+                    if (previous != assigned.Kind && assigned.Kind == RoleKind::EntryIndex)
+                        ++recognition_.EntryIndexRoles;
                     roles_[static_cast<size_t>(reg)] = assigned;
                 }
             }
@@ -567,20 +1171,28 @@ namespace nextdumper::analysis
             {
                 const auto cached = accessorSummaries_.find(target);
                 if (cached != accessorSummaries_.end())
+                {
+                    ++recognition_.AccessorResults["cache-hit"];
                     return cached->second;
+                }
                 FunctionRange function;
                 if (!functions_.GetEntry(target, function) || !function.CanUseForContract() ||
                     !image_.Module().IsExecutable(target))
                 {
                     ++recognition_.UntrustedAccessorEntries;
+                    ++recognition_.AccessorResults["untrusted-entry"];
                     return {};
                 }
                 const uint64_t end = EntryCodeLimit(function);
                 if (end <= target)
+                {
+                    ++recognition_.AccessorResults["empty-entry-range"];
                     return {};
+                }
                 if (accessorSummaries_.size() >= options_.MaxAccessorSummaries)
                 {
                     recognition_.AccessorLimitHits = 1;
+                    ++recognition_.AccessorResults["summary-limit"];
                     return {};
                 }
                 // 缓存失败结果，避免同一复杂函数被每个调用点重新解码
@@ -588,7 +1200,10 @@ namespace nextdumper::analysis
                 (void)inserted;
                 const auto decoder = CreateInstructionDecoder(image_.Module().architecture, function.Mode);
                 if (!decoder || decoder->RegisterCount() > kMaxTrackedRegisters)
+                {
+                    ++recognition_.AccessorResults["decoder-unavailable"];
                     return {};
+                }
                 std::array<PointerValue, kMaxTrackedRegisters> values{};
                 for (size_t index = 0; index < std::min(decoder->ArgumentRegisterCount(), values.size()); ++index)
                     values[index].Argument = static_cast<int>(index);
@@ -603,58 +1218,89 @@ namespace nextdumper::analysis
                     if (available < decoder->Stride() || !bytes || !decoder->Decode(bytes, available, at, instruction) ||
                         instruction.Length < decoder->Stride() || instruction.Length > available ||
                         instruction.Length % decoder->Stride() != 0)
+                    {
+                        ++recognition_.AccessorResults["decode-or-range-failure"];
                         return {};
+                    }
                     ++recognition_.AccessorInstructions;
                     if (instruction.bClobbersAll || instruction.Kind == InstructionKind::IfThen ||
                         instruction.bSwitchesMode || instruction.bBranchesOnTest)
+                    {
+                        ++recognition_.AccessorResults["clobber-it-mode-or-test-branch"];
                         return {};
+                    }
                     if (instruction.bConditional)
                     {
                         if (instruction.Kind == InstructionKind::Branch ||
                             instruction.Kind == InstructionKind::ConditionalBranch || instruction.Kind == InstructionKind::Return ||
                             instruction.Kind == InstructionKind::Call)
+                        {
+                            ++recognition_.AccessorResults["conditional-control-flow"];
                             return {};
+                        }
                         const int pc = decoder->ProgramCounter();
                         if ((pc >= 0 && (instruction.Dest == pc || instruction.Dest2 == pc)) ||
                             instruction.Dest == decoder->LinkRegister() || instruction.Dest2 == decoder->LinkRegister())
+                        {
+                            ++recognition_.AccessorResults["conditional-pc-or-lr-write"];
                             return {};
+                        }
                         if (instruction.Dest >= 0 && static_cast<size_t>(instruction.Dest) < values.size())
                             values[static_cast<size_t>(instruction.Dest)] = {};
                         if (instruction.Dest2 >= 0 && static_cast<size_t>(instruction.Dest2) < values.size())
                             values[static_cast<size_t>(instruction.Dest2)] = {};
                         if (instruction.bWritesBackBase && instruction.Base >= 0 &&
                             static_cast<size_t>(instruction.Base) < values.size())
+                        {
+                            ++recognition_.AccessorResults["conditional-writeback-invalidated"];
                             values[static_cast<size_t>(instruction.Base)] = {};
+                        }
                         at += instruction.Length;
                         continue;
                     }
                     if (instruction.bWritesBackBase)
+                    {
+                        ++recognition_.AccessorResults["writeback-base"];
                         return {};
+                    }
                     if (instruction.Kind == InstructionKind::Return && function.Mode == CodeMode::Arm64)
                     {
                         uint32_t encoding = 0;
                         std::memcpy(&encoding, bytes, sizeof(encoding));
                         if (encoding != 0xD65F03C0u)
+                        {
+                            ++recognition_.AccessorResults["noncanonical-arm64-return"];
                             return {};
+                        }
                     }
                     if (instruction.Kind == InstructionKind::Return ||
                         (instruction.Kind == InstructionKind::Branch && instruction.Base == decoder->LinkRegister() &&
                          instruction.Value == 0 && instruction.AccessWidth == 0 && instruction.Dest < 0))
                     {
                         if (!values[0].Known() || values[0].PageBase || values[0].ArgumentShift != 0)
+                        {
+                            ++recognition_.AccessorResults["return-value-not-simple-pointer"];
                             return {};
+                        }
                         summary->second = values[0];
                         ++recognition_.AccessorSummaries;
+                        ++recognition_.AccessorResults["summary-produced"];
                         return summary->second;
                     }
                     if (instruction.bConditional || instruction.Kind == InstructionKind::Branch ||
                         instruction.Kind == InstructionKind::ConditionalBranch || instruction.Kind == InstructionKind::IfThen ||
                         instruction.bSwitchesMode || instruction.bBranchesOnTest || instruction.Kind == InstructionKind::Call)
+                    {
+                        ++recognition_.AccessorResults["control-flow-or-call"];
                         return {};
+                    }
                     const int pc = decoder->ProgramCounter();
                     if ((pc >= 0 && (instruction.Dest == pc || instruction.Dest2 == pc)) ||
                         instruction.Dest == decoder->LinkRegister() || instruction.Dest2 == decoder->LinkRegister())
+                    {
+                        ++recognition_.AccessorResults["pc-or-lr-write"];
                         return {};
+                    }
                     const auto get = [&values](int reg)
                     { return reg >= 0 && reg < kMaxTrackedRegisters ? values[static_cast<size_t>(reg)] : PointerValue{}; };
                     PointerValue value;
@@ -689,7 +1335,10 @@ namespace nextdumper::analysis
                             instruction.Value <= UINTPTR_MAX)
                         {
                             if (!ReadPointerSized(image_.Memory(), static_cast<uintptr_t>(instruction.Value), pointerWidth_, value.Address))
+                            {
+                                ++recognition_.AccessorResults["literal-read-failure"];
                                 return {};
+                            }
                         }
                         break;
                     case InstructionKind::Load:
@@ -734,7 +1383,10 @@ namespace nextdumper::analysis
                         break;
                     case InstructionKind::MoveRegister:
                         if (function.Mode == CodeMode::Thumb && instruction.Length == 4 && instruction.ShiftType != ShiftKind::Lsl)
+                        {
+                            ++recognition_.AccessorResults["unsupported-thumb32-move"];
                             return {};
+                        }
                         if (instruction.OperandWidth == pointerWidth_)
                         {
                             value = get(instruction.Base);
@@ -791,6 +1443,7 @@ namespace nextdumper::analysis
                     case InstructionKind::Prologue:
                         break;
                     default:
+                        ++recognition_.AccessorResults["unsupported-instruction-kind"];
                         return {};
                     }
                     if (instruction.Dest >= 0 && instruction.Dest < kMaxTrackedRegisters)
@@ -800,7 +1453,12 @@ namespace nextdumper::analysis
                     at += instruction.Length;
                 }
                 if (at < end)
+                {
                     ++recognition_.AccessorLimitHits;
+                    ++recognition_.AccessorResults["instruction-window-exhausted"];
+                }
+                else
+                    ++recognition_.AccessorResults["fell-through-without-return"];
                 return {};
             }
 
@@ -1233,9 +1891,22 @@ namespace nextdumper::analysis
                     (base.Kind == RoleKind::ArrayWithin || base.Kind == RoleKind::EntryIndex))
                     std::swap(base, source);
 
+                if (base.Kind != RoleKind::None || source.Kind != RoleKind::None)
+                {
+                    const char *shiftBucket = shift == 0 ? "0" : shift <= 3 ? "1-3"
+                                                                            : "4+";
+                    const std::string pair = std::string(RoleName(base.Kind)) + "+" + RoleName(source.Kind) +
+                                             ":s" + shiftBucket + ":scale" + std::to_string(scalesIndex) +
+                                             ":swap" + std::to_string(allowSwap);
+                    ++recognition_.RoleCombinations[pair];
+                }
+
                 const unsigned blockIndexShift = source.Kind == RoleKind::BlockIndex
                                                      ? static_cast<unsigned>(source.AddressShift) + shift
                                                      : shift;
+                const unsigned indexShift = source.Kind == RoleKind::BlockIndex
+                                                ? blockIndexShift
+                                                : static_cast<unsigned>(source.Shift) + shift;
                 if (scalesIndex && blockIndexShift == pointerShift_ &&
                     (base.Kind == RoleKind::Global || base.Kind == RoleKind::Input) &&
                     source.Kind == RoleKind::BlockIndex)
@@ -1262,7 +1933,47 @@ namespace nextdumper::analysis
                     !SameIndexOrigin(base, source))
                 {
                     ++recognition_.RejectedIndexOrigins;
+                    ++recognition_.RoleCombineRejections["block-pointer-array-origin-mismatch"];
                     return InputRole();
+                }
+                if (base.Kind == RoleKind::BlockPointer && source.Kind == RoleKind::EntryIndex)
+                {
+                    ++recognition_.EntryCombineCandidates;
+                    if (!scalesIndex)
+                        ++recognition_.RoleCombineRejections["entry-index-scale-not-enabled"];
+                    else if (indexShift < 1 || indexShift > 3)
+                    {
+                        ++recognition_.EntryCombineShiftRejected;
+                        ++recognition_.RoleCombineRejections["entry-index-shift-outside-1-3"];
+                    }
+                    if (base.BlocksBit > 0 && source.BlocksBit > 0 && base.BlocksBit != source.BlocksBit)
+                    {
+                        ++recognition_.EntryCombineBlockBitsRejected;
+                        ++recognition_.RoleCombineRejections["entry-index-block-bits-mismatch"];
+                    }
+                    if (!SameIndexOrigin(base, source))
+                    {
+                        ++recognition_.EntryCombineOriginMismatch;
+                        ++recognition_.RoleCombineRejections["entry-index-origin-mismatch"];
+                    }
+                    if (source.IdMask == 0 || !std::has_single_bit(source.IdMask + 1))
+                    {
+                        ++recognition_.EntryCombineMaskInvalid;
+                        ++recognition_.RoleCombineRejections["entry-index-mask-not-contiguous-low-bits"];
+                    }
+                }
+                if (base.Kind == RoleKind::BlockPointer && source.Kind == RoleKind::ArrayWithin)
+                {
+                    if (!scalesIndex)
+                        ++recognition_.RoleCombineRejections["array-entry-scale-not-enabled"];
+                    else if (indexShift < 2 || indexShift > 3)
+                        ++recognition_.RoleCombineRejections["array-entry-shift-outside-2-3"];
+                }
+                if (base.Kind == RoleKind::BlockPointer && source.Kind != RoleKind::EntryIndex &&
+                    source.Kind != RoleKind::ArrayWithin)
+                {
+                    ++recognition_.UnindexedBlockPointerCombinations;
+                    ++recognition_.RoleCombineRejections["block-pointer-without-entry-index"];
                 }
                 if (scalesIndex && source.Kind == RoleKind::Input && source.ScalarKnown && shift <= 3 &&
                     source.Scalar <= ((pointerWidth_ == 4 ? static_cast<uint64_t>(UINT32_MAX)
@@ -1304,9 +2015,6 @@ namespace nextdumper::analysis
                         return role;
                     }
                 }
-                const unsigned indexShift = source.Kind == RoleKind::BlockIndex
-                                                ? blockIndexShift
-                                                : static_cast<unsigned>(source.Shift) + shift;
                 if (scalesIndex && indexShift >= 1 && indexShift <= 3 &&
                     base.Kind == RoleKind::BlockPointer && source.Kind == RoleKind::EntryIndex)
                 {
@@ -1336,6 +2044,7 @@ namespace nextdumper::analysis
                     if (base.BlocksBit > 0 && source.BlocksBit > 0 && base.BlocksBit != source.BlocksBit)
                     {
                         ++recognition_.EntrySplitMismatches;
+                        ++recognition_.RoleCombineRejections["array-entry-block-bits-mismatch"];
                         return InputRole();
                     }
                     ++recognition_.ArrayEntrySlots;
@@ -1350,8 +2059,32 @@ namespace nextdumper::analysis
 
             void ProcessLoad(const Instruction &instruction, const Role &base, uintptr_t site)
             {
+                ++recognition_.LoadBaseRoles[std::string(RoleName(base.Kind)) + ":width" +
+                                             std::to_string(instruction.AccessWidth) +
+                                             ":sign" + std::to_string(instruction.bSignExtends)];
+                if (base.Kind == RoleKind::BlockSlot)
+                {
+                    ++recognition_.BlockSlotLoadAttempts;
+                    if (instruction.AccessWidth != pointerWidth_)
+                        ++recognition_.BlockSlotLoadResults["wrong-width"];
+                    else if (instruction.bSignExtends)
+                        ++recognition_.BlockSlotLoadResults["sign-extended"];
+                    else
+                        ++recognition_.BlockSlotLoadResults["pointer-load"];
+                }
+                if (base.Kind == RoleKind::Entry)
+                {
+                    ++recognition_.EntryLoadAttempts;
+                    if (instruction.AccessWidth == 2 && !instruction.bSignExtends)
+                        ++recognition_.EntryLoadResults["header-width-load"];
+                    else if (instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
+                        ++recognition_.EntryLoadResults["pointer-width-load"];
+                    else
+                        ++recognition_.EntryLoadResults["other-width-or-sign-extended"];
+                }
                 if (base.Kind == RoleKind::BlockSlot && instruction.AccessWidth == pointerWidth_ && !instruction.bSignExtends)
                 {
+                    ++recognition_.BlockPointerLoads;
                     Role role = base;
                     role.Kind = RoleKind::BlockPointer;
                     role.BlocksOffset = static_cast<int32_t>(instruction.Offset);
@@ -1467,6 +2200,11 @@ namespace nextdumper::analysis
                 if (conditional || overlappingWriteback)
                 {
                     // 条件写入不能产生确定值；写回与加载目标重叠时也不消费本次加载证据
+                    if (conditional &&
+                        (IsTrackedRole(CopyRole(instruction.Dest).Kind) ||
+                         IsTrackedRole(CopyRole(instruction.Dest2).Kind) ||
+                         (instruction.bWritesBackBase && IsTrackedRole(CopyRole(instruction.Base).Kind))))
+                        ++recognition_.ConditionalChainWritesInvalidated;
                     InvalidateWrites(instruction);
                     if (instruction.Kind == InstructionKind::ConditionalBranch)
                         InvalidatePathValues();
@@ -1918,6 +2656,15 @@ namespace nextdumper::analysis
             std::unordered_map<uintptr_t, PointerValue> accessorSummaries_;
             uint64_t nextInputId_ = 0;
             NameContractRecognitionStats recognition_;
+            std::vector<TraceStep> traceSteps_;
+            std::vector<TraceStep> preTraceSteps_;
+            std::vector<NameContractDiagnosticTrace> diagnosticTraces_;
+            std::map<std::string, size_t> stopSamplesPerReason_;
+            FunctionProgress traceProgressAtStart_{};
+            uint64_t traceStage_ = 0;
+            uintptr_t traceStopSite_ = 0;
+            bool traceActive_ = false;
+            std::string traceStopReason_ = "entry-bound";
             uintptr_t functionStart_ = 0;
             uint64_t functionLimit_ = 0;
             bool functionEntryTrusted_ = false;

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,38 @@ namespace nextdumper::analysis
         uint64_t AccessorLimitHits = 0;
         uint64_t UntrustedAccessorEntries = 0;
         uint64_t UntrustedContractEntries = 0;
+        uint64_t BlockIndexRoles = 0;
+        uint64_t EntryIndexRoles = 0;
+        uint64_t BlockPointerLoads = 0;
+        uint64_t EntryCombineCandidates = 0;
+        uint64_t EntryCombineShiftRejected = 0;
+        uint64_t EntryCombineBlockBitsRejected = 0;
+        uint64_t EntryCombineOriginMismatch = 0;
+        uint64_t EntryCombineMaskInvalid = 0;
+        uint64_t BlockSlotLoadAttempts = 0;
+        uint64_t EntryLoadAttempts = 0;
+        uint64_t UnindexedBlockPointerCombinations = 0;
+        uint64_t ConditionalChainWritesInvalidated = 0;
+        uint64_t TrackedRoleOverwrites = 0;
+        uint64_t Arm32PredicatedInstructionsProcessed = 0;
+        uint64_t Arm32PredicatedControlStops = 0;
+        uint64_t Thumb32PushDecoded = 0;
+        uint64_t Thumb32PushNotDecoded = 0;
+        std::map<std::string, uint64_t> RoleCombinations;
+        std::map<std::string, uint64_t> RoleTransitions;
+        std::map<std::string, uint64_t> RoleCombineRejections;
+        std::map<std::string, uint64_t> LoadBaseRoles;
+        std::map<std::string, uint64_t> BlockSlotLoadResults;
+        std::map<std::string, uint64_t> EntryLoadResults;
+        std::map<std::string, uint64_t> AccessorResults;
+    };
+
+    struct NameContractDiagnosticTrace
+    {
+        uint64_t Stage = 0;
+        uint64_t Score = 0;
+        std::string Summary;
+        std::vector<std::string> Steps;
     };
 
     struct NameContractScanResult
@@ -73,6 +106,9 @@ namespace nextdumper::analysis
         std::vector<NameStoreContract> Contracts;
         std::vector<uintptr_t> RootHints;
         NameContractRecognitionStats Recognition;
+        std::map<std::string, uint64_t> BasicBlockStopReasons;
+        std::vector<std::string> BasicBlockStopSamples;
+        std::vector<NameContractDiagnosticTrace> DiagnosticTraces;
         uint64_t Instructions = 0;
         uint64_t FunctionStarts = 0;
         uint64_t FetchedBytes = 0;
