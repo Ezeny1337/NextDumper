@@ -30,6 +30,8 @@ namespace nextdumper::analysis
         DataTable,
         ObjectNameIndexWitness,
         NameWidthDataWitness,
+        FunctionEntryWitness,
+        CodeModeWitness,
     };
 
     struct EvidenceStep

@@ -235,6 +235,9 @@ namespace nextdumper::analysis
                 {
                     result.FunctionIndexMissing = true;
                 }
+                result.RangeEvidenceComplete = ranges_.Complete;
+                result.FunctionEvidenceComplete = functions_.IsValid() && functions_.IsComplete();
+                result.UntrustedEntries = functions_.UntrustedEntryCount();
 
                 CodeWindow window(image_.Memory());
 
@@ -242,70 +245,79 @@ namespace nextdumper::analysis
                 {
                     if (range.End <= range.Start || range.End > image_.Module().end)
                         continue;
-                    if (!image_.Module().IsReadable(static_cast<uintptr_t>(range.Start),
-                                                    static_cast<size_t>(range.End - range.Start)))
+                    if (range.Mode == CodeMode::Data)
                     {
-                        ++result.UnreadableSegments;
+                        ++result.DataRanges;
+                        result.DataBytes += range.End - range.Start;
                         continue;
                     }
-
-                    const auto rangeDecoder = CreateInstructionDecoder(image_.Module().architecture, range.Mode);
-                    if (!rangeDecoder)
+                    if (range.Conflicted)
+                        ++result.ConflictingModeRanges;
+                    if (range.Mode == CodeMode::Unknown ||
+                        range.ModeConfidence < CodeEvidenceConfidence::Corroborated)
                     {
                         ++result.UnknownModeRanges;
-                        continue;
+                        result.UnknownModeBytes += range.End - range.Start;
                     }
-                    const uint32_t stride = rangeDecoder->Stride();
-                    const uint32_t maxBytes = rangeDecoder->MaxInstructionBytes();
-                    const int registerCount = rangeDecoder->RegisterCount();
-                    if (registerCount <= 0 || registerCount > kMaxTrackedRegisters)
+                    const auto first = std::lower_bound(starts.begin(), starts.end(), range.Start);
+                    if (first == starts.end() || *first >= range.End)
                     {
-                        ++result.UnreadableSegments;
+                        ++result.SegmentsWithoutFunctionStart;
+                        result.UntrustedEntryBytes += range.End - range.Start;
+                    }
+                }
+                // 元数据的未知函数体不能线性扫成代码，从已确认入口只沿实际 fallthrough 取一个基本块
+                for (size_t startIndex = 0; startIndex < starts.size(); ++startIndex)
+                {
+                    FunctionRange entry;
+                    if (!functions_.GetEntry(starts[startIndex], entry) || !entry.CanUseForContract())
+                    {
+                        ++result.UntrustedEntries;
                         continue;
                     }
-                    roles_.assign(static_cast<size_t>(registerCount), Role{});
-                    decoder_ = rangeDecoder.get();
+                    const auto entryDecoder = CreateInstructionDecoder(image_.Module().architecture, entry.Mode);
+                    if (!entryDecoder || entryDecoder->RegisterCount() <= 0 ||
+                        entryDecoder->RegisterCount() > kMaxTrackedRegisters || entry.Start > UINTPTR_MAX)
+                    {
+                        ++result.UntrustedEntries;
+                        continue;
+                    }
+                    const uint64_t end = EntryCodeLimit(entry);
+                    if (end <= entry.Start)
+                    {
+                        ++result.UntrustedEntries;
+                        continue;
+                    }
+                    decoder_ = entryDecoder.get();
+                    roles_.assign(static_cast<size_t>(decoder_->RegisterCount()), Role{});
                     pointerWidth_ = image_.Module().pointerWidth;
                     pointerShift_ = pointerWidth_ == 4 ? 2 : 3;
                     ++result.DecodedRanges;
-
-                    auto startAt = std::lower_bound(starts.begin(), starts.end(), range.Start);
-                    size_t startIndex = static_cast<size_t>(startAt - starts.begin());
-                    const bool hasStart = startIndex < starts.size() && starts[startIndex] < range.End;
-                    if (!hasStart)
-                        ++result.SegmentsWithoutFunctionStart;
-
-                    // 有函数入口时以它作为起点，否则从范围起点按当前模式解码
-                    uintptr_t address = hasStart
-                                            ? static_cast<uintptr_t>(std::max<uint64_t>(range.Start, starts[startIndex]))
-                                            : static_cast<uintptr_t>(range.Start);
-                    if (stride > 1)
-                        address &= ~static_cast<uintptr_t>(stride - 1);
-                    if (address < range.Start)
-                        address = static_cast<uintptr_t>(range.Start);
+                    ++result.FunctionStarts;
+                    ++result.EntryBoundaryResets;
+                    uintptr_t address = static_cast<uintptr_t>(entry.Start);
                     const uintptr_t coveredStart = address;
-                    result.SkippedPrefixBytes += address - range.Start;
-                    ResetRoles();
+                    const uint32_t stride = decoder_->Stride();
+                    const uint32_t maxBytes = decoder_->MaxInstructionBytes();
+                    if (address % stride != 0)
+                    {
+                        ++result.UntrustedEntries;
+                        continue;
+                    }
                     functionStart_ = address;
-
-                    while (address < range.End)
+                    functionLimit_ = end;
+                    functionMode_ = entry.Mode;
+                    functionConfidence_ = entry.Confidence;
+                    functionEntryTrusted_ = true;
+                    ResetRoles();
+                    while (address < end)
                     {
                         if (result.Instructions >= options_.MaxInstructions)
                         {
                             result.BudgetExhausted = true;
                             break;
                         }
-                        while (startIndex < starts.size() && starts[startIndex] < address)
-                            ++startIndex;
-                        if (startIndex < starts.size() && starts[startIndex] == address)
-                        {
-                            ResetRoles();
-                            functionStart_ = address;
-                            ++result.FunctionStarts;
-                            ++startIndex;
-                        }
-
-                        const size_t available = static_cast<size_t>(std::min<uint64_t>(maxBytes, range.End - address));
+                        const size_t available = static_cast<size_t>(std::min<uint64_t>(maxBytes, end - address));
                         if (available < stride)
                         {
                             ++result.ExtentTruncatedSegments;
@@ -322,6 +334,7 @@ namespace nextdumper::analysis
                         if (!decoder_->Decode(bytes, available, address, instruction))
                         {
                             ++result.DecodeTruncatedSegments;
+                            result.RecoveredAfterDecodeFailures += startIndex + 1 < starts.size();
                             break;
                         }
 
@@ -332,15 +345,46 @@ namespace nextdumper::analysis
                             break;
                         }
                         ++result.Instructions;
+                        if (instruction.bClobbersAll)
+                        {
+                            ++result.DecodeTruncatedSegments;
+                            result.RecoveredAfterDecodeFailures += startIndex + 1 < starts.size();
+                            break;
+                        }
+                        if (instruction.bConditional)
+                        {
+                            ++result.BasicBlockStops;
+                            break;
+                        }
+                        const int pc = decoder_->ProgramCounter();
+                        if (pc >= 0 && (instruction.Dest == pc || instruction.Dest2 == pc))
+                        {
+                            ++result.BasicBlockStops;
+                            address += length;
+                            break;
+                        }
+                        lastCallSummarized_ = false;
                         Process(instruction, address);
                         if (result.Instructions >= options_.MaxInstructions)
                             result.BudgetExhausted = true;
                         address += length;
+                        if (instruction.Kind == InstructionKind::Branch ||
+                            instruction.Kind == InstructionKind::ConditionalBranch ||
+                            instruction.Kind == InstructionKind::Return || instruction.Kind == InstructionKind::IfThen ||
+                            instruction.bSwitchesMode || instruction.bBranchesOnTest ||
+                            (instruction.Kind == InstructionKind::Call && !lastCallSummarized_))
+                        {
+                            ++result.BasicBlockStops;
+                            break;
+                        }
                         if (result.BudgetExhausted)
                             break;
                     }
                     if (address > coveredStart)
                         result.DecodedBytes += address - coveredStart;
+                    if (address < end)
+                        result.UnvisitedEntryBytes += end - address;
+                    functionEntryTrusted_ = false;
 
                     if (result.BudgetExhausted)
                         break;
@@ -354,6 +398,31 @@ namespace nextdumper::analysis
             }
 
         private:
+            uint64_t EntryCodeLimit(const FunctionRange &entry) const
+            {
+                uint64_t limit = std::min<uint64_t>(entry.End, image_.Module().end);
+                const auto next = std::upper_bound(ranges_.Ranges.begin(), ranges_.Ranges.end(), entry.Start,
+                                                   [](uint64_t address, const CodeRange &range)
+                                                   { return address < range.Start; });
+                if (next == ranges_.Ranges.begin())
+                    return entry.Start;
+                auto range = std::prev(next);
+                if (entry.Start >= range->End)
+                    return entry.Start;
+                uint64_t covered = entry.Start;
+                for (; range != ranges_.Ranges.end() && range->Start <= covered && covered < limit; ++range)
+                {
+                    if (range->End <= covered)
+                        continue;
+                    if (range->Conflicted || range->Mode == CodeMode::Data ||
+                        (range->ModeConfidence >= CodeEvidenceConfidence::Corroborated &&
+                         range->Mode != CodeMode::Unknown && range->Mode != entry.Mode))
+                        return covered;
+                    covered = std::min(limit, range->End);
+                }
+                return std::min(limit, covered);
+            }
+
             void ResetRoles()
             {
                 ClearRoles();
@@ -494,27 +563,16 @@ namespace nextdumper::analysis
                 const auto cached = accessorSummaries_.find(target);
                 if (cached != accessorSummaries_.end())
                     return cached->second;
-                const auto after = std::upper_bound(ranges_.Ranges.begin(), ranges_.Ranges.end(), target,
-                                                    [](uintptr_t address, const CodeRange &range)
-                                                    { return address < range.Start; });
-                if (after == ranges_.Ranges.begin())
-                    return {};
-                const CodeRange &range = *std::prev(after);
-                if (target >= range.End || range.Mode == CodeMode::Unknown ||
-                    !image_.Module().IsExecutable(target))
-                    return {};
-                uint64_t end = range.End;
                 FunctionRange function;
-                if (functions_.IsValid())
+                if (!functions_.GetEntry(target, function) || !function.CanUseForContract() ||
+                    !image_.Module().IsExecutable(target))
                 {
-                    if (!functions_.Find(target, function) || function.Start != target)
-                        return {};
-                    end = std::min(end, function.End);
-                }
-                else if (target != range.Start)
-                {
+                    ++recognition_.UntrustedAccessorEntries;
                     return {};
                 }
+                const uint64_t end = EntryCodeLimit(function);
+                if (end <= target)
+                    return {};
                 if (accessorSummaries_.size() >= options_.MaxAccessorSummaries)
                 {
                     recognition_.AccessorLimitHits = 1;
@@ -523,7 +581,7 @@ namespace nextdumper::analysis
                 // 缓存失败结果，避免同一复杂函数被每个调用点重新解码
                 auto [summary, inserted] = accessorSummaries_.emplace(target, PointerValue{});
                 (void)inserted;
-                const auto decoder = CreateInstructionDecoder(image_.Module().architecture, range.Mode);
+                const auto decoder = CreateInstructionDecoder(image_.Module().architecture, function.Mode);
                 if (!decoder || decoder->RegisterCount() > kMaxTrackedRegisters)
                     return {};
                 std::array<PointerValue, kMaxTrackedRegisters> values{};
@@ -543,9 +601,10 @@ namespace nextdumper::analysis
                         return {};
                     ++recognition_.AccessorInstructions;
                     if (instruction.bConditional || instruction.bClobbersAll || instruction.bWritesBackBase ||
-                        instruction.Kind == InstructionKind::IfThen)
+                        instruction.Kind == InstructionKind::IfThen || instruction.bSwitchesMode ||
+                        instruction.bBranchesOnTest)
                         return {};
-                    if (instruction.Kind == InstructionKind::Return && range.Mode == CodeMode::Arm64)
+                    if (instruction.Kind == InstructionKind::Return && function.Mode == CodeMode::Arm64)
                     {
                         uint32_t encoding = 0;
                         std::memcpy(&encoding, bytes, sizeof(encoding));
@@ -562,6 +621,10 @@ namespace nextdumper::analysis
                         ++recognition_.AccessorSummaries;
                         return summary->second;
                     }
+                    if (instruction.bConditional || instruction.Kind == InstructionKind::Branch ||
+                        instruction.Kind == InstructionKind::ConditionalBranch || instruction.Kind == InstructionKind::IfThen ||
+                        instruction.bSwitchesMode || instruction.bBranchesOnTest || instruction.Kind == InstructionKind::Call)
+                        return {};
                     const int pc = decoder->ProgramCounter();
                     if ((pc >= 0 && (instruction.Dest == pc || instruction.Dest2 == pc)) ||
                         instruction.Dest == decoder->LinkRegister() || instruction.Dest2 == decoder->LinkRegister())
@@ -644,7 +707,7 @@ namespace nextdumper::analysis
                             value = DereferencePointer(get(instruction.Base), instruction.Offset);
                         break;
                     case InstructionKind::MoveRegister:
-                        if (range.Mode == CodeMode::Thumb && instruction.Length == 4 && instruction.ShiftType != ShiftKind::Lsl)
+                        if (function.Mode == CodeMode::Thumb && instruction.Length == 4 && instruction.ShiftType != ShiftKind::Lsl)
                             return {};
                         if (instruction.OperandWidth == pointerWidth_)
                         {
@@ -731,6 +794,7 @@ namespace nextdumper::analysis
                 PointerValue value = SummarizeAccessor(static_cast<uintptr_t>(instruction.Value));
                 if (!value.Known())
                     return;
+                lastCallSummarized_ = true;
                 if (value.IndexArgument >= 0)
                 {
                     if (!value.Dereference || static_cast<size_t>(value.IndexArgument) >= count)
@@ -892,7 +956,11 @@ namespace nextdumper::analysis
 
             void Record(const Role &role, uintptr_t site)
             {
-                (void)site;
+                if (!functionEntryTrusted_ || site < functionStart_ || site >= functionLimit_)
+                {
+                    ++recognition_.UntrustedContractEntries;
+                    return;
+                }
                 ++recognition_.RecordAttempts;
                 if (role.HeaderSite == 0)
                     ++recognition_.RecordsWithoutHeader;
@@ -938,6 +1006,10 @@ namespace nextdumper::analysis
                 contract.Root = role.Global;
                 contract.State = ContractState::Observed;
                 contract.Family = NameStoreFamily::Pool;
+                contract.Evidence.push_back({EvidenceKind::FunctionEntryWitness, functionStart_,
+                                             static_cast<uint64_t>(functionConfidence_)});
+                contract.Evidence.push_back({EvidenceKind::CodeModeWitness, functionStart_,
+                                             static_cast<uint64_t>(functionMode_)});
                 contract.NamePool.BlocksOffset = role.BlocksOffset;
                 contract.NamePool.BlocksBit = role.BlocksBit;
                 contract.NamePool.EntryStride = role.EntryStride;
@@ -996,7 +1068,11 @@ namespace nextdumper::analysis
 
             void RecordArray(const Role &role, uintptr_t site)
             {
-                (void)site;
+                if (!functionEntryTrusted_ || site < functionStart_ || site >= functionLimit_)
+                {
+                    ++recognition_.UntrustedContractEntries;
+                    return;
+                }
                 ++recognition_.ArrayRecordAttempts;
                 if (role.EntryIndexOffset < 0)
                 {
@@ -1038,6 +1114,10 @@ namespace nextdumper::analysis
                 contract.Root = role.Global;
                 contract.State = ContractState::Observed;
                 contract.Family = NameStoreFamily::Array;
+                contract.Evidence.push_back({EvidenceKind::FunctionEntryWitness, functionStart_,
+                                             static_cast<uint64_t>(functionConfidence_)});
+                contract.Evidence.push_back({EvidenceKind::CodeModeWitness, functionStart_,
+                                             static_cast<uint64_t>(functionMode_)});
                 contract.NameArray = {role.BlocksOffset, role.BlocksBit, role.EntryStride,
                                       static_cast<int32_t>(role.EntryIndexOffset), role.StringOffset};
 
@@ -1811,6 +1891,11 @@ namespace nextdumper::analysis
             uint64_t nextInputId_ = 0;
             NameContractRecognitionStats recognition_;
             uintptr_t functionStart_ = 0;
+            uint64_t functionLimit_ = 0;
+            bool functionEntryTrusted_ = false;
+            bool lastCallSummarized_ = false;
+            CodeMode functionMode_ = CodeMode::Unknown;
+            CodeEvidenceConfidence functionConfidence_ = CodeEvidenceConfidence::Unknown;
         };
     } // namespace
 

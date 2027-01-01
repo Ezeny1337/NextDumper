@@ -693,8 +693,12 @@ namespace nextdumper::analysis
             }
         }
 
+        std::string rangeError;
+        const CodeRangeSet codeRanges = RecoverCodeRanges(memory_, module_, rangeError);
         std::string functionError;
-        const FunctionIndex functions = FunctionIndex::Build(image, functionError);
+        const FunctionIndex functions = FunctionIndex::Build(image, codeRanges, functionError);
+        result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_FUNCTION_EVIDENCE",
+                                      functions.DescribeStats()});
         if (functions.IsValid())
         {
             result.Coverage.FunctionCount = functions.Count();
@@ -708,7 +712,11 @@ namespace nextdumper::analysis
             {
                 result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_FUNCTION_RANGE",
                                               "first=[" + common::Hex(firstRange.Start) + "," +
-                                                  common::Hex(firstRange.End) + ")"});
+                                                  common::Hex(firstRange.End) + ") mode=" +
+                                                  CodeModeName(firstRange.Mode) + " source=" + firstRange.Source +
+                                                  " confidence=" + CodeEvidenceConfidenceName(firstRange.Confidence) +
+                                                  " extent_precise=" + std::to_string(firstRange.ExtentPrecise) +
+                                                  " conflicted=" + std::to_string(firstRange.Conflicted)});
             }
             else
             {
@@ -721,7 +729,11 @@ namespace nextdumper::analysis
             {
                 result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_FUNCTION_RANGE",
                                               "last=[" + common::Hex(lastRange.Start) + "," +
-                                                  common::Hex(lastRange.End) + ")"});
+                                                  common::Hex(lastRange.End) + ") mode=" +
+                                                  CodeModeName(lastRange.Mode) + " source=" + lastRange.Source +
+                                                  " confidence=" + CodeEvidenceConfidenceName(lastRange.Confidence) +
+                                                  " extent_precise=" + std::to_string(lastRange.ExtentPrecise) +
+                                                  " conflicted=" + std::to_string(lastRange.Conflicted)});
             }
             else
             {
@@ -735,8 +747,6 @@ namespace nextdumper::analysis
                                           "reason=" + functionError});
         }
 
-        std::string rangeError;
-        const CodeRangeSet codeRanges = RecoverCodeRanges(memory_, module_, rangeError);
         if (codeRanges.Ranges.empty())
         {
             result.Diagnostics.push_back({DiagnosticSeverity::Warning, "ANALYSIS_CODE_RANGE_UNAVAILABLE",
@@ -747,9 +757,52 @@ namespace nextdumper::analysis
             result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_CODE_RANGE_READY",
                                           "ranges=" + std::to_string(codeRanges.Ranges.size()) +
                                               " source=" + codeRanges.Source +
-                                              " unknown_mode=" + std::to_string(codeRanges.UnknownModeRanges)});
+                                              " unknown_mode=" + std::to_string(codeRanges.UnknownModeRanges) +
+                                              " ranges_precise=" + std::to_string(codeRanges.Precise) +
+                                              " metadata_complete=" + std::to_string(codeRanges.Complete)});
         }
-        const CodeMode primaryMode = codeRanges.Ranges.empty() ? CodeMode::Unknown : codeRanges.Ranges.front().Mode;
+        const auto &codeStats = codeRanges.Stats;
+        result.Diagnostics.push_back(
+            {DiagnosticSeverity::Info, "ANALYSIS_CODE_EVIDENCE",
+             "section_symbol_tables=" + std::to_string(codeStats.SectionSymbolTables) +
+                 " dynamic_symbol_tables=" + std::to_string(codeStats.DynamicSymbolTables) +
+                 " symbols_visited=" + std::to_string(codeStats.SymbolsVisited) +
+                 " function_symbols=" + std::to_string(codeStats.FunctionSymbols) +
+                 " mapping_symbols=" + std::to_string(codeStats.MappingSymbols) +
+                 " exidx_entries=" + std::to_string(codeStats.ExidxEntries) +
+                 " exidx_candidates=" + std::to_string(codeStats.ExidxCandidates) +
+                 " trusted_symbol_entries=" + std::to_string(codeStats.TrustedFunctionEntries) +
+                 " trusted_exidx_entries=" + std::to_string(codeStats.TrustedExidxEntries) +
+                 " uncorroborated_exidx=" + std::to_string(codeStats.UncorroboratedExidx) +
+                 " prologue_candidates=" + std::to_string(codeStats.PrologueCandidates) +
+                 " mode_probe_ambiguities=" + std::to_string(codeStats.ModeProbeAmbiguities) +
+                 " executable_bytes=" + std::to_string(codeStats.ExecutableBytes) +
+                 " known_mode_bytes=" + std::to_string(codeStats.KnownModeBytes) +
+                 " unknown_mode_bytes=" + std::to_string(codeStats.UnknownModeBytes) +
+                 " data_bytes=" + std::to_string(codeStats.DataBytes) +
+                 " conflict_bytes=" + std::to_string(codeStats.ConflictBytes) +
+                 " data_ranges=" + std::to_string(codeStats.DataRanges) +
+                 " conflict_ranges=" + std::to_string(codeStats.ConflictRanges) +
+                 " read_failures=" + std::to_string(codeStats.ReadFailures) +
+                 " budget_exhaustions=" + std::to_string(codeStats.BudgetExhaustions) +
+                 " metadata_bytes=" + std::to_string(codeStats.MetadataBytesRead) +
+                 " metadata_byte_budget=" + std::to_string(codeStats.MetadataByteBudget) +
+                 " symbol_budget=" + std::to_string(codeStats.SymbolBudget) +
+                 " exidx_entry_budget=" + std::to_string(codeStats.ExidxEntryBudget) +
+                 " hash_words=" + std::to_string(codeStats.HashWordsVisited) +
+                 " hash_word_budget=" + std::to_string(codeStats.HashWordBudget) +
+                 " prologue_bytes=" + std::to_string(codeStats.PrologueBytesRead) +
+                 " prologue_byte_budget=" + std::to_string(codeStats.PrologueByteBudget) +
+                 " metadata_complete=" + std::to_string(codeRanges.Complete)});
+        for (const std::string &diagnostic : codeRanges.Diagnostics)
+            result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_CODE_EVIDENCE_DETAIL", diagnostic});
+        const auto confirmedRange = std::find_if(codeRanges.Ranges.begin(), codeRanges.Ranges.end(),
+                                                 [](const CodeRange &range)
+                                                 { return range.HasConfirmedMode(); });
+        FunctionRange firstEntry;
+        const bool haveEntry = functions.EntryAt(0, firstEntry);
+        const CodeMode primaryMode = haveEntry ? firstEntry.Mode : confirmedRange != codeRanges.Ranges.end() ? confirmedRange->Mode
+                                                                                                             : CodeMode::Unknown;
         const auto decoder = CreateInstructionDecoder(module_.architecture, primaryMode);
         if (!decoder)
         {
@@ -768,6 +821,9 @@ namespace nextdumper::analysis
                 if (functions.Find(functions.FirstStart(), firstRange) &&
                     firstRange.Start <= UINTPTR_MAX && firstRange.End > firstRange.Start)
                 {
+                    const auto sampleDecoder = CreateInstructionDecoder(module_.architecture, firstRange.Mode);
+                    if (!sampleDecoder || !firstRange.CanUseForContract())
+                        firstRange.End = firstRange.Start;
                     CodeWindow window(image.Memory(), 256);
                     Instruction instruction;
                     uintptr_t at = static_cast<uintptr_t>(firstRange.Start);
@@ -775,15 +831,15 @@ namespace nextdumper::analysis
                     size_t other = 0;
                     size_t clobbered = 0;
                     constexpr size_t kSampleLimit = 16;
-                    const uint32_t stride = decoder->Stride();
+                    const uint32_t stride = sampleDecoder ? sampleDecoder->Stride() : 1;
                     while (decoded < kSampleLimit && at < firstRange.End)
                     {
-                        const size_t available = static_cast<size_t>(std::min<uint64_t>(decoder->MaxInstructionBytes(),
+                        const size_t available = static_cast<size_t>(std::min<uint64_t>(sampleDecoder->MaxInstructionBytes(),
                                                                                         firstRange.End - at));
                         if (available < stride)
                             break;
                         const uint8_t *bytes = window.At(at, available);
-                        if (!bytes || !decoder->Decode(bytes, available, at, instruction))
+                        if (!bytes || !sampleDecoder->Decode(bytes, available, at, instruction))
                             break;
                         const uint32_t length = instruction.Length;
                         if (length < stride || length > available || length % stride != 0)
@@ -810,8 +866,7 @@ namespace nextdumper::analysis
         bool nameScanCompleteWithoutPoolWitnesses = false;
         bool provisionalPoolWitnessRequired = false;
         std::vector<uintptr_t> nameRootHints = options_.NameRootHints;
-        // 代码分析需要解码器与代码范围；函数索引只用于切分与角色重置
-        if (decoder && !codeRanges.Ranges.empty())
+        if (!codeRanges.Ranges.empty())
         {
             NameContractScanOptions options;
             const NameContractScanResult scan = ScanNameContracts(image, functions, codeRanges, options);
@@ -826,6 +881,11 @@ namespace nextdumper::analysis
                 {DiagnosticSeverity::Info, "ANALYSIS_CONTRACT_RECOGNITION",
                  "decoded_ranges=" + std::to_string(scan.DecodedRanges) +
                      " unknown_mode_ranges=" + std::to_string(scan.UnknownModeRanges) +
+                     " unknown_mode_bytes=" + std::to_string(scan.UnknownModeBytes) +
+                     " data_ranges=" + std::to_string(scan.DataRanges) +
+                     " data_bytes=" + std::to_string(scan.DataBytes) +
+                     " conflicting_mode_ranges=" + std::to_string(scan.ConflictingModeRanges) +
+                     " untrusted_entries=" + std::to_string(scan.UntrustedEntries) +
                      " function_index_missing=" + std::to_string(scan.FunctionIndexMissing) +
                      " base_instructions=" + std::to_string(recognition.BaseInstructions) +
                      " literal_slots=" + std::to_string(recognition.LiteralSlots) +
@@ -865,6 +925,8 @@ namespace nextdumper::analysis
                      " accessor_summaries=" + std::to_string(recognition.AccessorSummaries) +
                      " accessor_instructions=" + std::to_string(recognition.AccessorInstructions) +
                      " accessor_limit_hits=" + std::to_string(recognition.AccessorLimitHits) +
+                     " untrusted_accessor_entries=" + std::to_string(recognition.UntrustedAccessorEntries) +
+                     " untrusted_contract_entries=" + std::to_string(recognition.UntrustedContractEntries) +
                      " root_hints_complete=" + std::to_string(scan.RootHintsComplete())});
             if (!scan.Error.empty())
             {
@@ -884,6 +946,13 @@ namespace nextdumper::analysis
                      " read_truncated_segments=" + std::to_string(scan.ReadTruncatedSegments) +
                      " decode_truncated_segments=" + std::to_string(scan.DecodeTruncatedSegments) +
                      " extent_truncated_segments=" + std::to_string(scan.ExtentTruncatedSegments) +
+                     " entry_boundary_resets=" + std::to_string(scan.EntryBoundaryResets) +
+                     " recovered_after_decode_failures=" + std::to_string(scan.RecoveredAfterDecodeFailures) +
+                     " basic_block_stops=" + std::to_string(scan.BasicBlockStops) +
+                     " unvisited_entry_bytes=" + std::to_string(scan.UnvisitedEntryBytes) +
+                     " untrusted_entry_bytes=" + std::to_string(scan.UntrustedEntryBytes) +
+                     " range_evidence_complete=" + std::to_string(scan.RangeEvidenceComplete) +
+                     " function_evidence_complete=" + std::to_string(scan.FunctionEvidenceComplete) +
                      " budget_exhausted=" + std::to_string(scan.BudgetExhausted) +
                      " complete=" + std::to_string(result.Coverage.CodeScanComplete)});
             result.NameStores = scan.Contracts;

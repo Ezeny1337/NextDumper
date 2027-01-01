@@ -109,9 +109,12 @@ namespace nextdumper::analysis
                 const uint32_t word = ReadWord(bytes);
                 const uint32_t condition = word >> 28;
                 out.bConditional = condition != kConditionAlways;
-                if (condition == kConditionUnconditional)
-                    return DecodeUnconditional(word, address, out);
-                return DecodeConditional(word, address, out);
+                const bool decoded = condition == kConditionUnconditional
+                                         ? DecodeUnconditional(word, address, out)
+                                         : DecodeConditional(word, address, out);
+                if (decoded && (out.Dest == kArm32ProgramCounter || out.Dest2 == kArm32ProgramCounter))
+                    out.bSwitchesMode = true;
+                return decoded;
             }
 
         private:
@@ -291,9 +294,7 @@ namespace nextdumper::analysis
                 {
                     // 乘法与乘加：写目标寄存器，不参与地址合成
                     out.Kind = InstructionKind::Other;
-                    out.Dest = static_cast<int>((word >> 16) & 0xFu) == kArm32ProgramCounter
-                                   ? -1
-                                   : static_cast<int>((word >> 16) & 0xFu);
+                    out.Dest = static_cast<int>((word >> 16) & 0xFu);
                     return true;
                 }
                 if ((word & 0x0F8000F0u) == 0x00800090u)
@@ -393,7 +394,7 @@ namespace nextdumper::analysis
 
                 // 其余运算与移位形式不参与地址合成，只写目标寄存器
                 out.Kind = InstructionKind::Other;
-                out.Dest = dest < kArm32ProgramCounter ? dest : -1;
+                out.Dest = dest;
                 return true;
             }
 

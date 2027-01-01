@@ -64,12 +64,13 @@ namespace nextdumper::analysis
         uint64_t AccessorSummaries = 0;
         uint64_t AccessorInstructions = 0;
         uint64_t AccessorLimitHits = 0;
+        uint64_t UntrustedAccessorEntries = 0;
+        uint64_t UntrustedContractEntries = 0;
     };
 
     struct NameContractScanResult
     {
         std::vector<NameStoreContract> Contracts;
-        // 已物化的数据指针只用于候选生成，不能替代名称数据验证。
         std::vector<uintptr_t> RootHints;
         NameContractRecognitionStats Recognition;
         uint64_t Instructions = 0;
@@ -79,6 +80,18 @@ namespace nextdumper::analysis
         uint64_t SkippedPrefixBytes = 0;
         size_t DecodedRanges = 0;
         size_t UnknownModeRanges = 0;
+        size_t DataRanges = 0;
+        size_t ConflictingModeRanges = 0;
+        size_t UntrustedEntries = 0;
+        uint64_t UnknownModeBytes = 0;
+        uint64_t DataBytes = 0;
+        uint64_t UntrustedEntryBytes = 0;
+        uint64_t EntryBoundaryResets = 0;
+        uint64_t RecoveredAfterDecodeFailures = 0;
+        uint64_t BasicBlockStops = 0;
+        uint64_t UnvisitedEntryBytes = 0;
+        bool RangeEvidenceComplete = false;
+        bool FunctionEvidenceComplete = false;
         bool FunctionIndexMissing = false;
         size_t UnreadableSegments = 0;
         size_t SegmentsWithoutFunctionStart = 0;
@@ -90,7 +103,9 @@ namespace nextdumper::analysis
 
         [[nodiscard]] bool IsComplete() const
         {
-            return Error.empty() && !BudgetExhausted && DecodedBytes != 0 && UnreadableSegments == 0 &&
+            return Error.empty() && !BudgetExhausted && RangeEvidenceComplete && FunctionEvidenceComplete &&
+                   DecodedBytes != 0 && UnknownModeRanges == 0 && ConflictingModeRanges == 0 &&
+                   UntrustedEntries == 0 && UnvisitedEntryBytes == 0 && UnreadableSegments == 0 &&
                    SegmentsWithoutFunctionStart == 0 && ReadTruncatedSegments == 0 &&
                    DecodeTruncatedSegments == 0 && ExtentTruncatedSegments == 0 && Recognition.ContractLimitHits == 0;
         }
