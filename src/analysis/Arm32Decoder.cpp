@@ -1128,6 +1128,15 @@ namespace nextdumper::analysis
             // 块传送与双字访存会写回多个寄存器，无法静态跟踪其数据流
             static bool Decode32RegisterGroup(uint16_t first, uint16_t second, Instruction &out)
             {
+                // 仅将序言探针可确认的 PUSH.W 寄存器表存储解码为栈写回，不污染通用寄存器数据流
+                if (first == 0xE92Du && (second & 0x4000u) != 0 && (second & 0xA000u) == 0 &&
+                    (second & 0x1FFFu) != 0)
+                {
+                    out.Kind = InstructionKind::Store;
+                    out.Base = 13;
+                    out.bWritesBackBase = true;
+                    return true;
+                }
                 const uint32_t group = (first >> 7) & 0x7u;
                 if (group == 0x1u || group == 0x3u)
                 {

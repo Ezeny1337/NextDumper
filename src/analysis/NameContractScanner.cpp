@@ -351,9 +351,14 @@ namespace nextdumper::analysis
                             result.RecoveredAfterDecodeFailures += startIndex + 1 < starts.size();
                             break;
                         }
-                        if (instruction.bConditional)
+                        if (instruction.bConditional &&
+                            (instruction.Kind == InstructionKind::Branch ||
+                             instruction.Kind == InstructionKind::ConditionalBranch ||
+                             instruction.Kind == InstructionKind::Return || instruction.Kind == InstructionKind::Call ||
+                             instruction.bSwitchesMode || instruction.bBranchesOnTest))
                         {
                             ++result.BasicBlockStops;
+                            address += length;
                             break;
                         }
                         const int pc = decoder_->ProgramCounter();
@@ -600,9 +605,30 @@ namespace nextdumper::analysis
                         instruction.Length % decoder->Stride() != 0)
                         return {};
                     ++recognition_.AccessorInstructions;
-                    if (instruction.bConditional || instruction.bClobbersAll || instruction.bWritesBackBase ||
-                        instruction.Kind == InstructionKind::IfThen || instruction.bSwitchesMode ||
-                        instruction.bBranchesOnTest)
+                    if (instruction.bClobbersAll || instruction.Kind == InstructionKind::IfThen ||
+                        instruction.bSwitchesMode || instruction.bBranchesOnTest)
+                        return {};
+                    if (instruction.bConditional)
+                    {
+                        if (instruction.Kind == InstructionKind::Branch ||
+                            instruction.Kind == InstructionKind::ConditionalBranch || instruction.Kind == InstructionKind::Return ||
+                            instruction.Kind == InstructionKind::Call)
+                            return {};
+                        const int pc = decoder->ProgramCounter();
+                        if ((pc >= 0 && (instruction.Dest == pc || instruction.Dest2 == pc)) ||
+                            instruction.Dest == decoder->LinkRegister() || instruction.Dest2 == decoder->LinkRegister())
+                            return {};
+                        if (instruction.Dest >= 0 && static_cast<size_t>(instruction.Dest) < values.size())
+                            values[static_cast<size_t>(instruction.Dest)] = {};
+                        if (instruction.Dest2 >= 0 && static_cast<size_t>(instruction.Dest2) < values.size())
+                            values[static_cast<size_t>(instruction.Dest2)] = {};
+                        if (instruction.bWritesBackBase && instruction.Base >= 0 &&
+                            static_cast<size_t>(instruction.Base) < values.size())
+                            values[static_cast<size_t>(instruction.Base)] = {};
+                        at += instruction.Length;
+                        continue;
+                    }
+                    if (instruction.bWritesBackBase)
                         return {};
                     if (instruction.Kind == InstructionKind::Return && function.Mode == CodeMode::Arm64)
                     {
