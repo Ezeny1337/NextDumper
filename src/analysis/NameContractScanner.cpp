@@ -338,6 +338,14 @@ namespace nextdumper::analysis
             std::vector<uintptr_t> VisitedAddresses;
         };
 
+        struct InterproceduralPathStop
+        {
+            uintptr_t Site = 0;
+            uintptr_t Target = 0;
+            uint32_t Raw = 0;
+            std::string Reason;
+        };
+
         struct CodeCallWitnessContext
         {
             bool Active = false;
@@ -806,6 +814,10 @@ namespace nextdumper::analysis
                 result.Recognition = recognition_;
                 result.Contracts = std::move(contracts_);
                 result.RootHints = std::move(rootHints_);
+                result.InterproceduralWitnessDiagnostics.reserve(interproceduralDiagnostics_.size());
+                for (auto &diagnostic : interproceduralDiagnostics_)
+                    result.InterproceduralWitnessDiagnostics.push_back(std::move(diagnostic.second));
+                result.InterproceduralWitnessDiagnosticsOmitted = interproceduralDiagnosticsOmitted_;
                 return result;
             }
 
@@ -815,6 +827,7 @@ namespace nextdumper::analysis
             static constexpr size_t kMaxTraceSteps = 32;
             static constexpr size_t kMaxPrefaceSteps = 8;
             static constexpr size_t kMaxStopSamples = 32;
+            static constexpr size_t kMaxInterproceduralDiagnosticSamples = 32;
             static constexpr size_t kNoTraceStep = static_cast<size_t>(-1);
             static constexpr size_t kPrefaceTraceBit = size_t{1} << (sizeof(size_t) * 8u - 1u);
 
@@ -1018,6 +1031,8 @@ namespace nextdumper::analysis
 
             size_t BeginTraceStep(const Instruction &instruction, uintptr_t site, const uint8_t *bytes)
             {
+                if (interproceduralScan_)
+                    return kNoTraceStep;
                 if (traceActive_ && traceSteps_.size() >= kMaxTraceSteps)
                     return kNoTraceStep;
                 const bool startsTrace = TraceStartKind(instruction.Kind);
@@ -1096,7 +1111,7 @@ namespace nextdumper::analysis
 
             void CompleteTraceStep(size_t index)
             {
-                if (index == kNoTraceStep)
+                if (interproceduralScan_ || index == kNoTraceStep)
                     return;
                 const bool preface = (index & kPrefaceTraceBit) != 0;
                 const size_t stepIndex = index & ~kPrefaceTraceBit;
@@ -1367,6 +1382,23 @@ namespace nextdumper::analysis
                 {
                     if (role.Kind == RoleKind::ArrayEntryPointer && role.EntrySite == entry.EntrySite)
                         role = entry;
+                }
+            }
+
+            void UpdateEntryHeaderAliases(const Role &header)
+            {
+                if (header.EntrySite == 0)
+                    return;
+                for (Role &role : roles_)
+                {
+                    if (role.Kind != RoleKind::Entry || role.EntrySite != header.EntrySite ||
+                        role.BlocksOffset != header.BlocksOffset || role.BlocksBit != header.BlocksBit ||
+                        role.EntryStride != header.EntryStride)
+                        continue;
+                    role.HeaderOffset = header.HeaderOffset;
+                    role.StringOffset = header.StringOffset;
+                    role.LengthShift = header.LengthShift;
+                    role.LengthSite = header.LengthSite;
                 }
             }
 
@@ -1731,20 +1763,63 @@ namespace nextdumper::analysis
                 if (!hasEntryArgument)
                     return;
                 ++recognition_.InterproceduralWitnessAttempts;
+                std::string entryArguments;
+                for (size_t index = 0; index < count; ++index)
+                {
+                    const Role &role = arguments[index];
+                    if (role.Kind != RoleKind::Entry || role.EntrySite == 0)
+                        continue;
+                    if (!entryArguments.empty())
+                        entryArguments += ",";
+                    entryArguments += "r" + std::to_string(index) + "@" + Hex(role.EntrySite) +
+                                      "{root=" + Hex(role.Global) + ",blocks_offset=" +
+                                      std::to_string(role.BlocksOffset) + ",blocks_bit=" +
+                                      std::to_string(role.BlocksBit) + ",stride=" +
+                                      std::to_string(role.EntryStride) + "}";
+                }
+                const std::string callContext =
+                    "caller=" + Hex(functionStart_) + " caller_mode=" + CodeModeName(functionMode_) +
+                    " caller_bound=" + Hex(functionLimit_) + " caller_confidence=" +
+                    CodeEvidenceConfidenceName(functionConfidence_) + " call_site=" + Hex(site) +
+                    " call_target=" + Hex(target) + " entry_args=" + entryArguments;
+                const auto addDiagnostic = [&](std::string detail, uint64_t score = 0)
+                {
+                    const std::string text = callContext + " " + std::move(detail);
+                    if (interproceduralDiagnostics_.size() < kMaxInterproceduralDiagnosticSamples)
+                    {
+                        interproceduralDiagnostics_.emplace_back(score, text);
+                        return;
+                    }
+                    const auto weakest = std::min_element(
+                        interproceduralDiagnostics_.begin(), interproceduralDiagnostics_.end(),
+                        [](const auto &left, const auto &right)
+                        { return left.first < right.first; });
+                    ++interproceduralDiagnosticsOmitted_;
+                    if (weakest != interproceduralDiagnostics_.end() && score > weakest->first)
+                        *weakest = {score, text};
+                };
                 if (recognition_.InterproceduralWitnessScans >= options_.MaxInterproceduralWitnesses)
                 {
                     ++recognition_.InterproceduralWitnessLimitHits;
+                    addDiagnostic("status=skipped reason=witness-limit");
                     return;
                 }
                 FunctionRange callee;
                 if (!functions_.GetEntry(target, callee) || !callee.CanUseForContract() || callee.Start == functionStart_)
+                {
+                    addDiagnostic("status=skipped reason=callee-entry-untrusted-or-missing");
                     return;
+                }
                 const uint64_t calleeEnd = EntryCodeLimit(callee);
                 const auto calleeDecoder = CreateInstructionDecoder(image_.Module().architecture, callee.Mode);
                 if (!calleeDecoder || calleeDecoder->RegisterCount() <= 0 ||
                     calleeDecoder->RegisterCount() > kMaxTrackedRegisters || callee.Start > UINTPTR_MAX ||
                     calleeEnd <= callee.Start || callee.Start % calleeDecoder->Stride() != 0)
+                {
+                    addDiagnostic("status=skipped reason=callee-decoder-or-range-invalid callee=" + Hex(callee.Start) +
+                                  " callee_mode=" + CodeModeName(callee.Mode) + " callee_bound=" + Hex(calleeEnd));
                     return;
+                }
 
                 ++recognition_.InterproceduralWitnessScans;
                 std::vector<Role> savedRoles = std::move(roles_);
@@ -1764,14 +1839,59 @@ namespace nextdumper::analysis
                 const CodeCallWitnessContext savedCallWitness = callWitnessContext_;
                 std::vector<NameStoreContract> savedContracts = std::move(contracts_);
                 contracts_.clear();
-                bool scanTruncated = false;
                 const FunctionProgress progressBefore = RawProgress();
+                size_t decodedInstructions = 0;
+                size_t processedInstructions = 0;
+                size_t scheduledPaths = 1;
+                size_t pathCount = 0;
+                size_t branchEdges = 0;
+                size_t callsFollowed = 0;
+                size_t callsUnSummarized = 0;
+                size_t pathLimitHits = 0;
+                size_t pathStopCount = 0;
+                bool scanIncomplete = false;
+                bool loopIncomplete = false;
+                std::string incompleteReason;
+                std::vector<InterproceduralPathStop> pathStops;
+
+                const auto stopPath = [&](const char *reason, uintptr_t stopSite,
+                                          const Instruction *instruction, const uint8_t *bytes,
+                                          uintptr_t branchTarget = 0)
+                {
+                    ++pathStopCount;
+                    if (pathStops.size() >= 8)
+                        return;
+                    InterproceduralPathStop stop;
+                    stop.Site = stopSite;
+                    stop.Target = branchTarget;
+                    stop.Reason = reason;
+                    if (bytes && decoder_)
+                    {
+                        const size_t rawBytes = instruction
+                                                    ? std::min<size_t>(instruction->Length, sizeof(stop.Raw))
+                                                    : std::min<size_t>(decoder_->Stride(), sizeof(stop.Raw));
+                        for (size_t index = 0; index < rawBytes; ++index)
+                            stop.Raw |= static_cast<uint32_t>(bytes[index]) << (index * 8u);
+                    }
+                    pathStops.push_back(std::move(stop));
+                };
+                const auto failPath = [&](const char *reason, uintptr_t stopSite,
+                                          const Instruction *instruction, const uint8_t *bytes)
+                {
+                    scanIncomplete = true;
+                    if (incompleteReason.empty())
+                        incompleteReason = reason;
+                    stopPath(reason, stopSite, instruction, bytes);
+                };
 
                 const auto scan = [&]()
                 {
                     decoder_ = calleeDecoder.get();
                     pointerWidth_ = image_.Module().pointerWidth;
                     pointerShift_ = pointerWidth_ == 4 ? 2 : 3;
+                    itState_ = 0;
+                    pendingLowRegister_ = -1;
+                    pendingLowHalf_ = 0;
                     functionStart_ = static_cast<uintptr_t>(callee.Start);
                     functionLimit_ = calleeEnd;
                     functionMode_ = callee.Mode;
@@ -1789,41 +1909,169 @@ namespace nextdumper::analysis
                             Assign(static_cast<int>(index), arguments[index]);
 
                     CodeWindow window(image_.Memory(), 4096);
-                    uintptr_t address = static_cast<uintptr_t>(callee.Start);
                     const size_t instructionLimit = std::min<size_t>(options_.MaxInterproceduralInstructions, 256);
-                    size_t decoded = 0;
-                    for (; decoded < instructionLimit && address < calleeEnd; ++decoded)
+                    std::vector<PendingCodePath> paths;
+                    paths.push_back({static_cast<uintptr_t>(callee.Start), roles_, itState_, pendingLowRegister_, pendingLowHalf_, {}});
+                    const auto enqueuePath = [&](uintptr_t branchTarget, const std::vector<Role> &pathRoles,
+                                                 uint8_t pathItState, int pendingRegister, uint32_t pendingHalf,
+                                                 const std::vector<uintptr_t> &visited, uintptr_t branchSite,
+                                                 const Instruction &instruction, const uint8_t *bytes)
                     {
-                        const size_t available = static_cast<size_t>(
-                            std::min<uint64_t>(decoder_->MaxInstructionBytes(), calleeEnd - address));
-                        const uint8_t *bytes = window.At(address, available);
-                        Instruction instruction;
-                        if (available < decoder_->Stride() || !bytes ||
-                            !decoder_->Decode(bytes, available, address, instruction) ||
-                            instruction.Length < decoder_->Stride() || instruction.Length > available ||
-                            instruction.Length % decoder_->Stride() != 0 || instruction.bClobbersAll)
-                            break;
-                        const int pc = decoder_->ProgramCounter();
-                        if (instruction.Kind == InstructionKind::Branch ||
-                            instruction.Kind == InstructionKind::ConditionalBranch ||
-                            instruction.Kind == InstructionKind::Call || instruction.Kind == InstructionKind::Return ||
-                            instruction.Kind == InstructionKind::IfThen || instruction.bSwitchesMode ||
-                            instruction.bBranchesOnTest ||
-                            (pc >= 0 && (instruction.Dest == pc || instruction.Dest2 == pc)))
-                            break;
-                        ++recognition_.InterproceduralWitnessInstructions;
-                        lastCallSummarized_ = false;
-                        Process(instruction, address);
-                        address += instruction.Length;
-                    }
-                    if (decoded == instructionLimit && address < calleeEnd)
+                        if (branchTarget < callee.Start || branchTarget >= calleeEnd)
+                        {
+                            failPath("branch-target-out-of-range", branchSite, &instruction, bytes);
+                            return;
+                        }
+                        if (branchTarget % decoder_->Stride() != 0)
+                        {
+                            failPath("unaligned-branch-target", branchSite, &instruction, bytes);
+                            return;
+                        }
+                        if (std::find(visited.begin(), visited.end(), branchTarget) != visited.end())
+                        {
+                            loopIncomplete = true;
+                            if (incompleteReason.empty())
+                                incompleteReason = "path-loop";
+                            stopPath("loop-edge-bounded", branchSite, &instruction, bytes, branchTarget);
+                            return;
+                        }
+                        if (scheduledPaths >= kMaxControlFlowPathsPerFunction)
+                        {
+                            ++pathLimitHits;
+                            ++recognition_.InterproceduralWitnessLimitHits;
+                            failPath("path-limit", branchSite, &instruction, bytes);
+                            return;
+                        }
+                        ++scheduledPaths;
+                        ++branchEdges;
+                        paths.push_back({branchTarget, pathRoles, pathItState, pendingRegister, pendingHalf, visited});
+                    };
+
+                    while (!paths.empty() && !scanIncomplete)
                     {
-                        ++recognition_.InterproceduralWitnessLimitHits;
-                        scanTruncated = true;
+                        PendingCodePath path = std::move(paths.back());
+                        paths.pop_back();
+                        roles_ = std::move(path.Roles);
+                        itState_ = path.ItState;
+                        pendingLowRegister_ = path.PendingLowRegister;
+                        pendingLowHalf_ = path.PendingLowHalf;
+                        ++pathCount;
+                        uintptr_t address = path.Start;
+                        while (address < calleeEnd)
+                        {
+                            if (decodedInstructions >= instructionLimit)
+                            {
+                                ++recognition_.InterproceduralWitnessLimitHits;
+                                failPath("instruction-limit", address, nullptr, nullptr);
+                                break;
+                            }
+                            const size_t available = static_cast<size_t>(
+                                std::min<uint64_t>(decoder_->MaxInstructionBytes(), calleeEnd - address));
+                            const uint8_t *bytes = window.At(address, available);
+                            if (available < decoder_->Stride() || !bytes)
+                            {
+                                failPath("read-truncated", address, nullptr, bytes);
+                                break;
+                            }
+                            Instruction instruction;
+                            if (!decoder_->Decode(bytes, available, address, instruction) ||
+                                instruction.Length < decoder_->Stride() || instruction.Length > available ||
+                                instruction.Length % decoder_->Stride() != 0)
+                            {
+                                failPath("decode-failed", address, nullptr, bytes);
+                                break;
+                            }
+                            ++decodedInstructions;
+                            path.VisitedAddresses.push_back(address);
+                            if (instruction.bClobbersAll)
+                            {
+                                failPath("unknown-clobber", address, &instruction, bytes);
+                                break;
+                            }
+                            const bool itControlled = itState_ != 0;
+                            if (instruction.Kind == InstructionKind::Return)
+                            {
+                                stopPath("return", address, &instruction, bytes);
+                                break;
+                            }
+                            const bool branch = instruction.Kind == InstructionKind::Branch ||
+                                                instruction.Kind == InstructionKind::ConditionalBranch;
+                            if (branch)
+                            {
+                                if (itControlled)
+                                {
+                                    failPath("it-controlled-branch", address, &instruction, bytes);
+                                    break;
+                                }
+                                const bool conditional = instruction.bConditional ||
+                                                         instruction.Kind == InstructionKind::ConditionalBranch;
+                                if (instruction.bSwitchesMode || instruction.Value == 0 ||
+                                    instruction.Value > UINTPTR_MAX)
+                                {
+                                    failPath("indirect-or-mode-switch-branch", address, &instruction, bytes);
+                                    break;
+                                }
+                                const uintptr_t fallthrough = address + instruction.Length;
+                                const uintptr_t branchTarget = static_cast<uintptr_t>(instruction.Value);
+                                enqueuePath(branchTarget, roles_, itState_, pendingLowRegister_, pendingLowHalf_,
+                                            path.VisitedAddresses, address, instruction, bytes);
+                                if (conditional)
+                                    enqueuePath(fallthrough, roles_, itState_, pendingLowRegister_, pendingLowHalf_,
+                                                path.VisitedAddresses, address, instruction, bytes);
+                                stopPath(conditional ? "conditional-branch" : "direct-branch", address,
+                                         &instruction, bytes, branchTarget);
+                                break;
+                            }
+                            const int pc = decoder_->ProgramCounter();
+                            if (pc >= 0 && (instruction.Dest == pc || instruction.Dest2 == pc))
+                            {
+                                failPath("pc-write", address, &instruction, bytes);
+                                break;
+                            }
+                            if ((instruction.bBranchesOnTest && instruction.Kind != InstructionKind::Call) ||
+                                (instruction.bSwitchesMode && instruction.Kind != InstructionKind::Call))
+                            {
+                                failPath(instruction.bBranchesOnTest ? "branch-on-test" : "mode-switch",
+                                         address, &instruction, bytes);
+                                break;
+                            }
+                            if (instruction.Kind == InstructionKind::Call &&
+                                (instruction.bConditional || itState_ != 0))
+                            {
+                                failPath("conditional-call", address, &instruction, bytes);
+                                break;
+                            }
+                            if (instruction.Kind == InstructionKind::Call)
+                            {
+                                ++callsFollowed;
+                                lastCallSummarized_ = false;
+                            }
+                            else
+                                lastCallSummarized_ = false;
+                            Process(instruction, address);
+                            ++processedInstructions;
+                            if (instruction.Kind == InstructionKind::Call && !lastCallSummarized_)
+                            {
+                                ++callsUnSummarized;
+                                ClearCallerSaved();
+                            }
+                            address += instruction.Length;
+                            if (address >= calleeEnd)
+                                stopPath("callee-bound", address, nullptr, nullptr);
+                        }
                     }
+                    if (loopIncomplete)
+                        scanIncomplete = true;
                 };
                 scan();
                 AccumulateInterproceduralProgress(progressBefore);
+                recognition_.InterproceduralWitnessInstructions += processedInstructions;
+                recognition_.InterproceduralWitnessPaths += pathCount;
+                recognition_.InterproceduralWitnessBranchEdges += branchEdges;
+                recognition_.InterproceduralWitnessCallsSeen += callsFollowed;
+                recognition_.InterproceduralWitnessCallsUnSummarized += callsUnSummarized;
+                if (scanIncomplete)
+                    ++recognition_.InterproceduralWitnessIncompleteScans;
 
                 roles_ = std::move(savedRoles);
                 decoder_ = savedDecoder;
@@ -1842,7 +2090,78 @@ namespace nextdumper::analysis
                 callWitnessContext_ = savedCallWitness;
                 std::vector<NameStoreContract> consumerContracts = std::move(contracts_);
                 contracts_ = std::move(savedContracts);
-                if (!scanTruncated)
+                std::vector<std::string> headerSites;
+                std::vector<std::string> widthTests;
+                std::vector<std::string> contractShapes;
+                size_t completeContracts = 0;
+                const auto appendUnique = [](std::vector<std::string> &values, std::string value)
+                {
+                    if (std::find(values.begin(), values.end(), value) == values.end() && values.size() < 8)
+                        values.push_back(std::move(value));
+                };
+                const auto join = [](const std::vector<std::string> &values)
+                {
+                    std::string result;
+                    for (const std::string &value : values)
+                    {
+                        if (!result.empty())
+                            result += ",";
+                        result += value;
+                    }
+                    return result;
+                };
+                for (const NameStoreContract &consumer : consumerContracts)
+                {
+                    completeContracts += consumer.Complete();
+                    for (const EvidenceStep &step : consumer.Evidence)
+                    {
+                        if (step.Kind == EvidenceKind::HeaderLoad)
+                            appendUnique(headerSites, Hex(step.Site) + ":offset=" + std::to_string(step.Value));
+                        else if (step.Kind == EvidenceKind::WidthTest)
+                            appendUnique(widthTests, Hex(step.Site) + ":mask=" + Hex(step.Value));
+                    }
+                    appendUnique(contractShapes,
+                                 "root=" + Hex(consumer.Root) + ",blocks_offset=" +
+                                     std::to_string(consumer.NamePool.BlocksOffset) + ",blocks_bit=" +
+                                     std::to_string(consumer.NamePool.BlocksBit) + ",stride=" +
+                                     std::to_string(consumer.NamePool.EntryStride) + ",header_offset=" +
+                                     std::to_string(consumer.NamePool.HeaderOffset) + ",length_shift=" +
+                                     std::to_string(consumer.NamePool.LengthShift) + ",wide_mask=" +
+                                     Hex(consumer.NamePool.WideMask));
+                }
+                std::string stops;
+                for (const InterproceduralPathStop &stop : pathStops)
+                {
+                    if (!stops.empty())
+                        stops += ",";
+                    stops += stop.Reason + "@" + Hex(stop.Site) + ":raw=" + Hex(stop.Raw);
+                    if (stop.Target != 0)
+                        stops += ":target=" + Hex(stop.Target);
+                }
+                const uint64_t diagnosticScore = static_cast<uint64_t>(completeContracts) * 1000000000000000ull +
+                                                 static_cast<uint64_t>(widthTests.size()) * 1000000000000ull +
+                                                 static_cast<uint64_t>(headerSites.size()) * 1000000000ull +
+                                                 static_cast<uint64_t>(processedInstructions);
+                addDiagnostic("status=" + std::string(scanIncomplete ? "incomplete" : "complete") +
+                                  " callee=" + Hex(callee.Start) + " callee_mode=" + CodeModeName(callee.Mode) +
+                                  " callee_bound=" + Hex(calleeEnd) + " callee_confidence=" +
+                                  CodeEvidenceConfidenceName(callee.Confidence) + " decoded=" +
+                                  std::to_string(decodedInstructions) + " processed=" +
+                                  std::to_string(processedInstructions) + " paths=" + std::to_string(pathCount) +
+                                  " branch_edges=" + std::to_string(branchEdges) + " path_limit_hits=" +
+                                  std::to_string(pathLimitHits) + " calls_seen=" + std::to_string(callsFollowed) +
+                                  " path_stops=" + std::to_string(pathStopCount) + " stop_samples=" +
+                                  std::to_string(pathStops.size()) +
+                                  " calls_unsummarized=" + std::to_string(callsUnSummarized) +
+                                  " stop_reason=" + (incompleteReason.empty() ? std::string("none") : incompleteReason) +
+                                  " stops=" + (stops.empty() ? std::string("none") : stops) +
+                                  " header_sites=" + (headerSites.empty() ? std::string("none") : join(headerSites)) +
+                                  " width_tests=" + (widthTests.empty() ? std::string("none") : join(widthTests)) +
+                                  " contracts=" + std::to_string(consumerContracts.size()) + " complete_contracts=" +
+                                  std::to_string(completeContracts) + " shapes=" +
+                                  (contractShapes.empty() ? std::string("none") : join(contractShapes)),
+                              diagnosticScore);
+                if (!scanIncomplete)
                 {
                     for (NameStoreContract &consumer : consumerContracts)
                     {
@@ -2135,7 +2454,8 @@ namespace nextdumper::analysis
                 if (role.Global != 0)
                     contract.Evidence.push_back({EvidenceKind::GlobalBase, role.GlobalSite, role.Global});
                 else
-                    contract.Evidence.push_back({EvidenceKind::UnresolvedRoot, functionStart_, 0});
+                    contract.Evidence.push_back({EvidenceKind::UnresolvedRoot,
+                                                 callWitnessContext_.Active ? callWitnessContext_.CallerEntry : functionStart_, 0});
                 contract.Evidence.push_back({EvidenceKind::Shift, role.ShiftSite, static_cast<uint64_t>(role.BlocksBit)});
                 contract.Evidence.push_back({EvidenceKind::ScaleAdd, role.BlockSlotSite, pointerWidth_});
                 contract.Evidence.push_back({EvidenceKind::TableLoad, role.TableLoadSite, static_cast<uint64_t>(role.BlocksOffset)});
@@ -2239,7 +2559,8 @@ namespace nextdumper::analysis
                 if (role.Global != 0)
                     contract.Evidence.push_back({EvidenceKind::GlobalBase, role.GlobalSite, role.Global});
                 else
-                    contract.Evidence.push_back({EvidenceKind::UnresolvedRoot, functionStart_, 0});
+                    contract.Evidence.push_back({EvidenceKind::UnresolvedRoot,
+                                                 callWitnessContext_.Active ? callWitnessContext_.CallerEntry : functionStart_, 0});
                 contract.Evidence.push_back({EvidenceKind::Shift, role.ShiftSite, static_cast<uint64_t>(role.BlocksBit)});
                 contract.Evidence.push_back({EvidenceKind::ScaleAdd, role.BlockSlotSite, pointerWidth_});
                 contract.Evidence.push_back({EvidenceKind::TableLoad, role.TableLoadSite, static_cast<uint64_t>(role.BlocksOffset)});
@@ -2637,7 +2958,7 @@ namespace nextdumper::analysis
                                                   (instruction.Base == instruction.Dest || instruction.Base == instruction.Dest2);
                 if (conditional || overlappingWriteback)
                 {
-                    // 条件写入不能产生确定值；写回与加载目标重叠时也不消费本次加载证据
+                    // 条件写入不能产生确定值，写回与加载目标重叠时也不消费本次加载证据
                     if (conditional &&
                         (IsTrackedRole(CopyRole(instruction.Dest).Kind) ||
                          IsTrackedRole(CopyRole(instruction.Dest2).Kind) ||
@@ -2928,6 +3249,7 @@ namespace nextdumper::analysis
                         header.LengthShift = instruction.Shift;
                         header.LengthSite = site;
                         Assign(instruction.Base, header);
+                        UpdateEntryHeaderAliases(header);
                         Role length = header;
                         length.Kind = RoleKind::Length;
                         Assign(instruction.Dest, length);
@@ -3139,6 +3461,8 @@ namespace nextdumper::analysis
             size_t preTraceCount_ = 0;
             size_t preTraceWrite_ = 0;
             std::map<std::string, size_t> stopSamplesPerReason_;
+            std::vector<std::pair<uint64_t, std::string>> interproceduralDiagnostics_;
+            uint64_t interproceduralDiagnosticsOmitted_ = 0;
             FunctionProgress interproceduralProgress_;
             FunctionProgress traceProgressAtStart_{};
             uint64_t traceStage_ = 0;

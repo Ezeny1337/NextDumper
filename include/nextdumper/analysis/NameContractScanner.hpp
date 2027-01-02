@@ -93,6 +93,11 @@ namespace nextdumper::analysis
         uint64_t InterproceduralWitnessScans = 0;
         uint64_t InterproceduralWitnessLimitHits = 0;
         uint64_t InterproceduralWitnessInstructions = 0;
+        uint64_t InterproceduralWitnessPaths = 0;
+        uint64_t InterproceduralWitnessBranchEdges = 0;
+        uint64_t InterproceduralWitnessCallsSeen = 0;
+        uint64_t InterproceduralWitnessCallsUnSummarized = 0;
+        uint64_t InterproceduralWitnessIncompleteScans = 0;
         std::map<std::string, uint64_t> RoleCombinations;
         std::map<std::string, uint64_t> RoleTransitions;
         std::map<std::string, uint64_t> RoleCombineRejections;
@@ -114,6 +119,7 @@ namespace nextdumper::analysis
     {
         std::vector<NameStoreContract> Contracts;
         std::vector<uintptr_t> RootHints;
+        std::vector<std::string> InterproceduralWitnessDiagnostics;
         NameContractRecognitionStats Recognition;
         std::map<std::string, uint64_t> BasicBlockStopReasons;
         std::vector<std::string> BasicBlockStopSamples;
@@ -134,6 +140,7 @@ namespace nextdumper::analysis
         uint64_t EntryBoundaryResets = 0;
         uint64_t ControlFlowPaths = 0;
         uint64_t ControlFlowPathLimitHits = 0;
+        uint64_t InterproceduralWitnessDiagnosticsOmitted = 0;
         uint64_t RecoveredAfterDecodeFailures = 0;
         uint64_t BasicBlockStops = 0;
         uint64_t UnvisitedEntryBytes = 0;

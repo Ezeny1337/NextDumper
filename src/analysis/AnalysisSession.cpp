@@ -976,7 +976,23 @@ namespace nextdumper::analysis
                      std::to_string(recognition.InterproceduralWitnessLimitHits) +
                      " interprocedural_witness_instructions=" +
                      std::to_string(recognition.InterproceduralWitnessInstructions) +
+                     " interprocedural_witness_paths=" +
+                     std::to_string(recognition.InterproceduralWitnessPaths) +
+                     " interprocedural_witness_branch_edges=" +
+                     std::to_string(recognition.InterproceduralWitnessBranchEdges) +
+                     " interprocedural_witness_calls_seen=" +
+                     std::to_string(recognition.InterproceduralWitnessCallsSeen) +
+                     " interprocedural_witness_calls_unsummarized=" +
+                     std::to_string(recognition.InterproceduralWitnessCallsUnSummarized) +
+                     " interprocedural_witness_incomplete_scans=" +
+                     std::to_string(recognition.InterproceduralWitnessIncompleteScans) +
+                     " interprocedural_witness_diagnostics=" +
+                     std::to_string(scan.InterproceduralWitnessDiagnostics.size()) +
+                     " interprocedural_witness_diagnostics_omitted=" +
+                     std::to_string(scan.InterproceduralWitnessDiagnosticsOmitted) +
                      " root_hints_complete=" + std::to_string(scan.RootHintsComplete())});
+            for (const std::string &diagnostic : scan.InterproceduralWitnessDiagnostics)
+                result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_INTERPROCEDURAL_WITNESS", diagnostic});
             result.Diagnostics.push_back(
                 {DiagnosticSeverity::Info, "ANALYSIS_CONTRACT_FLOW",
                  "role_combinations=" + DiagnosticCounterListLimited(recognition.RoleCombinations, 24) +
@@ -1074,6 +1090,12 @@ namespace nextdumper::analysis
                      " rejected_pool_aliases=" + std::to_string(names.RejectedPoolAliases) +
                      " strong_pool_prefixes=" + std::to_string(names.StrongPoolPrefixes) +
                      " strong_array_prefixes=" + std::to_string(names.StrongArrayPrefixes) +
+                     " code_pool_shapes=" + std::to_string(names.CodePoolShapes) +
+                     " code_pool_shapes_root_unresolved=" + std::to_string(names.CodePoolShapesRootUnresolved) +
+                     " code_pool_table_join_matches=" + std::to_string(names.CodePoolTableJoinMatches) +
+                     " code_pool_table_join_mismatches=" + std::to_string(names.CodePoolTableJoinMismatches) +
+                     " code_pool_table_shape_join_matches=" +
+                     std::to_string(names.CodePoolTableShapeJoinMatches) +
                      " pointer_roots=" + std::to_string(names.PointerRoots) +
                      " tables=" + std::to_string(names.Tables) +
                      " candidates=" + std::to_string(names.Candidates) +
@@ -1144,7 +1166,29 @@ namespace nextdumper::analysis
                     else if (step.Kind == EvidenceKind::UnresolvedRoot)
                         contractMessage += " unresolved_at=" + common::Hex(step.Site);
                     else if (step.Kind == EvidenceKind::DataTable)
-                        contractMessage += " data_table=" + common::Hex(step.Site);
+                        contractMessage += " data_table=" + common::Hex(step.Site) + ":block0=" +
+                                           common::Hex(step.Value);
+                    else if (step.Kind == EvidenceKind::TableLoad)
+                        contractMessage += " table_load=" + common::Hex(step.Site) + ":blocks_offset=" +
+                                           std::to_string(step.Value);
+                    else if (step.Kind == EvidenceKind::EntryLoad)
+                        contractMessage += " entry_load=" + common::Hex(step.Site) + ":stride_or_site=" +
+                                           std::to_string(step.Value);
+                    else if (step.Kind == EvidenceKind::HeaderLoad)
+                        contractMessage += " header_load=" + common::Hex(step.Site) + ":offset=" +
+                                           std::to_string(step.Value);
+                    else if (step.Kind == EvidenceKind::WidthTest)
+                        contractMessage += " width_test=" + common::Hex(step.Site) + ":mask=" +
+                                           common::Hex(step.Value);
+                    else if (step.Kind == EvidenceKind::Mask)
+                        contractMessage += " id_mask=" + common::Hex(step.Site) + ":mask=" +
+                                           common::Hex(step.Value);
+                    else if (step.Kind == EvidenceKind::Shift)
+                        contractMessage += " shift=" + common::Hex(step.Site) + ":value=" +
+                                           std::to_string(step.Value);
+                    else if (step.Kind == EvidenceKind::TextOffset)
+                        contractMessage += " text_offset=" + common::Hex(step.Site) + ":offset=" +
+                                           std::to_string(step.Value);
                     else if (step.Kind == EvidenceKind::DataReference)
                         contractMessage += " data_reference=" + common::Hex(step.Site);
                     else if (step.Kind == EvidenceKind::ObjectNameIndexWitness)
@@ -1168,6 +1212,12 @@ namespace nextdumper::analysis
                     else if (step.Kind == EvidenceKind::DirectCallWitness)
                         contractMessage += " direct_call=" + common::Hex(step.Site) +
                                            ":target=" + common::Hex(step.Value);
+                    else if (step.Kind == EvidenceKind::CodeDataTableWitness)
+                        contractMessage += " code_data_table=" + common::Hex(step.Site) +
+                                           ":block0=" + common::Hex(step.Value);
+                    else if (step.Kind == EvidenceKind::CodeDataTableShapeWitness)
+                        contractMessage += " code_data_table_shape=" + common::Hex(step.Site) +
+                                           ":block0=" + common::Hex(step.Value);
                 }
                 result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_CONTRACT", std::move(contractMessage)});
                 if (validation.ProvisionalCaptureStatus != ProvisionalPoolCaptureStatus::NotAttempted)

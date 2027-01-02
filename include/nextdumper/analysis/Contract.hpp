@@ -34,6 +34,8 @@ namespace nextdumper::analysis
         CodeModeWitness,
         CodeScanBoundWitness,
         DirectCallWitness,
+        CodeDataTableWitness,
+        CodeDataTableShapeWitness,
     };
 
     struct EvidenceStep

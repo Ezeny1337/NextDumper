@@ -1170,8 +1170,60 @@ namespace nextdumper::analysis
                 }
                 return false;
             };
-            const bool codeWidthWitness = std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
-                                                      trustedCodeWidthWitness);
+            const bool codeDataTableWitness = std::any_of(
+                contract.Evidence.begin(), contract.Evidence.end(), [&](const EvidenceStep &tableWitness)
+                {
+                    if (tableWitness.Kind != EvidenceKind::CodeDataTableWitness || tableWitness.Site == 0 ||
+                        tableWitness.Site != validation.BlocksAddress || tableWitness.Value != validation.Block0)
+                        return false;
+                    const bool dataTableMatches = std::any_of(
+                        contract.Evidence.begin(), contract.Evidence.end(), [&](const EvidenceStep &dataTable)
+                        {
+                            return dataTable.Kind == EvidenceKind::DataTable && dataTable.Site == tableWitness.Site &&
+                                   dataTable.Value == tableWitness.Value;
+                        });
+                    if (!dataTableMatches)
+                        return false;
+                    for (const EvidenceStep &root : contract.Evidence)
+                    {
+                        if (root.Kind != EvidenceKind::GlobalBase || root.Site == 0 || root.Value == 0 ||
+                            root.Value > UINTPTR_MAX)
+                            continue;
+                        for (const EvidenceStep &tableLoad : contract.Evidence)
+                        {
+                            if (tableLoad.Kind != EvidenceKind::TableLoad || tableLoad.Site == 0 ||
+                                tableLoad.Value > static_cast<uint64_t>(INT32_MAX))
+                                continue;
+                            const auto derivedTable = AddOffset(static_cast<uintptr_t>(root.Value),
+                                                                static_cast<int64_t>(tableLoad.Value));
+                            if (!derivedTable || *derivedTable != tableWitness.Site)
+                                continue;
+                            const bool sameTrustedFunction = std::any_of(
+                                contract.Evidence.begin(), contract.Evidence.end(), [&](const EvidenceStep &entry)
+                                {
+                                    return entry.Kind == EvidenceKind::FunctionEntryWitness &&
+                                           trustedFunctionRange(entry, root.Site) &&
+                                           trustedFunctionRange(entry, tableLoad.Site);
+                                });
+                            if (sameTrustedFunction)
+                                return true;
+                        }
+                    }
+                    return false; });
+            const bool codeDataTableShapeWitness = std::any_of(
+                contract.Evidence.begin(), contract.Evidence.end(), [&](const EvidenceStep &tableWitness)
+                {
+                    if (tableWitness.Kind != EvidenceKind::CodeDataTableShapeWitness || tableWitness.Site == 0 ||
+                        tableWitness.Site != validation.BlocksAddress || tableWitness.Value != validation.Block0)
+                        return false;
+                    return std::any_of(contract.Evidence.begin(), contract.Evidence.end(), [&](const EvidenceStep &dataTable)
+                                      {
+                                          return dataTable.Kind == EvidenceKind::DataTable &&
+                                                 dataTable.Site == tableWitness.Site &&
+                                                 dataTable.Value == tableWitness.Value;
+                                      }); });
+            const bool codeWidthSemantics = std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
+                                                        trustedCodeWidthWitness);
             std::set<uintptr_t> objectNameWitnessSites;
             std::set<uintptr_t> wideNameEntryWitnessSites;
             for (const EvidenceStep &step : contract.Evidence)
@@ -1291,16 +1343,18 @@ namespace nextdumper::analysis
                                   std::string_view(*decoded)) != std::end(common::kUeHardcodedNames))
                         knownNames.insert(*decoded);
                 }
-                witnessesValid = witnessesValid && objectNames.size() >= minimumResolved &&
-                                 uniqueNames.size() >= minimumUnique && blocks.size() >= 2 &&
-                                 mappedNarrowEntries.size() >= 2 && mappedWideEntries.size() >= 2 &&
-                                 (knownNames.size() >= 2 ||
-                                  (wideMaskUniquelyAnchoredByNarrowPrefix && narrowPrefixValidated)) &&
-                                 indexAliases * 10 < objectNames.size() * 9 &&
-                                 wideNameEntryWitnessSites.size() == mappedWideEntries.size() &&
-                                 std::all_of(wideNameEntryWitnessSites.begin(), wideNameEntryWitnessSites.end(),
-                                             [&](uintptr_t entry)
-                                             { return mappedWideEntries.contains(entry); });
+                const bool objectCoverageValid = objectNames.size() >= minimumResolved &&
+                                                 uniqueNames.size() >= minimumUnique && blocks.size() >= 2 &&
+                                                 mappedNarrowEntries.size() >= 2 &&
+                                                 (knownNames.size() >= 2 ||
+                                                  (wideMaskUniquelyAnchoredByNarrowPrefix && narrowPrefixValidated)) &&
+                                                 indexAliases * 10 < objectNames.size() * 9;
+                const bool mixedWidthValid = mappedWideEntries.size() >= 2 &&
+                                             wideNameEntryWitnessSites.size() == mappedWideEntries.size() &&
+                                             std::all_of(wideNameEntryWitnessSites.begin(), wideNameEntryWitnessSites.end(),
+                                                         [&](uintptr_t entry)
+                                                         { return mappedWideEntries.contains(entry); });
+                witnessesValid = witnessesValid && objectCoverageValid && mixedWidthValid;
                 if (!witnessesValid)
                 {
                     Fail(validation, "object-name-witness-invalid-or-unmapped");
@@ -1308,6 +1362,7 @@ namespace nextdumper::analysis
                 }
                 objectNameWidthWitness = true;
             }
+            const bool codeWidthWitness = codeDataTableWitness && codeWidthSemantics;
             if ((validation.NarrowSamples == 0 && !objectNameWidthWitness) ||
                 (validation.WideSamples == 0 && !codeWidthWitness && !objectNameWidthWitness))
             {
@@ -1315,6 +1370,7 @@ namespace nextdumper::analysis
                      "narrow_samples=" + std::to_string(validation.NarrowSamples) +
                          " wide_samples=" + std::to_string(validation.WideSamples) +
                          " code_width_witness=" + std::to_string(codeWidthWitness) +
+                         " code_data_table_shape_only=" + std::to_string(codeDataTableShapeWitness) +
                          " object_name_width_witness=" + std::to_string(objectNameWidthWitness));
                 return false;
             }

@@ -62,6 +62,11 @@ namespace nextdumper::analysis
         uint64_t RejectedPoolAliases = 0;
         uint64_t StrongPoolPrefixes = 0;
         uint64_t StrongArrayPrefixes = 0;
+        uint64_t CodePoolShapes = 0;
+        uint64_t CodePoolShapesRootUnresolved = 0;
+        uint64_t CodePoolTableJoinMatches = 0;
+        uint64_t CodePoolTableJoinMismatches = 0;
+        uint64_t CodePoolTableShapeJoinMatches = 0;
         bool Cancelled = false;
         bool BudgetExhausted = false;
         bool ResourceLimitReached = false;
