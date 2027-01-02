@@ -348,6 +348,27 @@ namespace nextdumper::analysis
                 switch (opcode)
                 {
                 case 0x0u: // AND
+                    if (immediate)
+                    {
+                        uint32_t mask = 0;
+                        DecodeArmModifiedImmediate(word, mask);
+                        out.Kind = InstructionKind::AndImmediate;
+                        out.Dest = dest;
+                        out.Base = base;
+                        out.Mask = mask;
+                        return true;
+                    }
+                    if ((word & 0x10u) == 0)
+                    {
+                        out.Kind = InstructionKind::AndRegister;
+                        out.Dest = dest;
+                        out.Base = base;
+                        out.Source = static_cast<int>(word & 0xFu);
+                        out.ShiftType = ArmShiftKind((word >> 5) & 0x3u);
+                        out.Shift = NormalizedArmShift((word >> 5) & 0x3u, (word >> 7) & 0x1Fu);
+                        return true;
+                    }
+                    break;
                 case 0xEu: // BIC
                     if (immediate)
                     {
@@ -356,7 +377,7 @@ namespace nextdumper::analysis
                         out.Kind = InstructionKind::AndImmediate;
                         out.Dest = dest;
                         out.Base = base;
-                        out.Mask = opcode == 0x0u ? mask : ~mask;
+                        out.Mask = ~mask;
                         return true;
                     }
                     break;

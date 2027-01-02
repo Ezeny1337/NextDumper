@@ -31,6 +31,7 @@ namespace nextdumper::analysis
         Return,
         Prologue,
         IfThen, // Value 保存 Thumb IT 的 firstcond:mask 状态
+        AndRegister,
     };
 
     enum class ShiftKind : uint8_t

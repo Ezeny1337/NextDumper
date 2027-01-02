@@ -114,7 +114,7 @@ namespace nextdumper::analysis
                                                     "load-literal", "load", "store", "load-pair", "store-pair",
                                                     "move-imm", "move-reg", "lsr", "asr", "sign-extend", "bitfield-insert",
                                                     "bitfield-extract", "and-imm", "test-bit", "call", "branch",
-                                                    "conditional-branch", "return", "prologue", "if-then"};
+                                                    "conditional-branch", "return", "prologue", "if-then", "and-reg"};
             const size_t index = static_cast<size_t>(kind);
             return index < std::size(names) ? names[index] : "invalid";
         }
@@ -790,6 +790,7 @@ namespace nextdumper::analysis
                 case InstructionKind::BitfieldInsert:
                 case InstructionKind::BitfieldExtract:
                 case InstructionKind::AndImmediate:
+                case InstructionKind::AndRegister:
                 case InstructionKind::TestBit:
                 case InstructionKind::Call:
                 case InstructionKind::Branch:
@@ -823,6 +824,7 @@ namespace nextdumper::analysis
                 case InstructionKind::BitfieldInsert:
                 case InstructionKind::BitfieldExtract:
                 case InstructionKind::AndImmediate:
+                case InstructionKind::AndRegister:
                     return true;
                 case InstructionKind::Other:
                 case InstructionKind::Load:
@@ -2701,6 +2703,46 @@ namespace nextdumper::analysis
                         }
                     }
                     Assign(instruction.Dest, InputRole());
+                    return;
+                }
+                case InstructionKind::AndRegister:
+                {
+                    const Role left = CopyRole(instruction.Base);
+                    const Role right = CopyRole(instruction.Source);
+                    const auto makeEntryIndex = [&](const Role &mask, const Role &index)
+                    {
+                        Role role = InputRole();
+                        if (!mask.ScalarKnown || index.Kind != RoleKind::Input || index.InputId == 0 ||
+                            instruction.ShiftType != ShiftKind::Lsl || instruction.Shift > 3 ||
+                            instruction.OperandWidth != pointerWidth_ || index.InputWidth != pointerWidth_)
+                            return role;
+                        const uint64_t shiftMask = instruction.Shift == 0
+                                                       ? 0
+                                                       : (uint64_t{1} << instruction.Shift) - 1;
+                        if ((mask.Scalar & shiftMask) != 0)
+                            return role;
+                        const uint64_t idMask = mask.Scalar >> instruction.Shift;
+                        if (idMask == 0 || !std::has_single_bit(idMask + 1))
+                            return role;
+                        const unsigned blockBits = std::bit_width(idMask);
+                        if (blockBits < 8 || blockBits > 24)
+                            return role;
+                        role.Kind = RoleKind::EntryIndex;
+                        role.InputId = index.InputId;
+                        SetIndexWidth(role, index, instruction.OperandWidth);
+                        role.BlocksBit = static_cast<int32_t>(blockBits);
+                        role.IdMask = idMask;
+                        role.Shift = instruction.Shift;
+                        role.EntryStride = instruction.Shift == 0
+                                               ? 0
+                                               : static_cast<int32_t>(uint32_t{1} << instruction.Shift);
+                        role.EntryIndexSite = site;
+                        return role;
+                    };
+                    Role role = makeEntryIndex(left, right);
+                    if (role.Kind == RoleKind::Input && instruction.Shift == 0)
+                        role = makeEntryIndex(right, left);
+                    Assign(instruction.Dest, role);
                     return;
                 }
                 case InstructionKind::TestBit:
