@@ -269,7 +269,7 @@ namespace nextdumper::analysis
                     }
                     if (opc == 0 && immr == 0)
                     {
-                        // SBFM 自 bit 0 起的有符号扩展，非负值位模式不变，角色可原样继承
+                        // SBFM 自 bit 0 起的有符号扩展，非负值位模式不变，Role 可原样继承
                         out.Kind = InstructionKind::SignExtend;
                         out.BitWidth = static_cast<uint8_t>(imms + 1);
                         return true;

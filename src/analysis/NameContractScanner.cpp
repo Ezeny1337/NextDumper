@@ -17,7 +17,7 @@ namespace nextdumper::analysis
 {
     namespace
     {
-        // 分析层按寄存器编号保存角色，上限覆盖 ARM32 的 16 个与 ARM64 的 31 个通用寄存器
+        // 分析层按寄存器编号保存 Role，上限覆盖 ARM32 的 16 个与 ARM64 的 31 个通用寄存器
         constexpr int kMaxTrackedRegisters = 32;
 
         enum class RoleKind : uint8_t
@@ -800,7 +800,8 @@ namespace nextdumper::analysis
                     if (functionControlFlowIncomplete)
                     {
                         contracts_.erase(std::remove_if(contracts_.begin(), contracts_.end(), [&](const auto &contract)
-                                                        { return std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
+                                                        { return !contract.Complete() &&
+                                                                 std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
                                                                              [&](const EvidenceStep &step)
                                                                              {
                                                                                  return step.Kind == EvidenceKind::FunctionEntryWitness &&
@@ -1991,7 +1992,22 @@ namespace nextdumper::analysis
                             const bool itControlled = itState_ != 0;
                             if (instruction.Kind == InstructionKind::Return)
                             {
-                                stopPath("return", address, &instruction, bytes);
+                                if (itControlled)
+                                {
+                                    failPath("it-controlled-return", address, &instruction, bytes);
+                                    break;
+                                }
+                                if (instruction.bConditional)
+                                {
+                                    const uintptr_t fallthrough = address + instruction.Length;
+                                    if (fallthrough < calleeEnd)
+                                        enqueuePath(fallthrough, roles_, itState_, pendingLowRegister_, pendingLowHalf_,
+                                                    path.VisitedAddresses, address, instruction, bytes);
+                                    else
+                                        stopPath("return-fallthrough-bound", address, &instruction, bytes);
+                                }
+                                stopPath(instruction.bConditional ? "conditional-return" : "return",
+                                         address, &instruction, bytes);
                                 break;
                             }
                             const bool branch = instruction.Kind == InstructionKind::Branch ||
@@ -2161,33 +2177,32 @@ namespace nextdumper::analysis
                                   std::to_string(completeContracts) + " shapes=" +
                                   (contractShapes.empty() ? std::string("none") : join(contractShapes)),
                               diagnosticScore);
-                if (!scanIncomplete)
+                for (NameStoreContract &consumer : consumerContracts)
                 {
-                    for (NameStoreContract &consumer : consumerContracts)
+                    if (scanIncomplete && !consumer.Complete())
+                        continue;
+                    auto existing = std::find_if(contracts_.begin(), contracts_.end(),
+                                                 [&](const NameStoreContract &candidate)
+                                                 { return SameChain(candidate, consumer); });
+                    if (existing != contracts_.end())
                     {
-                        auto existing = std::find_if(contracts_.begin(), contracts_.end(),
-                                                     [&](const NameStoreContract &candidate)
-                                                     { return SameChain(candidate, consumer); });
-                        if (existing != contracts_.end())
-                        {
-                            if (consumer.Complete() && !existing->Complete())
-                                *existing = std::move(consumer);
-                            continue;
-                        }
-                        if (contracts_.size() < options_.MaxContracts)
-                        {
-                            contracts_.push_back(std::move(consumer));
-                            continue;
-                        }
-                        ++recognition_.ContractLimitHits;
-                        if (consumer.Complete())
-                        {
-                            const auto incomplete = std::find_if(contracts_.begin(), contracts_.end(),
-                                                                 [](const NameStoreContract &candidate)
-                                                                 { return !candidate.Complete(); });
-                            if (incomplete != contracts_.end())
-                                *incomplete = std::move(consumer);
-                        }
+                        if (consumer.Complete() && !existing->Complete())
+                            *existing = std::move(consumer);
+                        continue;
+                    }
+                    if (contracts_.size() < options_.MaxContracts)
+                    {
+                        contracts_.push_back(std::move(consumer));
+                        continue;
+                    }
+                    ++recognition_.ContractLimitHits;
+                    if (consumer.Complete())
+                    {
+                        const auto incomplete = std::find_if(contracts_.begin(), contracts_.end(),
+                                                             [](const NameStoreContract &candidate)
+                                                             { return !candidate.Complete(); });
+                        if (incomplete != contracts_.end())
+                            *incomplete = std::move(consumer);
                     }
                 }
             }

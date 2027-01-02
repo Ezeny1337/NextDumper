@@ -697,7 +697,7 @@ namespace nextdumper::analysis
             int32_t NumChunks = 0;
             int32_t MaxElements = 0;
             int32_t ElementsPerChunk = -1;
-            // UE 源码族关系用于提供字段角色信息，候选项仍须通过对象存储布局和实时读取结果加以验证
+            // UE 源码族关系用于提供字段 Role 信息，候选项仍须通过对象存储布局和实时读取结果加以验证
             bool SourceFamily = false;
 
             [[nodiscard]] bool HasSourceFamilyOrder(bool fixed) const

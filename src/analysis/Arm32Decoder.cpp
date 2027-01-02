@@ -170,12 +170,28 @@ namespace nextdumper::analysis
                 }
                 if ((word & 0x0E000000u) == 0x08000000u)
                 {
-                    // LDM/STM 一次写多个寄存器，按写入集合未知处理
+                    // 规范的 SP 递增加载到 PC 是返回，其他块加载的写入集合仍未知
                     const bool load = (word & 0x00100000u) != 0;
                     if (load)
                     {
-                        out.Kind = InstructionKind::Other;
-                        out.bClobbersAll = true;
+                        const bool preIndexed = (word & 0x01000000u) != 0;
+                        const bool increment = (word & 0x00800000u) != 0;
+                        const bool userRegisters = (word & 0x00400000u) != 0;
+                        const bool writeBack = (word & 0x00200000u) != 0;
+                        const int base = static_cast<int>((word >> 16) & 0xFu);
+                        const uint32_t registerList = word & 0xFFFFu;
+                        if (base == 13 && !preIndexed && increment && !userRegisters &&
+                            (registerList & (1u << 15)) != 0)
+                        {
+                            out.Kind = InstructionKind::Return;
+                            out.Base = base;
+                            out.bWritesBackBase = writeBack;
+                        }
+                        else
+                        {
+                            out.Kind = InstructionKind::Other;
+                            out.bClobbersAll = true;
+                        }
                     }
                     else
                     {
@@ -208,8 +224,40 @@ namespace nextdumper::analysis
 
                 if (registerOffset)
                 {
-                    // 寄存器偏移无法给出静态偏移，按未知写入处理
-                    Unknown(word, out);
+                    // 仅接受无写回且基址非 PC 的形式，对于非 LSL 的加载指令，不参与地址 Role 分析
+                    const int index = static_cast<int>(word & 0xFu);
+                    const bool load = (word & 0x00100000u) != 0;
+                    const uint32_t shiftAmount = (word >> 7) & 0x1Fu;
+                    const uint32_t shiftType = (word >> 5) & 0x3u;
+                    if ((word & 0x10u) != 0 || !preIndexed || writeBack || base == kArm32ProgramCounter ||
+                        (load && !addOffset) ||
+                        index == kArm32ProgramCounter || (load && (dest == kArm32ProgramCounter || shiftType != 0)))
+                    {
+                        Unknown(word, out);
+                        return true;
+                    }
+                    out.Kind = load ? InstructionKind::Load : InstructionKind::Store;
+                    out.Base = base;
+                    out.MemoryIndex = index;
+                    out.Dest = load ? dest : -1;
+                    out.AccessWidth = byteAccess ? 1 : 4;
+                    out.MemoryIndexShift = static_cast<uint8_t>(shiftAmount);
+                    out.Shift = static_cast<uint8_t>(shiftAmount);
+                    switch (shiftType)
+                    {
+                    case 0:
+                        out.ShiftType = ShiftKind::Lsl;
+                        break;
+                    case 1:
+                        out.ShiftType = ShiftKind::Lsr;
+                        break;
+                    case 2:
+                        out.ShiftType = ShiftKind::Asr;
+                        break;
+                    case 3:
+                        out.ShiftType = ShiftKind::Ror;
+                        break;
+                    }
                     return true;
                 }
 
@@ -632,7 +680,7 @@ namespace nextdumper::analysis
                     out.Kind = InstructionKind::Other;
                     out.Dest = -1;
                     return true;
-                default: // SUB 写目标寄存器，必须让既有角色失效
+                default: // SUB 写目标寄存器，必须让既有 Role 失效
                     out.Kind = InstructionKind::Other;
                     out.Dest = dest;
                     return true;
