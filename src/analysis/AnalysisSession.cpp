@@ -998,6 +998,9 @@ namespace nextdumper::analysis
                      " decode_truncated_segments=" + std::to_string(scan.DecodeTruncatedSegments) +
                      " extent_truncated_segments=" + std::to_string(scan.ExtentTruncatedSegments) +
                      " entry_boundary_resets=" + std::to_string(scan.EntryBoundaryResets) +
+                     " control_flow_paths=" + std::to_string(scan.ControlFlowPaths) +
+                     " control_flow_path_limit_hits=" + std::to_string(scan.ControlFlowPathLimitHits) +
+                     " control_flow_incomplete=" + std::to_string(scan.ControlFlowIncomplete) +
                      " recovered_after_decode_failures=" + std::to_string(scan.RecoveredAfterDecodeFailures) +
                      " basic_block_stops=" + std::to_string(scan.BasicBlockStops) +
                      " unvisited_entry_bytes=" + std::to_string(scan.UnvisitedEntryBytes) +

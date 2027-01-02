@@ -126,6 +126,8 @@ namespace nextdumper::analysis
         uint64_t DataBytes = 0;
         uint64_t UntrustedEntryBytes = 0;
         uint64_t EntryBoundaryResets = 0;
+        uint64_t ControlFlowPaths = 0;
+        uint64_t ControlFlowPathLimitHits = 0;
         uint64_t RecoveredAfterDecodeFailures = 0;
         uint64_t BasicBlockStops = 0;
         uint64_t UnvisitedEntryBytes = 0;
@@ -138,11 +140,13 @@ namespace nextdumper::analysis
         size_t DecodeTruncatedSegments = 0;
         size_t ExtentTruncatedSegments = 0;
         bool BudgetExhausted = false;
+        bool ControlFlowIncomplete = false;
         std::string Error;
 
         [[nodiscard]] bool IsComplete() const
         {
-            return Error.empty() && !BudgetExhausted && RangeEvidenceComplete && FunctionEvidenceComplete &&
+            return Error.empty() && !BudgetExhausted && !ControlFlowIncomplete &&
+                   RangeEvidenceComplete && FunctionEvidenceComplete &&
                    DecodedBytes != 0 && UnknownModeRanges == 0 && ConflictingModeRanges == 0 &&
                    UntrustedEntries == 0 && UnvisitedEntryBytes == 0 && UnreadableSegments == 0 &&
                    SegmentsWithoutFunctionStart == 0 && ReadTruncatedSegments == 0 &&

@@ -328,6 +328,16 @@ namespace nextdumper::analysis
             uint64_t ArrayRecordAttempts = 0;
         };
 
+        struct PendingCodePath
+        {
+            uintptr_t Start = 0;
+            std::vector<Role> Roles;
+            uint8_t ItState = 0;
+            int PendingLowRegister = -1;
+            uint32_t PendingLowHalf = 0;
+            std::vector<uintptr_t> VisitedAddresses;
+        };
+
         Role InputRole()
         {
             Role role;
@@ -497,7 +507,7 @@ namespace nextdumper::analysis
                         result.UntrustedEntryBytes += range.End - range.Start;
                     }
                 }
-                // 元数据的未知函数体不能线性扫成代码，从已确认入口只沿实际 fallthrough 取一个基本块
+                // 只在可信函数范围内探索有界的直接分支路径
                 for (size_t startIndex = 0; startIndex < starts.size(); ++startIndex)
                 {
                     FunctionRange entry;
@@ -527,7 +537,6 @@ namespace nextdumper::analysis
                     ++result.FunctionStarts;
                     ++result.EntryBoundaryResets;
                     uintptr_t address = static_cast<uintptr_t>(entry.Start);
-                    const uintptr_t coveredStart = address;
                     const uint32_t stride = decoder_->Stride();
                     const uint32_t maxBytes = decoder_->MaxInstructionBytes();
                     if (address % stride != 0)
@@ -541,148 +550,245 @@ namespace nextdumper::analysis
                     functionConfidence_ = entry.Confidence;
                     functionEntryTrusted_ = true;
                     ResetRoles();
-                    const FunctionProgress progressAtEntry = CurrentProgress();
-                    const uint64_t instructionsAtEntry = result.Instructions;
-                    BeginFunctionTrace(progressAtEntry);
-                    while (address < end)
+                    std::vector<PendingCodePath> paths;
+                    size_t scheduledPaths = 1;
+                    bool functionControlFlowIncomplete = false;
+                    paths.push_back({address, roles_, itState_, pendingLowRegister_, pendingLowHalf_, {}});
+                    const auto enqueuePath = [&](uintptr_t target, const std::vector<Role> &roles,
+                                                 uint8_t itState, int pendingLowRegister, uint32_t pendingLowHalf,
+                                                 const std::vector<uintptr_t> &visitedAddresses)
                     {
-                        if (result.Instructions >= options_.MaxInstructions)
+                        if (target < entry.Start || target >= end)
+                            return;
+                        if (target % stride != 0)
                         {
-                            result.BudgetExhausted = true;
-                            RecordStop(result, "instruction-budget", entry, address, nullptr, nullptr);
-                            break;
+                            result.ControlFlowIncomplete = true;
+                            functionControlFlowIncomplete = true;
+                            return;
                         }
-                        const size_t available = static_cast<size_t>(std::min<uint64_t>(maxBytes, end - address));
-                        if (available < stride)
+                        if (std::find(visitedAddresses.begin(), visitedAddresses.end(), target) != visitedAddresses.end())
                         {
-                            ++result.ExtentTruncatedSegments;
-                            RecordStop(result, "extent-short-instruction", entry, address, nullptr, nullptr);
-                            break;
+                            result.ControlFlowIncomplete = true;
+                            functionControlFlowIncomplete = true;
+                            return;
                         }
-                        const uint8_t *bytes = window.At(address, available);
-                        if (!bytes)
+                        if (scheduledPaths >= kMaxControlFlowPathsPerFunction)
                         {
-                            ++result.ReadTruncatedSegments;
-                            RecordStop(result, "read-truncated", entry, address, nullptr, nullptr);
-                            break;
+                            ++result.ControlFlowPathLimitHits;
+                            result.ControlFlowIncomplete = true;
+                            functionControlFlowIncomplete = true;
+                            return;
                         }
+                        ++scheduledPaths;
+                        paths.push_back({target, roles, itState, pendingLowRegister, pendingLowHalf, visitedAddresses});
+                    };
 
-                        Instruction instruction;
-                        if (!decoder_->Decode(bytes, available, address, instruction))
+                    while (!paths.empty() && !result.BudgetExhausted)
+                    {
+                        PendingCodePath path = std::move(paths.back());
+                        paths.pop_back();
+                        roles_ = std::move(path.Roles);
+                        itState_ = path.ItState;
+                        pendingLowRegister_ = path.PendingLowRegister;
+                        pendingLowHalf_ = path.PendingLowHalf;
+                        uintptr_t address = path.Start;
+                        const uintptr_t coveredStart = address;
+                        ++result.ControlFlowPaths;
+                        const FunctionProgress progressAtPath = CurrentProgress();
+                        const uint64_t instructionsAtPath = result.Instructions;
+                        BeginFunctionTrace(progressAtPath);
+                        while (address < end)
                         {
-                            ++result.DecodeTruncatedSegments;
-                            result.RecoveredAfterDecodeFailures += startIndex + 1 < starts.size();
-                            RecordStop(result, "decode-failed", entry, address, nullptr, bytes);
-                            break;
-                        }
+                            if (result.Instructions >= options_.MaxInstructions)
+                            {
+                                result.BudgetExhausted = true;
+                                RecordStop(result, "instruction-budget", entry, address, nullptr, nullptr);
+                                break;
+                            }
+                            const size_t available = static_cast<size_t>(std::min<uint64_t>(maxBytes, end - address));
+                            if (available < stride)
+                            {
+                                ++result.ExtentTruncatedSegments;
+                                RecordStop(result, "extent-short-instruction", entry, address, nullptr, nullptr);
+                                break;
+                            }
+                            const uint8_t *bytes = window.At(address, available);
+                            if (!bytes)
+                            {
+                                ++result.ReadTruncatedSegments;
+                                RecordStop(result, "read-truncated", entry, address, nullptr, nullptr);
+                                break;
+                            }
 
-                        const uint32_t length = instruction.Length;
-                        if (length < stride || length > available || length % stride != 0)
-                        {
-                            ++result.ExtentTruncatedSegments;
-                            RecordStop(result, "invalid-instruction-length", entry, address, &instruction, bytes);
-                            break;
-                        }
-                        if (entry.Mode == CodeMode::Thumb && length == 4 &&
-                            (static_cast<uint16_t>(bytes[0]) | (static_cast<uint16_t>(bytes[1]) << 8u)) == 0xE92Du)
-                        {
-                            if (instruction.Kind == InstructionKind::Store && instruction.Base == 13 &&
-                                instruction.bWritesBackBase && !instruction.bClobbersAll)
-                                ++recognition_.Thumb32PushDecoded;
-                            else
-                                ++recognition_.Thumb32PushNotDecoded;
-                        }
-                        ++result.Instructions;
-                        const size_t traceStep = BeginTraceStep(instruction, address, bytes);
-                        if (instruction.bClobbersAll)
-                        {
-                            ++result.DecodeTruncatedSegments;
-                            result.RecoveredAfterDecodeFailures += startIndex + 1 < starts.size();
-                            CompleteTraceStep(traceStep);
-                            RecordStop(result, "unknown-clobber", entry, address, &instruction, bytes);
-                            break;
-                        }
-                        if (instruction.bConditional &&
-                            (instruction.Kind == InstructionKind::Branch ||
-                             instruction.Kind == InstructionKind::ConditionalBranch ||
-                             instruction.Kind == InstructionKind::Return || instruction.Kind == InstructionKind::Call ||
-                             instruction.bSwitchesMode || instruction.bBranchesOnTest))
-                        {
-                            ++result.BasicBlockStops;
+                            Instruction instruction;
+                            if (!decoder_->Decode(bytes, available, address, instruction))
+                            {
+                                ++result.DecodeTruncatedSegments;
+                                result.RecoveredAfterDecodeFailures += startIndex + 1 < starts.size();
+                                RecordStop(result, "decode-failed", entry, address, nullptr, bytes);
+                                break;
+                            }
+
+                            const uint32_t length = instruction.Length;
+                            if (length < stride || length > available || length % stride != 0)
+                            {
+                                ++result.ExtentTruncatedSegments;
+                                RecordStop(result, "invalid-instruction-length", entry, address, &instruction, bytes);
+                                break;
+                            }
+                            if (entry.Mode == CodeMode::Thumb && length == 4 &&
+                                (static_cast<uint16_t>(bytes[0]) | (static_cast<uint16_t>(bytes[1]) << 8u)) == 0xE92Du)
+                            {
+                                if (instruction.Kind == InstructionKind::Store && instruction.Base == 13 &&
+                                    instruction.bWritesBackBase && !instruction.bClobbersAll)
+                                    ++recognition_.Thumb32PushDecoded;
+                                else
+                                    ++recognition_.Thumb32PushNotDecoded;
+                            }
+                            ++result.Instructions;
+                            path.VisitedAddresses.push_back(address);
+                            const size_t traceStep = BeginTraceStep(instruction, address, bytes);
+                            if (instruction.bClobbersAll)
+                            {
+                                ++result.DecodeTruncatedSegments;
+                                result.RecoveredAfterDecodeFailures += startIndex + 1 < starts.size();
+                                CompleteTraceStep(traceStep);
+                                RecordStop(result, "unknown-clobber", entry, address, &instruction, bytes);
+                                break;
+                            }
+
+                            const bool branch = instruction.Kind == InstructionKind::Branch ||
+                                                instruction.Kind == InstructionKind::ConditionalBranch;
+                            if (branch && !instruction.bSwitchesMode && instruction.Value != 0 &&
+                                instruction.Value <= UINTPTR_MAX)
+                            {
+                                const bool conditional = instruction.bConditional ||
+                                                         instruction.Kind == InstructionKind::ConditionalBranch;
+                                const uintptr_t fallthrough = address + length;
+                                enqueuePath(static_cast<uintptr_t>(instruction.Value), roles_, itState_,
+                                            pendingLowRegister_, pendingLowHalf_, path.VisitedAddresses);
+                                if (conditional)
+                                    enqueuePath(fallthrough, roles_, itState_, pendingLowRegister_, pendingLowHalf_,
+                                                path.VisitedAddresses);
+                                ++result.BasicBlockStops;
+                                address = fallthrough;
+                                CompleteTraceStep(traceStep);
+                                RecordStop(result, conditional ? "conditional-control" : "branch-or-return",
+                                           entry, address - length, &instruction, bytes);
+                                break;
+                            }
+                            if (branch || instruction.Kind == InstructionKind::Return)
+                            {
+                                if (instruction.bConditional)
+                                {
+                                    const uintptr_t fallthrough = address + length;
+                                    enqueuePath(fallthrough, roles_, itState_, pendingLowRegister_, pendingLowHalf_,
+                                                path.VisitedAddresses);
+                                }
+                                else if (branch)
+                                    result.ControlFlowIncomplete = true;
+                                ++result.BasicBlockStops;
+                                address += length;
+                                CompleteTraceStep(traceStep);
+                                RecordStop(result, instruction.bConditional ? "conditional-control" : "branch-or-return",
+                                           entry, address - length, &instruction, bytes);
+                                break;
+                            }
+                            if (instruction.bConditional &&
+                                (instruction.Kind == InstructionKind::Call || instruction.bSwitchesMode ||
+                                 instruction.bBranchesOnTest))
+                            {
+                                const uintptr_t fallthrough = address + length;
+                                enqueuePath(fallthrough, roles_, itState_, pendingLowRegister_, pendingLowHalf_,
+                                            path.VisitedAddresses);
+                                result.ControlFlowIncomplete = true;
+                                ++result.BasicBlockStops;
+                                if (entry.Mode == CodeMode::Arm32)
+                                    ++recognition_.Arm32PredicatedControlStops;
+                                address += length;
+                                CompleteTraceStep(traceStep);
+                                RecordStop(result, "conditional-control", entry, address - length, &instruction, bytes);
+                                break;
+                            }
+                            const int pc = decoder_->ProgramCounter();
+                            if (pc >= 0 && (instruction.Dest == pc || instruction.Dest2 == pc))
+                            {
+                                if (instruction.bConditional)
+                                {
+                                    const uintptr_t fallthrough = address + length;
+                                    enqueuePath(fallthrough, roles_, itState_, pendingLowRegister_, pendingLowHalf_,
+                                                path.VisitedAddresses);
+                                }
+                                result.ControlFlowIncomplete = true;
+                                ++result.BasicBlockStops;
+                                address += length;
+                                CompleteTraceStep(traceStep);
+                                RecordStop(result, "pc-write", entry, address - length, &instruction, bytes);
+                                break;
+                            }
+                            lastCallSummarized_ = false;
+                            Process(instruction, address);
                             if (entry.Mode == CodeMode::Arm32 && instruction.bConditional)
-                                ++recognition_.Arm32PredicatedControlStops;
-                            address += length;
+                                ++recognition_.Arm32PredicatedInstructionsProcessed;
+                            if (result.Instructions >= options_.MaxInstructions)
+                                result.BudgetExhausted = true;
                             CompleteTraceStep(traceStep);
-                            RecordStop(result, "conditional-control", entry, address - length, &instruction, bytes);
-                            break;
-                        }
-                        const int pc = decoder_->ProgramCounter();
-                        if (pc >= 0 && (instruction.Dest == pc || instruction.Dest2 == pc))
-                        {
-                            ++result.BasicBlockStops;
                             address += length;
-                            CompleteTraceStep(traceStep);
-                            RecordStop(result, "pc-write", entry, address - length, &instruction, bytes);
-                            break;
+                            if (instruction.Kind == InstructionKind::IfThen)
+                            {
+                                ++result.BasicBlockStops;
+                                RecordStop(result, "if-then", entry, address - length, &instruction, bytes);
+                                break;
+                            }
+                            if (instruction.bSwitchesMode)
+                            {
+                                result.ControlFlowIncomplete = true;
+                                ++result.BasicBlockStops;
+                                RecordStop(result, "mode-switch", entry, address - length, &instruction, bytes);
+                                break;
+                            }
+                            if (instruction.bBranchesOnTest)
+                            {
+                                result.ControlFlowIncomplete = true;
+                                ++result.BasicBlockStops;
+                                RecordStop(result, "branch-on-test", entry, address - length, &instruction, bytes);
+                                break;
+                            }
+                            if (instruction.Kind == InstructionKind::Call && !lastCallSummarized_)
+                            {
+                                ++result.BasicBlockStops;
+                                RecordStop(result, "unsummarized-call", entry, address - length, &instruction, bytes);
+                                break;
+                            }
+                            if (address >= end && !result.BudgetExhausted)
+                                RecordStop(result, "entry-bound", entry, address, nullptr, nullptr);
+                            if (result.BudgetExhausted)
+                            {
+                                RecordStop(result, "instruction-budget", entry, address, nullptr, nullptr);
+                                break;
+                            }
                         }
-                        lastCallSummarized_ = false;
-                        Process(instruction, address);
-                        if (entry.Mode == CodeMode::Arm32 && instruction.bConditional)
-                            ++recognition_.Arm32PredicatedInstructionsProcessed;
-                        if (result.Instructions >= options_.MaxInstructions)
-                            result.BudgetExhausted = true;
-                        CompleteTraceStep(traceStep);
-                        address += length;
-                        if (instruction.Kind == InstructionKind::Branch ||
-                            instruction.Kind == InstructionKind::ConditionalBranch ||
-                            instruction.Kind == InstructionKind::Return)
-                        {
-                            ++result.BasicBlockStops;
-                            RecordStop(result, "branch-or-return", entry, address - length, &instruction, bytes);
-                            break;
-                        }
-                        if (instruction.Kind == InstructionKind::IfThen)
-                        {
-                            ++result.BasicBlockStops;
-                            RecordStop(result, "if-then", entry, address - length, &instruction, bytes);
-                            break;
-                        }
-                        if (instruction.bSwitchesMode)
-                        {
-                            ++result.BasicBlockStops;
-                            RecordStop(result, "mode-switch", entry, address - length, &instruction, bytes);
-                            break;
-                        }
-                        if (instruction.bBranchesOnTest)
-                        {
-                            ++result.BasicBlockStops;
-                            RecordStop(result, "branch-on-test", entry, address - length, &instruction, bytes);
-                            break;
-                        }
-                        if (instruction.Kind == InstructionKind::Call && !lastCallSummarized_)
-                        {
-                            ++result.BasicBlockStops;
-                            RecordStop(result, "unsummarized-call", entry, address - length, &instruction, bytes);
-                            break;
-                        }
-                        if (address >= end && !result.BudgetExhausted)
-                            RecordStop(result, "entry-bound", entry, address, nullptr, nullptr);
+                        if (address > coveredStart)
+                            result.DecodedBytes += address - coveredStart;
+                        if (address < end)
+                            result.UnvisitedEntryBytes += end - address;
+                        ConsiderFunctionTrace(entry, progressAtPath, result.Instructions - instructionsAtPath,
+                                              address, result);
                         if (result.BudgetExhausted)
-                        {
-                            RecordStop(result, "instruction-budget", entry, address, nullptr, nullptr);
                             break;
-                        }
                     }
-                    if (address > coveredStart)
-                        result.DecodedBytes += address - coveredStart;
-                    if (address < end)
-                        result.UnvisitedEntryBytes += end - address;
                     functionEntryTrusted_ = false;
-                    ConsiderFunctionTrace(entry, progressAtEntry, result.Instructions - instructionsAtEntry,
-                                          address, result);
-
-                    if (result.BudgetExhausted)
-                        break;
+                    if (functionControlFlowIncomplete)
+                    {
+                        contracts_.erase(std::remove_if(contracts_.begin(), contracts_.end(), [&](const auto &contract)
+                                                        { return std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
+                                                                             [&](const EvidenceStep &step)
+                                                                             {
+                                                                                 return step.Kind == EvidenceKind::FunctionEntryWitness &&
+                                                                                        step.Site == functionStart_;
+                                                                             }); }),
+                                         contracts_.end());
+                    }
                 }
 
                 result.FetchedBytes = window.BytesFetched();
@@ -693,6 +799,7 @@ namespace nextdumper::analysis
             }
 
         private:
+            static constexpr size_t kMaxControlFlowPathsPerFunction = 16;
             static constexpr size_t kMaxDiagnosticTraces = 8;
             static constexpr size_t kMaxTraceSteps = 32;
             static constexpr size_t kMaxPrefaceSteps = 8;
