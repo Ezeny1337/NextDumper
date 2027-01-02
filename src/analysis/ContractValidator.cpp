@@ -1157,6 +1157,12 @@ namespace nextdumper::analysis
                         continue;
                     if (hasDirectCall && !trustedCallArgument(entry))
                         continue;
+                    const bool hasLengthShift = std::any_of(
+                        contract.Evidence.begin(), contract.Evidence.end(), [&](const EvidenceStep &step)
+                        { return step.Kind == EvidenceKind::Shift &&
+                                 step.Value == static_cast<uint64_t>(fields.LengthShift) &&
+                                 step.Site >= entry.Site && step.Site <= widthTest.Site &&
+                                 trustedFunctionRange(entry, step.Site); });
                     const bool hasHeader = std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
                                                        [&](const EvidenceStep &step)
                                                        {
@@ -1165,7 +1171,7 @@ namespace nextdumper::analysis
                                                                   step.Site >= entry.Site && step.Site <= widthTest.Site &&
                                                                   trustedFunctionRange(entry, step.Site);
                                                        });
-                    if (hasHeader)
+                    if (hasHeader && hasLengthShift)
                         return true;
                 }
                 return false;
@@ -1224,6 +1230,12 @@ namespace nextdumper::analysis
                                       }); });
             const bool codeWidthSemantics = std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
                                                         trustedCodeWidthWitness);
+            const bool indexOnlyCodeWidthCandidate = codeDataTableShapeWitness && codeWidthSemantics &&
+                                                     narrowPrefixValidated && wideMaskUniquelyAnchoredByNarrowPrefix &&
+                                                     fields.LengthShift > 1 &&
+                                                     options.PoolNarrowPrefixWitnesses.size() >=
+                                                         kNamePoolNarrowPrefixWitnessCount &&
+                                                     validation.Block0 != 0;
             std::set<uintptr_t> objectNameWitnessSites;
             std::set<uintptr_t> wideNameEntryWitnessSites;
             for (const EvidenceStep &step : contract.Evidence)
@@ -1235,6 +1247,7 @@ namespace nextdumper::analysis
                 else if (step.Kind == EvidenceKind::NameWidthDataWitness && step.Value == fields.WideMask)
                     wideNameEntryWitnessSites.insert(step.Site);
             }
+            bool objectNameIndexWitnessValidated = false;
             bool objectNameWidthWitness = false;
             if (!options.PoolObjectWitnesses.empty())
             {
@@ -1354,15 +1367,19 @@ namespace nextdumper::analysis
                                              std::all_of(wideNameEntryWitnessSites.begin(), wideNameEntryWitnessSites.end(),
                                                          [&](uintptr_t entry)
                                                          { return mappedWideEntries.contains(entry); });
-                witnessesValid = witnessesValid && objectCoverageValid && mixedWidthValid;
+                const bool indexOnlyValid = indexOnlyCodeWidthCandidate && mappedWideEntries.empty() &&
+                                            wideNameEntryWitnessSites.empty();
+                witnessesValid = witnessesValid && objectCoverageValid && (mixedWidthValid || indexOnlyValid);
                 if (!witnessesValid)
                 {
                     Fail(validation, "object-name-witness-invalid-or-unmapped");
                     return false;
                 }
-                objectNameWidthWitness = true;
+                objectNameIndexWitnessValidated = true;
+                objectNameWidthWitness = mixedWidthValid;
             }
-            const bool codeWidthWitness = codeDataTableWitness && codeWidthSemantics;
+            const bool codeWidthWitness = (codeDataTableWitness && codeWidthSemantics) ||
+                                          (indexOnlyCodeWidthCandidate && objectNameIndexWitnessValidated);
             if ((validation.NarrowSamples == 0 && !objectNameWidthWitness) ||
                 (validation.WideSamples == 0 && !codeWidthWitness && !objectNameWidthWitness))
             {
@@ -1371,6 +1388,7 @@ namespace nextdumper::analysis
                          " wide_samples=" + std::to_string(validation.WideSamples) +
                          " code_width_witness=" + std::to_string(codeWidthWitness) +
                          " code_data_table_shape_only=" + std::to_string(codeDataTableShapeWitness) +
+                         " object_name_index_witness=" + std::to_string(objectNameIndexWitnessValidated) +
                          " object_name_width_witness=" + std::to_string(objectNameWidthWitness));
                 return false;
             }

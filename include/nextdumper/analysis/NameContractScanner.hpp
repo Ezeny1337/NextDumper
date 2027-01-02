@@ -98,6 +98,7 @@ namespace nextdumper::analysis
         uint64_t InterproceduralWitnessCallsSeen = 0;
         uint64_t InterproceduralWitnessCallsUnSummarized = 0;
         uint64_t InterproceduralWitnessIncompleteScans = 0;
+        uint64_t InterproceduralWitnessCompleteContracts = 0;
         std::map<std::string, uint64_t> RoleCombinations;
         std::map<std::string, uint64_t> RoleTransitions;
         std::map<std::string, uint64_t> RoleCombineRejections;

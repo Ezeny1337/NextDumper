@@ -85,6 +85,8 @@ namespace nextdumper::analysis
         NameStoreFamily Family = NameStoreFamily::Pool;
         bool RootUsable = false;
         bool LayoutConsistent = false;
+        // rootless code shape 仅可启动 index-only witness 搜索
+        bool CodeDataTableShapeWitness = false;
         std::string LayoutDetail;
         // 池族：块表指针与首块；数组族：chunk 表指针与首块（槽数组）
         uintptr_t BlocksAddress = 0;

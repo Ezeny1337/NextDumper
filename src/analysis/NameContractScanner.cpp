@@ -2145,6 +2145,7 @@ namespace nextdumper::analysis
                                      std::to_string(consumer.NamePool.LengthShift) + ",wide_mask=" +
                                      Hex(consumer.NamePool.WideMask));
                 }
+                recognition_.InterproceduralWitnessCompleteContracts += completeContracts;
                 std::string stops;
                 for (const InterproceduralPathStop &stop : pathStops)
                 {

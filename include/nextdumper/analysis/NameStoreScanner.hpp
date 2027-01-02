@@ -67,6 +67,8 @@ namespace nextdumper::analysis
         uint64_t CodePoolTableJoinMatches = 0;
         uint64_t CodePoolTableJoinMismatches = 0;
         uint64_t CodePoolTableShapeJoinMatches = 0;
+        uint64_t CodePoolShapeShadowedGenericCandidates = 0;
+        uint64_t CodePoolShapeDuplicateCandidates = 0;
         bool Cancelled = false;
         bool BudgetExhausted = false;
         bool ResourceLimitReached = false;

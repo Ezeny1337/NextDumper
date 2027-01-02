@@ -986,6 +986,8 @@ namespace nextdumper::analysis
                      std::to_string(recognition.InterproceduralWitnessCallsUnSummarized) +
                      " interprocedural_witness_incomplete_scans=" +
                      std::to_string(recognition.InterproceduralWitnessIncompleteScans) +
+                     " interprocedural_witness_complete_contracts=" +
+                     std::to_string(recognition.InterproceduralWitnessCompleteContracts) +
                      " interprocedural_witness_diagnostics=" +
                      std::to_string(scan.InterproceduralWitnessDiagnostics.size()) +
                      " interprocedural_witness_diagnostics_omitted=" +
@@ -1096,6 +1098,10 @@ namespace nextdumper::analysis
                      " code_pool_table_join_mismatches=" + std::to_string(names.CodePoolTableJoinMismatches) +
                      " code_pool_table_shape_join_matches=" +
                      std::to_string(names.CodePoolTableShapeJoinMatches) +
+                     " code_pool_shape_shadowed_generic_candidates=" +
+                     std::to_string(names.CodePoolShapeShadowedGenericCandidates) +
+                     " code_pool_shape_duplicate_candidates=" +
+                     std::to_string(names.CodePoolShapeDuplicateCandidates) +
                      " pointer_roots=" + std::to_string(names.PointerRoots) +
                      " tables=" + std::to_string(names.Tables) +
                      " candidates=" + std::to_string(names.Candidates) +
@@ -1715,6 +1721,7 @@ namespace nextdumper::analysis
                     result.Diagnostics.push_back(
                         {DiagnosticSeverity::Info, "ANALYSIS_NAME_POOL_WITNESS",
                          "status=validated root=" + common::Hex(witness.Root) +
+                             " witness_mode=" + std::string(witness.IndexOnly ? "index-only" : "mixed-width") +
                              " object_root=" + common::Hex(witness.ObjectRoot) +
                              " name_offset=" + std::to_string(witness.UObjectNameOffset) +
                              " blocks_bit=" + std::to_string(witness.Fields.BlocksBit) +
@@ -1870,6 +1877,8 @@ namespace nextdumper::analysis
                          std::to_string(objectScan.NamePoolWitnessStats.MultipleWitnessCalibrations) +
                          " witnesses_accepted=" +
                          std::to_string(objectScan.NamePoolWitnessStats.WitnessesAccepted) +
+                         " index_only_witnesses_accepted=" +
+                         std::to_string(objectScan.NamePoolWitnessStats.IndexOnlyWitnessesAccepted) +
                          " calibrations_skipped_for_pool=" +
                          std::to_string(objectScan.CalibrationsSkippedForProvisionalPool) +
                          " reject_counts_nonexclusive=1" +

@@ -897,6 +897,38 @@ namespace nextdumper::analysis
                         continue;
                     }
 
+                    const bool coveredByRootlessCodeShape = std::any_of(
+                        anchor.Pools.begin(), anchor.Pools.end(), [&](const PoolPrefix &codePrefix)
+                        { return codePrefix.CodeShape && codePrefix.SourceTable == 0 &&
+                                 codePrefix.Fields.EntryStride == prefix.Fields.EntryStride &&
+                                 codePrefix.Fields.HeaderOffset == prefix.Fields.HeaderOffset &&
+                                 codePrefix.Fields.StringOffset == prefix.Fields.StringOffset &&
+                                 codePrefix.Fields.LengthShift == prefix.Fields.LengthShift &&
+                                 codePrefix.Decoder.Family == prefix.Decoder.Family &&
+                                 codePrefix.Decoder.Key == prefix.Decoder.Key &&
+                                 SamePoolObservation(codePrefix, prefix); });
+                    if (coveredByRootlessCodeShape)
+                    {
+                        ++result_.CodePoolShapeShadowedGenericCandidates;
+                        continue;
+                    }
+                    const bool duplicateShapeCandidate = std::any_of(
+                        candidates_.begin(), candidates_.end(), [&](const Candidate &candidate)
+                        { return candidate.TableIndex == tableIndex && candidate.Prefix &&
+                                 candidate.Contract.NamePool.EntryStride == prefix.Fields.EntryStride &&
+                                 std::any_of(candidate.Contract.Evidence.begin(), candidate.Contract.Evidence.end(),
+                                             [&](const EvidenceStep &step)
+                                             {
+                                                 return step.Kind == EvidenceKind::CodeDataTableShapeWitness &&
+                                                        step.Site == address && step.Value == table.FirstBlock;
+                                             }) &&
+                                 SamePoolObservation(*candidate.Prefix, prefix); });
+                    if (duplicateShapeCandidate)
+                    {
+                        ++result_.CodePoolShapeDuplicateCandidates;
+                        continue;
+                    }
+
                     // 窄字符前缀没有跨块 ID 或宽字符标志的正向见证，保留未解析字段
                     NameStoreContract contract;
                     contract.Root = address;
@@ -1406,6 +1438,38 @@ namespace nextdumper::analysis
 
             NameStoreScanResult Finish()
             {
+                for (size_t index = 0; index < candidates_.size();)
+                {
+                    Candidate &candidate = candidates_[index];
+                    if (!candidate.Prefix || candidate.Prefix->CodeShape)
+                    {
+                        ++index;
+                        continue;
+                    }
+                    const bool hasRootlessCodeShape = std::any_of(
+                        candidates_.begin(), candidates_.end(), [&](const Candidate &codeCandidate)
+                        { return codeCandidate.TableIndex == candidate.TableIndex && codeCandidate.Prefix &&
+                                 codeCandidate.Prefix->CodeShape && codeCandidate.Prefix->SourceTable == 0 &&
+                                 codeCandidate.Prefix->Fields.EntryStride == candidate.Prefix->Fields.EntryStride &&
+                                 codeCandidate.Prefix->Fields.HeaderOffset == candidate.Prefix->Fields.HeaderOffset &&
+                                 codeCandidate.Prefix->Fields.StringOffset == candidate.Prefix->Fields.StringOffset &&
+                                 codeCandidate.Prefix->Fields.LengthShift == candidate.Prefix->Fields.LengthShift &&
+                                 codeCandidate.Prefix->Decoder.Family == candidate.Prefix->Decoder.Family &&
+                                 codeCandidate.Prefix->Decoder.Key == candidate.Prefix->Decoder.Key &&
+                                 SamePoolObservation(*codeCandidate.Prefix, *candidate.Prefix); });
+                    if (!hasRootlessCodeShape)
+                    {
+                        ++index;
+                        continue;
+                    }
+                    ++result_.CodePoolShapeDuplicateCandidates;
+                    if (candidateKeys_.erase(Key(candidate.Contract)) == 0)
+                    {
+                        ++index;
+                        continue;
+                    }
+                    candidates_.erase(candidates_.begin() + static_cast<std::ptrdiff_t>(index));
+                }
                 result_.PointerRoots = roots_.size();
                 result_.Candidates = candidateKeys_.size();
                 // namespace 义务取决于该表自身的结构证据，不按共享首块合并不同物理表
@@ -1576,6 +1640,9 @@ namespace nextdumper::analysis
                     validation.BlocksAddress = table.Address;
                     validation.Block0 = table.FirstBlock;
                     validation.RootUsable = !candidate.Incomplete;
+                    validation.CodeDataTableShapeWitness =
+                        std::any_of(contract.Evidence.begin(), contract.Evidence.end(), [](const EvidenceStep &step)
+                                    { return step.Kind == EvidenceKind::CodeDataTableShapeWitness; });
                     validation.RequiredReadFailed = candidate.Incomplete;
                     validation.Decoder = candidate.Prefix->Decoder;
                     validation.Failure = candidate.UnresolvedReason;

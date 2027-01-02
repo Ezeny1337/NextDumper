@@ -69,6 +69,7 @@ namespace nextdumper::analysis
         std::vector<NamePoolNarrowPrefixWitness> KnownNarrowPrefix;
         std::vector<EvidenceStep> Evidence;
         bool FreshConfirmed = false;
+        bool IndexOnly = false;
     };
 
     enum class NamePoolWitnessRejectGate : uint32_t
@@ -291,6 +292,7 @@ namespace nextdumper::analysis
         uint64_t ValidationLookupMisses = 0;
         uint64_t MultipleWitnessCalibrations = 0;
         uint64_t WitnessesAccepted = 0;
+        uint64_t IndexOnlyWitnessesAccepted = 0;
         uint64_t WideSearchEligibleCandidates = 0;
         uint64_t WideSearchCandidatesSkipped = 0;
         uint64_t WideSearchSlotsScanned = 0;

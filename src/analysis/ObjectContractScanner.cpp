@@ -2345,13 +2345,19 @@ namespace nextdumper::analysis
                                 }
                                 const size_t originalMinimumUnique = std::min<size_t>(
                                     8, std::max<size_t>(4, witnessObjects.size() / 4));
+                                const bool indexOnlyShapeCandidate =
+                                    validation.CodeDataTableShapeWitness &&
+                                    wideMaskUniquelyAnchoredByPrefix && wideEntrySites.empty();
                                 bool supplementalNameContradiction = false;
                                 size_t additionalObjectCount = 0;
+                                const bool codeShapeIndexOnlySearch =
+                                    validation.CodeDataTableShapeWitness &&
+                                    wideMaskUniquelyAnchoredByPrefix && wideEntrySites.empty();
                                 if (objectStoreValidated && samples.size() == witnessObjects.size() &&
                                     uniqueNames.size() >= originalMinimumUnique && blocks.size() >= 2 &&
                                     narrowEntrySites.size() >= 2 && wideEntrySites.size() < 2 &&
                                     (knownObjectNames.size() >= 2 || wideMaskUniquelyAnchoredByPrefix) &&
-                                    aliases * 10 < samples.size() * 9)
+                                    aliases * 10 < samples.size() * 9 && !codeShapeIndexOnlySearch)
                                 {
                                     std::vector<ProvisionalNameSample> additionalSamples;
                                     NamePoolWideSearchDiagnostics wideSearch = FindSupplementalWideObjectWitnesses(
@@ -2488,7 +2494,7 @@ namespace nextdumper::analysis
                                     nearMiss.RejectGateMask |=
                                         NamePoolWitnessGateMask(NamePoolWitnessRejectGate::NarrowEntries);
                                 }
-                                if (wideEntrySites.size() < 2)
+                                if (wideEntrySites.size() < 2 && !indexOnlyShapeCandidate)
                                 {
                                     ++diagnostics.RejectWideEntries;
                                     nearMiss.RejectGateMask |=
@@ -2735,6 +2741,7 @@ namespace nextdumper::analysis
                                 witness.BlocksWitnessed = static_cast<uint32_t>(blocks.size());
                                 witness.NarrowEntries = static_cast<uint32_t>(narrowEntrySites.size());
                                 witness.WideEntries = static_cast<uint32_t>(wideEntrySites.size());
+                                witness.IndexOnly = indexOnlyShapeCandidate && wideEntrySites.empty();
                                 witness.Objects.reserve(samples.size());
                                 witness.Evidence.reserve(samples.size() + wideEntrySites.size());
                                 for (const ProvisionalNameSample &sample : samples)
@@ -2780,6 +2787,8 @@ namespace nextdumper::analysis
                                 witness.FreshConfirmed = true;
                                 witnesses.push_back(std::move(witness));
                                 ++diagnostics.WitnessesAccepted;
+                                diagnostics.IndexOnlyWitnessesAccepted +=
+                                    indexOnlyShapeCandidate && wideEntrySites.empty();
                             }
                         }
                     }
