@@ -1183,6 +1183,9 @@ namespace nextdumper::analysis
                     else if (step.Kind == EvidenceKind::HeaderLoad)
                         contractMessage += " header_load=" + common::Hex(step.Site) + ":offset=" +
                                            std::to_string(step.Value);
+                    else if (step.Kind == EvidenceKind::HeaderLengthShiftWitness)
+                        contractMessage += " header_length_shift=" + common::Hex(step.Site) + ":header_site=" +
+                                           common::Hex(step.Value);
                     else if (step.Kind == EvidenceKind::WidthTest)
                         contractMessage += " width_test=" + common::Hex(step.Site) + ":mask=" +
                                            common::Hex(step.Value);

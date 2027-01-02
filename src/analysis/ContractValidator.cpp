@@ -1157,21 +1157,30 @@ namespace nextdumper::analysis
                         continue;
                     if (hasDirectCall && !trustedCallArgument(entry))
                         continue;
-                    const bool hasLengthShift = std::any_of(
+                    const auto header = std::find_if(contract.Evidence.begin(), contract.Evidence.end(),
+                                                     [&](const EvidenceStep &step)
+                                                     {
+                                                         return step.Kind == EvidenceKind::HeaderLoad &&
+                                                                step.Value ==
+                                                                    static_cast<uint64_t>(fields.HeaderOffset) &&
+                                                                step.Site >= entry.Site && step.Site <= widthTest.Site &&
+                                                                trustedFunctionRange(entry, step.Site);
+                                                     });
+                    if (header == contract.Evidence.end())
+                        continue;
+                    const bool headerLengthShift = std::any_of(
                         contract.Evidence.begin(), contract.Evidence.end(), [&](const EvidenceStep &step)
-                        { return step.Kind == EvidenceKind::Shift &&
-                                 step.Value == static_cast<uint64_t>(fields.LengthShift) &&
-                                 step.Site >= entry.Site && step.Site <= widthTest.Site &&
-                                 trustedFunctionRange(entry, step.Site); });
-                    const bool hasHeader = std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
-                                                       [&](const EvidenceStep &step)
-                                                       {
-                                                           return step.Kind == EvidenceKind::HeaderLoad &&
-                                                                  step.Value == static_cast<uint64_t>(fields.HeaderOffset) &&
-                                                                  step.Site >= entry.Site && step.Site <= widthTest.Site &&
-                                                                  trustedFunctionRange(entry, step.Site);
-                                                       });
-                    if (hasHeader && hasLengthShift)
+                        { return step.Kind == EvidenceKind::HeaderLengthShiftWitness &&
+                                 step.Site != 0 && step.Value == header->Site &&
+                                 trustedFunctionRange(entry, step.Site) &&
+                                 std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
+                                             [&](const EvidenceStep &shift)
+                                             {
+                                                 return shift.Kind == EvidenceKind::Shift &&
+                                                        shift.Site == step.Site &&
+                                                        shift.Value == static_cast<uint64_t>(fields.LengthShift);
+                                             }); });
+                    if (headerLengthShift)
                         return true;
                 }
                 return false;

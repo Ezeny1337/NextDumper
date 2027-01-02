@@ -2479,7 +2479,11 @@ namespace nextdumper::analysis
                 contract.Evidence.push_back({EvidenceKind::EntryLoad, role.EntrySite, static_cast<uint64_t>(role.EntryStride)});
                 contract.Evidence.push_back({EvidenceKind::HeaderLoad, role.HeaderSite, static_cast<uint64_t>(role.HeaderOffset)});
                 if (role.LengthShift > 0)
+                {
                     contract.Evidence.push_back({EvidenceKind::Shift, role.LengthSite, static_cast<uint64_t>(role.LengthShift)});
+                    contract.Evidence.push_back(
+                        {EvidenceKind::HeaderLengthShiftWitness, role.LengthSite, role.HeaderSite});
+                }
                 if (role.WideMask != 0)
                     contract.Evidence.push_back({EvidenceKind::WidthTest, role.TestSite, role.WideMask});
                 if (role.TextSite != 0)

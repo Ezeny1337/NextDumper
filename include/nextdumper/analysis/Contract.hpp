@@ -22,6 +22,7 @@ namespace nextdumper::analysis
         TableLoad,
         EntryLoad,
         HeaderLoad,
+        HeaderLengthShiftWitness,
         WidthTest,
         TextOffset,
         CallArgument,
