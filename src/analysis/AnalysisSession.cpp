@@ -969,6 +969,13 @@ namespace nextdumper::analysis
                      " arm32_predicated_control_stops=" + std::to_string(recognition.Arm32PredicatedControlStops) +
                      " thumb32_push_decoded=" + std::to_string(recognition.Thumb32PushDecoded) +
                      " thumb32_push_not_decoded=" + std::to_string(recognition.Thumb32PushNotDecoded) +
+                     " interprocedural_witness_attempts=" +
+                     std::to_string(recognition.InterproceduralWitnessAttempts) +
+                     " interprocedural_witness_scans=" + std::to_string(recognition.InterproceduralWitnessScans) +
+                     " interprocedural_witness_limit_hits=" +
+                     std::to_string(recognition.InterproceduralWitnessLimitHits) +
+                     " interprocedural_witness_instructions=" +
+                     std::to_string(recognition.InterproceduralWitnessInstructions) +
                      " root_hints_complete=" + std::to_string(scan.RootHintsComplete())});
             result.Diagnostics.push_back(
                 {DiagnosticSeverity::Info, "ANALYSIS_CONTRACT_FLOW",
@@ -1155,6 +1162,12 @@ namespace nextdumper::analysis
                     else if (step.Kind == EvidenceKind::CodeScanBoundWitness)
                         contractMessage += " code_scan_bound_witness=" + common::Hex(step.Site) +
                                            ":end=" + common::Hex(step.Value);
+                    else if (step.Kind == EvidenceKind::CallArgument)
+                        contractMessage += " call_argument=" + common::Hex(step.Site) +
+                                           ":entry_site=" + common::Hex(step.Value);
+                    else if (step.Kind == EvidenceKind::DirectCallWitness)
+                        contractMessage += " direct_call=" + common::Hex(step.Site) +
+                                           ":target=" + common::Hex(step.Value);
                 }
                 result.Diagnostics.push_back({DiagnosticSeverity::Info, "ANALYSIS_CONTRACT", std::move(contractMessage)});
                 if (validation.ProvisionalCaptureStatus != ProvisionalPoolCaptureStatus::NotAttempted)

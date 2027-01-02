@@ -338,6 +338,17 @@ namespace nextdumper::analysis
             std::vector<uintptr_t> VisitedAddresses;
         };
 
+        struct CodeCallWitnessContext
+        {
+            bool Active = false;
+            uintptr_t CallerEntry = 0;
+            uint64_t CallerBound = 0;
+            CodeMode CallerMode = CodeMode::Unknown;
+            CodeEvidenceConfidence CallerConfidence = CodeEvidenceConfidence::Unknown;
+            uintptr_t CallSite = 0;
+            uintptr_t CalleeEntry = 0;
+        };
+
         Role InputRole()
         {
             Role role;
@@ -823,7 +834,7 @@ namespace nextdumper::analysis
                        kind == RoleKind::ArrayEntryPointer || kind == RoleKind::ArrayIndexField || kind == RoleKind::ArrayText;
             }
 
-            FunctionProgress CurrentProgress() const
+            FunctionProgress RawProgress() const
             {
                 return {recognition_.BaseInstructions, recognition_.LiteralSlots, recognition_.ArrayChunkShifts,
                         recognition_.BlockIndexRoles, recognition_.EntryIndexRoles, recognition_.BlockSlots,
@@ -831,6 +842,51 @@ namespace nextdumper::analysis
                         recognition_.ArrayChunkSlots, recognition_.EntryAddresses,
                         recognition_.ArrayEntrySlots, recognition_.ArrayEntryLoads, recognition_.HeaderLoads,
                         recognition_.ArrayIndexLoads, recognition_.RecordAttempts, recognition_.ArrayRecordAttempts};
+            }
+
+            FunctionProgress CurrentProgress() const
+            {
+                FunctionProgress current = RawProgress();
+                current.BaseInstructions -= interproceduralProgress_.BaseInstructions;
+                current.LiteralSlots -= interproceduralProgress_.LiteralSlots;
+                current.ArrayChunkShifts -= interproceduralProgress_.ArrayChunkShifts;
+                current.BlockIndexRoles -= interproceduralProgress_.BlockIndexRoles;
+                current.EntryIndexRoles -= interproceduralProgress_.EntryIndexRoles;
+                current.BlockSlots -= interproceduralProgress_.BlockSlots;
+                current.BlockPointerLoads -= interproceduralProgress_.BlockPointerLoads;
+                current.EntryCombineCandidates -= interproceduralProgress_.EntryCombineCandidates;
+                current.ArrayChunkSlots -= interproceduralProgress_.ArrayChunkSlots;
+                current.EntryAddresses -= interproceduralProgress_.EntryAddresses;
+                current.ArrayEntrySlots -= interproceduralProgress_.ArrayEntrySlots;
+                current.ArrayEntryLoads -= interproceduralProgress_.ArrayEntryLoads;
+                current.HeaderLoads -= interproceduralProgress_.HeaderLoads;
+                current.ArrayIndexLoads -= interproceduralProgress_.ArrayIndexLoads;
+                current.RecordAttempts -= interproceduralProgress_.RecordAttempts;
+                current.ArrayRecordAttempts -= interproceduralProgress_.ArrayRecordAttempts;
+                return current;
+            }
+
+            void AccumulateInterproceduralProgress(const FunctionProgress &before)
+            {
+                const FunctionProgress after = RawProgress();
+                interproceduralProgress_.BaseInstructions += ProgressDelta(after.BaseInstructions, before.BaseInstructions);
+                interproceduralProgress_.LiteralSlots += ProgressDelta(after.LiteralSlots, before.LiteralSlots);
+                interproceduralProgress_.ArrayChunkShifts += ProgressDelta(after.ArrayChunkShifts, before.ArrayChunkShifts);
+                interproceduralProgress_.BlockIndexRoles += ProgressDelta(after.BlockIndexRoles, before.BlockIndexRoles);
+                interproceduralProgress_.EntryIndexRoles += ProgressDelta(after.EntryIndexRoles, before.EntryIndexRoles);
+                interproceduralProgress_.BlockSlots += ProgressDelta(after.BlockSlots, before.BlockSlots);
+                interproceduralProgress_.BlockPointerLoads += ProgressDelta(after.BlockPointerLoads, before.BlockPointerLoads);
+                interproceduralProgress_.EntryCombineCandidates +=
+                    ProgressDelta(after.EntryCombineCandidates, before.EntryCombineCandidates);
+                interproceduralProgress_.ArrayChunkSlots += ProgressDelta(after.ArrayChunkSlots, before.ArrayChunkSlots);
+                interproceduralProgress_.EntryAddresses += ProgressDelta(after.EntryAddresses, before.EntryAddresses);
+                interproceduralProgress_.ArrayEntrySlots += ProgressDelta(after.ArrayEntrySlots, before.ArrayEntrySlots);
+                interproceduralProgress_.ArrayEntryLoads += ProgressDelta(after.ArrayEntryLoads, before.ArrayEntryLoads);
+                interproceduralProgress_.HeaderLoads += ProgressDelta(after.HeaderLoads, before.HeaderLoads);
+                interproceduralProgress_.ArrayIndexLoads += ProgressDelta(after.ArrayIndexLoads, before.ArrayIndexLoads);
+                interproceduralProgress_.RecordAttempts += ProgressDelta(after.RecordAttempts, before.RecordAttempts);
+                interproceduralProgress_.ArrayRecordAttempts +=
+                    ProgressDelta(after.ArrayRecordAttempts, before.ArrayRecordAttempts);
             }
 
             static uint64_t ProgressDelta(uint64_t value, uint64_t before)
@@ -1664,6 +1720,159 @@ namespace nextdumper::analysis
                 return {};
             }
 
+            void ScanEntryConsumer(uintptr_t target, uintptr_t site,
+                                   const std::array<Role, kMaxTrackedRegisters> &arguments, size_t count)
+            {
+                if (!functionEntryTrusted_ || site < functionStart_ || site >= functionLimit_)
+                    return;
+                const bool hasEntryArgument = std::any_of(arguments.begin(), arguments.begin() + count,
+                                                          [](const Role &role)
+                                                          { return role.Kind == RoleKind::Entry && role.EntrySite != 0; });
+                if (!hasEntryArgument)
+                    return;
+                ++recognition_.InterproceduralWitnessAttempts;
+                if (recognition_.InterproceduralWitnessScans >= options_.MaxInterproceduralWitnesses)
+                {
+                    ++recognition_.InterproceduralWitnessLimitHits;
+                    return;
+                }
+                FunctionRange callee;
+                if (!functions_.GetEntry(target, callee) || !callee.CanUseForContract() || callee.Start == functionStart_)
+                    return;
+                const uint64_t calleeEnd = EntryCodeLimit(callee);
+                const auto calleeDecoder = CreateInstructionDecoder(image_.Module().architecture, callee.Mode);
+                if (!calleeDecoder || calleeDecoder->RegisterCount() <= 0 ||
+                    calleeDecoder->RegisterCount() > kMaxTrackedRegisters || callee.Start > UINTPTR_MAX ||
+                    calleeEnd <= callee.Start || callee.Start % calleeDecoder->Stride() != 0)
+                    return;
+
+                ++recognition_.InterproceduralWitnessScans;
+                std::vector<Role> savedRoles = std::move(roles_);
+                const InstructionDecoder *savedDecoder = decoder_;
+                const uint8_t savedPointerWidth = pointerWidth_;
+                const uint8_t savedPointerShift = pointerShift_;
+                const uint8_t savedItState = itState_;
+                const int savedPendingLowRegister = pendingLowRegister_;
+                const uint32_t savedPendingLowHalf = pendingLowHalf_;
+                const uintptr_t savedFunctionStart = functionStart_;
+                const uint64_t savedFunctionLimit = functionLimit_;
+                const CodeMode savedFunctionMode = functionMode_;
+                const CodeEvidenceConfidence savedFunctionConfidence = functionConfidence_;
+                const bool savedFunctionEntryTrusted = functionEntryTrusted_;
+                const bool savedLastCallSummarized = lastCallSummarized_;
+                const bool savedInterproceduralScan = interproceduralScan_;
+                const CodeCallWitnessContext savedCallWitness = callWitnessContext_;
+                std::vector<NameStoreContract> savedContracts = std::move(contracts_);
+                contracts_.clear();
+                bool scanTruncated = false;
+                const FunctionProgress progressBefore = RawProgress();
+
+                const auto scan = [&]()
+                {
+                    decoder_ = calleeDecoder.get();
+                    pointerWidth_ = image_.Module().pointerWidth;
+                    pointerShift_ = pointerWidth_ == 4 ? 2 : 3;
+                    functionStart_ = static_cast<uintptr_t>(callee.Start);
+                    functionLimit_ = calleeEnd;
+                    functionMode_ = callee.Mode;
+                    functionConfidence_ = callee.Confidence;
+                    functionEntryTrusted_ = true;
+                    interproceduralScan_ = true;
+                    callWitnessContext_ = {true, savedFunctionStart, savedFunctionLimit, savedFunctionMode,
+                                           savedFunctionConfidence, site, static_cast<uintptr_t>(callee.Start)};
+                    roles_.assign(static_cast<size_t>(decoder_->RegisterCount()), Role{});
+                    ResetRoles();
+                    const size_t calleeArguments = std::min(decoder_->ArgumentRegisterCount(),
+                                                            std::min(count, roles_.size()));
+                    for (size_t index = 0; index < calleeArguments; ++index)
+                        if (arguments[index].Kind == RoleKind::Entry)
+                            Assign(static_cast<int>(index), arguments[index]);
+
+                    CodeWindow window(image_.Memory(), 4096);
+                    uintptr_t address = static_cast<uintptr_t>(callee.Start);
+                    const size_t instructionLimit = std::min<size_t>(options_.MaxInterproceduralInstructions, 256);
+                    size_t decoded = 0;
+                    for (; decoded < instructionLimit && address < calleeEnd; ++decoded)
+                    {
+                        const size_t available = static_cast<size_t>(
+                            std::min<uint64_t>(decoder_->MaxInstructionBytes(), calleeEnd - address));
+                        const uint8_t *bytes = window.At(address, available);
+                        Instruction instruction;
+                        if (available < decoder_->Stride() || !bytes ||
+                            !decoder_->Decode(bytes, available, address, instruction) ||
+                            instruction.Length < decoder_->Stride() || instruction.Length > available ||
+                            instruction.Length % decoder_->Stride() != 0 || instruction.bClobbersAll)
+                            break;
+                        const int pc = decoder_->ProgramCounter();
+                        if (instruction.Kind == InstructionKind::Branch ||
+                            instruction.Kind == InstructionKind::ConditionalBranch ||
+                            instruction.Kind == InstructionKind::Call || instruction.Kind == InstructionKind::Return ||
+                            instruction.Kind == InstructionKind::IfThen || instruction.bSwitchesMode ||
+                            instruction.bBranchesOnTest ||
+                            (pc >= 0 && (instruction.Dest == pc || instruction.Dest2 == pc)))
+                            break;
+                        ++recognition_.InterproceduralWitnessInstructions;
+                        lastCallSummarized_ = false;
+                        Process(instruction, address);
+                        address += instruction.Length;
+                    }
+                    if (decoded == instructionLimit && address < calleeEnd)
+                    {
+                        ++recognition_.InterproceduralWitnessLimitHits;
+                        scanTruncated = true;
+                    }
+                };
+                scan();
+                AccumulateInterproceduralProgress(progressBefore);
+
+                roles_ = std::move(savedRoles);
+                decoder_ = savedDecoder;
+                pointerWidth_ = savedPointerWidth;
+                pointerShift_ = savedPointerShift;
+                itState_ = savedItState;
+                pendingLowRegister_ = savedPendingLowRegister;
+                pendingLowHalf_ = savedPendingLowHalf;
+                functionStart_ = savedFunctionStart;
+                functionLimit_ = savedFunctionLimit;
+                functionMode_ = savedFunctionMode;
+                functionConfidence_ = savedFunctionConfidence;
+                functionEntryTrusted_ = savedFunctionEntryTrusted;
+                lastCallSummarized_ = savedLastCallSummarized;
+                interproceduralScan_ = savedInterproceduralScan;
+                callWitnessContext_ = savedCallWitness;
+                std::vector<NameStoreContract> consumerContracts = std::move(contracts_);
+                contracts_ = std::move(savedContracts);
+                if (!scanTruncated)
+                {
+                    for (NameStoreContract &consumer : consumerContracts)
+                    {
+                        auto existing = std::find_if(contracts_.begin(), contracts_.end(),
+                                                     [&](const NameStoreContract &candidate)
+                                                     { return SameChain(candidate, consumer); });
+                        if (existing != contracts_.end())
+                        {
+                            if (consumer.Complete() && !existing->Complete())
+                                *existing = std::move(consumer);
+                            continue;
+                        }
+                        if (contracts_.size() < options_.MaxContracts)
+                        {
+                            contracts_.push_back(std::move(consumer));
+                            continue;
+                        }
+                        ++recognition_.ContractLimitHits;
+                        if (consumer.Complete())
+                        {
+                            const auto incomplete = std::find_if(contracts_.begin(), contracts_.end(),
+                                                                 [](const NameStoreContract &candidate)
+                                                                 { return !candidate.Complete(); });
+                            if (incomplete != contracts_.end())
+                                *incomplete = std::move(consumer);
+                        }
+                    }
+                }
+            }
+
             void ProcessCall(const Instruction &instruction, uintptr_t site)
             {
                 std::array<Role, kMaxTrackedRegisters> arguments{};
@@ -1674,6 +1883,8 @@ namespace nextdumper::analysis
                     const Role &role = roles_[index];
                     arguments[index] = role;
                 }
+                if (direct && !interproceduralScan_)
+                    ScanEntryConsumer(static_cast<uintptr_t>(instruction.Value), site, arguments, count);
                 ClearCallerSaved();
                 if (!direct)
                     return;
@@ -1897,6 +2108,22 @@ namespace nextdumper::analysis
                 contract.Evidence.push_back({EvidenceKind::CodeModeWitness, functionStart_,
                                              static_cast<uint64_t>(functionMode_)});
                 contract.Evidence.push_back({EvidenceKind::CodeScanBoundWitness, functionStart_, functionLimit_});
+                if (callWitnessContext_.Active)
+                {
+                    contract.Evidence.push_back({EvidenceKind::FunctionEntryWitness,
+                                                 callWitnessContext_.CallerEntry,
+                                                 static_cast<uint64_t>(callWitnessContext_.CallerConfidence)});
+                    contract.Evidence.push_back({EvidenceKind::CodeModeWitness,
+                                                 callWitnessContext_.CallerEntry,
+                                                 static_cast<uint64_t>(callWitnessContext_.CallerMode)});
+                    contract.Evidence.push_back({EvidenceKind::CodeScanBoundWitness,
+                                                 callWitnessContext_.CallerEntry,
+                                                 callWitnessContext_.CallerBound});
+                    contract.Evidence.push_back({EvidenceKind::CallArgument, callWitnessContext_.CallSite,
+                                                 role.EntrySite});
+                    contract.Evidence.push_back({EvidenceKind::DirectCallWitness, callWitnessContext_.CallSite,
+                                                 callWitnessContext_.CalleeEntry});
+                }
                 contract.NamePool.BlocksOffset = role.BlocksOffset;
                 contract.NamePool.BlocksBit = role.BlocksBit;
                 contract.NamePool.EntryStride = role.EntryStride;
@@ -2912,6 +3139,7 @@ namespace nextdumper::analysis
             size_t preTraceCount_ = 0;
             size_t preTraceWrite_ = 0;
             std::map<std::string, size_t> stopSamplesPerReason_;
+            FunctionProgress interproceduralProgress_;
             FunctionProgress traceProgressAtStart_{};
             uint64_t traceStage_ = 0;
             uintptr_t traceStopSite_ = 0;
@@ -2921,6 +3149,8 @@ namespace nextdumper::analysis
             uint64_t functionLimit_ = 0;
             bool functionEntryTrusted_ = false;
             bool lastCallSummarized_ = false;
+            bool interproceduralScan_ = false;
+            CodeCallWitnessContext callWitnessContext_;
             CodeMode functionMode_ = CodeMode::Unknown;
             CodeEvidenceConfidence functionConfidence_ = CodeEvidenceConfidence::Unknown;
         };

@@ -21,6 +21,8 @@ namespace nextdumper::analysis
         size_t MaxRootHints = 256;
         size_t MaxAccessorSummaries = 4096;
         size_t MaxAccessorInstructions = 32;
+        size_t MaxInterproceduralWitnesses = 4096;
+        size_t MaxInterproceduralInstructions = 64;
     };
 
     struct NameContractRecognitionStats
@@ -87,6 +89,10 @@ namespace nextdumper::analysis
         uint64_t Arm32PredicatedControlStops = 0;
         uint64_t Thumb32PushDecoded = 0;
         uint64_t Thumb32PushNotDecoded = 0;
+        uint64_t InterproceduralWitnessAttempts = 0;
+        uint64_t InterproceduralWitnessScans = 0;
+        uint64_t InterproceduralWitnessLimitHits = 0;
+        uint64_t InterproceduralWitnessInstructions = 0;
         std::map<std::string, uint64_t> RoleCombinations;
         std::map<std::string, uint64_t> RoleTransitions;
         std::map<std::string, uint64_t> RoleCombineRejections;
@@ -147,6 +153,7 @@ namespace nextdumper::analysis
         {
             return Error.empty() && !BudgetExhausted && !ControlFlowIncomplete &&
                    RangeEvidenceComplete && FunctionEvidenceComplete &&
+                   Recognition.InterproceduralWitnessLimitHits == 0 &&
                    DecodedBytes != 0 && UnknownModeRanges == 0 && ConflictingModeRanges == 0 &&
                    UntrustedEntries == 0 && UnvisitedEntryBytes == 0 && UnreadableSegments == 0 &&
                    SegmentsWithoutFunctionStart == 0 && ReadTruncatedSegments == 0 &&

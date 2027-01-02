@@ -1091,30 +1091,81 @@ namespace nextdumper::analysis
                 wideMaskUniquelyAnchoredByNarrowPrefix = compatibleWideMasks == 1 && candidateWideMaskCompatible;
                 narrowPrefixValidated = true;
             }
+            const auto trustedFunctionRange = [&](const EvidenceStep &entry, uintptr_t address)
+            {
+                if (entry.Kind != EvidenceKind::FunctionEntryWitness || entry.Site == 0 || entry.Value < 2 ||
+                    address < entry.Site)
+                    return false;
+                const auto mode = std::find_if(contract.Evidence.begin(), contract.Evidence.end(),
+                                               [&](const EvidenceStep &step)
+                                               {
+                                                   return step.Kind == EvidenceKind::CodeModeWitness &&
+                                                          step.Site == entry.Site && step.Value >= 1 && step.Value <= 3;
+                                               });
+                const auto bound = std::find_if(contract.Evidence.begin(), contract.Evidence.end(),
+                                                [&](const EvidenceStep &step)
+                                                {
+                                                    return step.Kind == EvidenceKind::CodeScanBoundWitness &&
+                                                           step.Site == entry.Site && step.Value > entry.Site;
+                                                });
+                return mode != contract.Evidence.end() && bound != contract.Evidence.end() &&
+                       address < bound->Value;
+            };
+            const auto trustedCallArgument = [&](const EvidenceStep &calleeEntry)
+            {
+                for (const EvidenceStep &call : contract.Evidence)
+                {
+                    if (call.Kind != EvidenceKind::DirectCallWitness || call.Site == 0 ||
+                        call.Value != calleeEntry.Site || !trustedFunctionRange(calleeEntry, call.Value))
+                        continue;
+                    const auto argument = std::find_if(contract.Evidence.begin(), contract.Evidence.end(),
+                                                       [&](const EvidenceStep &step)
+                                                       {
+                                                           return step.Kind == EvidenceKind::CallArgument &&
+                                                                  step.Site == call.Site && step.Value != 0;
+                                                       });
+                    if (argument == contract.Evidence.end())
+                        continue;
+                    const auto callerEntry = std::find_if(
+                        contract.Evidence.begin(), contract.Evidence.end(), [&](const EvidenceStep &entry)
+                        { return entry.Kind == EvidenceKind::FunctionEntryWitness && entry.Site != calleeEntry.Site &&
+                                 trustedFunctionRange(entry, call.Site) && trustedFunctionRange(entry, argument->Value); });
+                    if (callerEntry == contract.Evidence.end())
+                        continue;
+                    const bool entryLoad = std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
+                                                       [&](const EvidenceStep &step)
+                                                       {
+                                                           return step.Kind == EvidenceKind::EntryLoad &&
+                                                                  step.Site == argument->Value;
+                                                       });
+                    if (entryLoad)
+                        return true;
+                }
+                return false;
+            };
             const auto trustedCodeWidthWitness = [&](const EvidenceStep &widthTest)
             {
                 if (widthTest.Kind != EvidenceKind::WidthTest || widthTest.Site == 0 ||
                     widthTest.Value != fields.WideMask)
                     return false;
+                const bool hasDirectCall = std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
+                                                       [](const EvidenceStep &step)
+                                                       { return step.Kind == EvidenceKind::DirectCallWitness; });
                 for (const EvidenceStep &entry : contract.Evidence)
                 {
-                    if (entry.Kind != EvidenceKind::FunctionEntryWitness || entry.Site == 0 || entry.Value < 2 ||
-                        widthTest.Site < entry.Site)
+                    if (!trustedFunctionRange(entry, widthTest.Site))
                         continue;
-                    const auto mode = std::find_if(contract.Evidence.begin(), contract.Evidence.end(),
-                                                   [&](const EvidenceStep &step)
-                                                   {
-                                                       return step.Kind == EvidenceKind::CodeModeWitness &&
-                                                              step.Site == entry.Site && step.Value >= 1 && step.Value <= 3;
-                                                   });
-                    const auto bound = std::find_if(contract.Evidence.begin(), contract.Evidence.end(),
-                                                    [&](const EvidenceStep &step)
-                                                    {
-                                                        return step.Kind == EvidenceKind::CodeScanBoundWitness &&
-                                                               step.Site == entry.Site && step.Value > entry.Site;
-                                                    });
-                    if (mode != contract.Evidence.end() && bound != contract.Evidence.end() &&
-                        widthTest.Site < bound->Value)
+                    if (hasDirectCall && !trustedCallArgument(entry))
+                        continue;
+                    const bool hasHeader = std::any_of(contract.Evidence.begin(), contract.Evidence.end(),
+                                                       [&](const EvidenceStep &step)
+                                                       {
+                                                           return step.Kind == EvidenceKind::HeaderLoad &&
+                                                                  step.Value == static_cast<uint64_t>(fields.HeaderOffset) &&
+                                                                  step.Site >= entry.Site && step.Site <= widthTest.Site &&
+                                                                  trustedFunctionRange(entry, step.Site);
+                                                       });
+                    if (hasHeader)
                         return true;
                 }
                 return false;
